@@ -140,8 +140,9 @@ function panelColor(node: JsonRecord, format: JsonRecord): string | null {
 
 // Undefined means no layer changes the ordinary background. An ambiguous
 // result means the tree cannot establish a single background for the text; it
-// is exposed when the frame has known bounds and no layer covers all of it, so
-// part of the text certainly sits on the ordinary background.
+// is exposed when the frame has known bounds and the layers that overlap it,
+// taken together, leave part of it uncovered, so part of the text certainly
+// sits on the ordinary background.
 function slideBackdrops(children: JsonRecord[], budget: { remaining: number }) {
   const usedOrders = new Set<number>();
   const duplicateOrders = new Set<number>();
@@ -163,15 +164,40 @@ function slideBackdrops(children: JsonRecord[], budget: { remaining: number }) {
     || back.left >= front.right || back.top >= front.bottom;
   const covers = (front: LayerBounds, back: LayerBounds) => back.left <= front.left && back.top <= front.top
     && back.right >= front.right && back.bottom >= front.bottom;
+  // Whether the rectangles together cover the frame: the frame minus each one
+  // in turn. Null when the comparison budget runs out first.
+  const coveredTogether = (front: LayerBounds, backs: LayerBounds[]): boolean | null => {
+    let rest = [front];
+    for (const back of backs) {
+      const next: LayerBounds[] = [];
+      for (const piece of rest) {
+        if (budget.remaining-- <= 0) return null;
+        if (disjoint(piece, back)) {
+          next.push(piece);
+          continue;
+        }
+        if (piece.top < back.top) next.push({ ...piece, bottom: back.top });
+        if (back.bottom < piece.bottom) next.push({ ...piece, top: back.bottom });
+        const top = Math.max(piece.top, back.top);
+        const bottom = Math.min(piece.bottom, back.bottom);
+        if (piece.left < back.left) next.push({ left: piece.left, top, right: back.left, bottom });
+        if (back.right < piece.right) next.push({ left: back.right, top, right: piece.right, bottom });
+      }
+      rest = next;
+      if (!rest.length) return true;
+    }
+    return false;
+  };
   const ambiguous = (target: typeof layers[number]): AmbiguousBackdrop => {
     const front = target.bounds;
     if (!front) return { exposed: false };
+    const overlapping: LayerBounds[] = [];
     for (const neighbor of layers) {
       if (neighbor === target) continue;
       if (budget.remaining-- <= 0 || !neighbor.bounds) return { exposed: false };
-      if (!disjoint(front, neighbor.bounds) && covers(front, neighbor.bounds)) return { exposed: false };
+      if (!disjoint(front, neighbor.bounds)) overlapping.push(neighbor.bounds);
     }
-    return { exposed: true };
+    return { exposed: coveredTogether(front, overlapping) === false };
   };
   return (node: JsonRecord): string | AmbiguousBackdrop | undefined => {
     const target = byNode.get(node);

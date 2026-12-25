@@ -124,7 +124,7 @@ snippets as discovery only, not evidence.
   family coverage, update the ledger and rerun the gate before claiming
   completion. Then draft section by section from the evidence-backed outline.
 - When no evidence is supplied, exact percentages, amounts, rankings, adoption counts, before/after durations, and quantified performance or outcome claims are unsupported even as hooks. Replace them with qualitative reader situations rather than presenting invented proof.
-- In `adapt` mode, change shape/phrasing only. Preserve supplied claim set, citations, and disclosures; add no interpretation, implication, bridge claim, or broader conclusion. A headline is also a claim: restate only an explicit source proposition; add no comparison, surprise, trend, prevalence, urgency, or popularity. Newsletter: make the first line `主题：...`; if `/report` is supplied, make the only CTA `[阅读全文](/report)`.
+- In `adapt` mode, change shape/phrasing only. Preserve supplied claim set, citations, and disclosures; add no interpretation, implication, bridge claim, or broader conclusion. A headline is also a claim: restate only an explicit source proposition; add no comparison, surprise, trend, prevalence, urgency, or popularity.
 - For any unfamiliar channel, choose title/lead, order, detail, rhythm, and close around the reader's job; do not stretch it into an article or generic promo.
 - Lead each section with its useful point, not meta commentary about what the section will do.
 - Place citations next to the sentence or paragraph they support. A sources list alone is not claim support. In social copy, a plain-words attribution is the citation; see the format reference.

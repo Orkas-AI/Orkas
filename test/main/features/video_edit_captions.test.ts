@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 
 import { afterAll, describe, expect, it } from 'vitest';
 
@@ -85,6 +86,25 @@ const JOINED_SILENCES = [
   { startSec: 13.889, endSec: 14.489 }, { startSec: 25.282, endSec: 25.882 }, { startSec: 36.798, endSec: 37.398 },
 ];
 
+// The product's speech.transcribe words (whisper.cpp) and silencedetect pauses (-40 dB / 0.15 s) for
+// 18.6–35.0 s of the alternate talking head, a tenant's checks before a lease in another voice
+// (2026-12-13 calibration). Its third and fourth parts start with 接下来 and 最后, no ordinal, and
+// it says a percent in words (百分之五).
+const LEASE_WORDS = [
+  w('一', 18.67, 19.103), w('般', 19.103, 19.278), w('要', 19.278, 19.473), w('提', 19.473, 19.655), w('前', 19.683, 19.795), w('三', 19.871, 20.06),
+  w('十', 20.06, 20.256), w('天', 20.256, 20.451), w('告诉', 20.451, 20.815), w('房', 20.85, 21.017), w('东。', 21.017, 21.429), w('接', 22.04, 22.24),
+  w('下', 22.24, 22.48), w('来,', 22.48, 22.75), w('房', 22.75, 23.15), w('租', 23.15, 23.3), w('怎么', 23.37, 23.8), w('长,', 23.85, 24.09),
+  w('最', 24.44, 24.48), w('好', 24.48, 24.62), w('写', 24.72, 24.96), w('名', 24.96, 25.2), w('每', 25.2, 25.44), w('年', 25.44, 25.68),
+  w('最', 25.68, 25.92), w('多', 25.92, 26.16), w('长', 26.16, 26.4), w('百', 26.4, 26.64), w('分', 26.64, 26.88), w('之', 26.88, 27.12),
+  w('五。', 27.12, 27.42), w('最', 30.128, 30.356), w('后,', 30.356, 30.735), w('加', 30.735, 30.963), w('电', 30.963, 31.192), w('一', 31.192, 31.421),
+  w('样', 31.421, 31.738), w('一', 31.738, 31.853), w('样', 31.914, 32.055), w('是', 32.117, 32.293), w('一', 32.39, 32.486), w('遍,', 32.566, 32.918),
+  w('坏', 32.953, 33.155), w('的', 33.155, 33.199), w('拍', 33.481, 33.613), w('照', 33.613, 33.833), w('发', 33.895, 34.071), w('给', 34.071, 34.3),
+  w('房', 34.3, 34.529), w('东。', 34.529, 35.004),
+];
+const LEASE_SILENCES = [
+  { startSec: 21.429, endSec: 22.029 }, { startSec: 27.427, endSec: 30.127 }, { startSec: 35.004, endSec: 35.604 },
+];
+
 const plain = (text: string) => text.replace(/<[^>]+>/g, '');
 const spoken = (text: string) => plain(text).replace(/[\s\p{P}]/gu, '');
 
@@ -157,6 +177,39 @@ describe('captions from a transcript', () => {
     expect(cues.some((cue) => cue.text.endsWith('cards,'))).toBe(true);
   });
 
+  it('keeps Korean words spaced and puts a currency sign, opening quote or bracket with the word after it', () => {
+    const line = (texts: string[]) => captionsFromTranscript(texts.map((text, i) => w(text, i * 0.4, i * 0.4 + 0.35)), [], { maxEm: 40, durationSec: 8 })
+      .cues.map((cue) => cue.text).join(' ');
+    // Korean is spaced by word; its commas and closing stop follow the wide-script caption style.
+    expect(line(['안녕하세요', '여러분,', '오늘은', '회원', '카드', '이야기를', '할게요.'])).toBe('안녕하세요 여러분 오늘은 회원 카드 이야기를 할게요');
+    expect(line(['We', 'offer', '$1,299', 'plans', '(monthly)', 'and', '"Pro"', 'support.'])).toBe('We offer $1,299 plans (monthly) and "Pro" support.');
+    // Closing punctuation and Chinese still join the word before.
+    expect(line(['Only', 'today', '!'])).toBe('Only today!');
+    expect(line(['今天', '给', '大家', '介绍', '。'])).toBe('今天给大家介绍');
+  });
+
+  it('highlights a term with a thousands comma whole, and a Latin term only as a whole word in any case', () => {
+    const words = ['Free', 'shipping', 'over', '1,000', 'yuan', 'for', 'products', 'like', 'the', 'pro', 'kit'].map((text, i) => w(text, i * 0.4, i * 0.4 + 0.35));
+    const result = captionsFromTranscript(words, [], { maxEm: 40, durationSec: 6, emphasis: ['1,000', 'free', 'pro'] });
+    const srt = captionsSrt(result.cues);
+    const mark = (term: string) => `<font color="${CAPTION_EMPHASIS_COLOR}"><b>${term}</b></font>`;
+    expect(srt).toContain(mark('1,000'));
+    expect(srt).toContain(mark('Free'));
+    expect(srt).toContain(` ${mark('pro')} kit`);
+    expect(srt).toContain('products');
+    expect(srt).not.toContain(mark('pro') + 'ducts');
+    expect(result.unmatchedEmphasis).toEqual([]);
+  });
+
+  it('reads --emphasis with a thousands comma as one term and Chinese commas as separators', () => {
+    const { parseArgs } = createRequire(import.meta.url)('../../../resources/builtin/marketplace/agents/79df9cc89f5f/skills/stage-edit/scripts/edit_video.js');
+    expect(parseArgs(['--op', 'captions', '--emphasis', '1,000元,免费，会员、20%']).emphasis).toEqual(['1,000元', '免费', '会员', '20%']);
+    expect(parseArgs(['--emphasis=free,pro']).emphasis).toEqual(['free', 'pro']);
+    expect(parseArgs(['--emphasis', '["a, b","1,000"]']).emphasis).toEqual(['a, b', '1,000']);
+    // Other lists keep splitting at every comma.
+    expect(parseArgs(['--inputs', 'a1,2b.mp4']).inputPaths).toEqual(['a1', '2b.mp4']);
+  });
+
   it('breaks a Chinese line after the last punctuation that fits rather than inside a word', () => {
     // 第3个坑 把会员当成打折工 / 具 折扣给多了 came out of the even split on 2026-12-07.
     const { cues } = captionsFromTranscript(CUT_WORDS, CUT_SILENCES, { maxEm: cutEm, durationSec: 45.4 });
@@ -208,6 +261,32 @@ describe('captions from a transcript', () => {
     expect(captionsSrt(result.cues)).toContain(`<font color="${CAPTION_EMPHASIS_COLOR}"><b>第三个坑</b></font>`);
     expect(result.unmatchedEmphasis).toEqual([]);
     for (const cue of result.cues) expect(captionEm(cue.text)).toBeLessThanOrEqual(cutEm);
+  });
+
+  it('starts a heading at words with no ordinal, and names a percent given in digits that was said in words', () => {
+    const opts = { maxEm: cutEm, durationSec: 45.6 };
+    const said = spoken(LEASE_WORDS.map((word) => word.text).join(''));
+    const highlighted = (term: string) => `<font color="${CAPTION_EMPHASIS_COLOR}"><b>${term}</b></font>`;
+    const result = captionsFromTranscript(LEASE_WORDS, LEASE_SILENCES, { ...opts, emphasis: ['30天', '5%'],
+      headings: { 接下来: '三、涨租写上限', 最后: '四、家电先试' } });
+    expect(result.headings).toEqual([
+      { startSec: 22.04, endSec: 30.128, text: '三、涨租写上限' },
+      { startSec: 30.128, endSec: 45.6, text: '四、家电先试' },
+    ]);
+    expect(result.unmatchedHeadings).toEqual([]);
+    expect(result.cues.map((cue) => spoken(cue.text)).join('')).toBe(said);
+    for (const [start, words] of [[22.04, '接下来'], [30.128, '最后']] as const) {
+      expect(result.cues.filter((cue) => cue.startSec < start).every((cue) => cue.endSec <= start)).toBe(true);
+      expect(spoken(result.cues.find((cue) => cue.startSec === start)?.text ?? '')).toMatch(new RegExp(`^${words}`));
+    }
+    // 30天 is said 三十天 and found; 5% is said 百分之五, which is not the same number written another way.
+    const srt = captionsSrt(result.cues);
+    expect(srt).toContain(highlighted('三十天'));
+    expect(srt).not.toContain(highlighted('百分之五'));
+    expect(result.unmatchedEmphasis).toEqual(['5%']);
+    const asSaid = captionsFromTranscript(LEASE_WORDS, LEASE_SILENCES, { ...opts, emphasis: ['百分之五'] });
+    expect(captionsSrt(asSaid.cues)).toContain(highlighted('百分之五'));
+    expect(asSaid.unmatchedEmphasis).toEqual([]);
   });
 
   it('drops characters that would turn into subtitle markup', () => {

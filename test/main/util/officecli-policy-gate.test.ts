@@ -101,6 +101,17 @@ describe('OfficeCLI runtime policy gate', () => {
     expect(() => gate.verifyOfficeCliRuntimePolicy(fixtureRoot)).toThrow(/no longer denies installed app execution/);
   });
 
+  it.each(['!countOnly', 'true', 'deps.regionLayout && countOnly'])(
+    'rejects a changed Office HTML page-selection condition (%s)', condition => {
+      const file = path.join(fixtureRoot, gate.POLICY_FILES.renderer);
+      const source = fs.readFileSync(file, 'utf8');
+      const changed = source.replace('deps.regionLayout || countOnly', condition);
+      expect(changed).not.toBe(source);
+      fs.writeFileSync(file, changed);
+      expect(() => gate.verifyOfficeCliRuntimePolicy(fixtureRoot)).toThrow(/reviewed argv contract/);
+    },
+  );
+
   it('fails if Office previews regress to the OfficeCLI screenshot backend', () => {
     const bypass = path.join(fixtureRoot, 'src/main/features/office/unsafe-preview.ts');
     fs.writeFileSync(bypass, [

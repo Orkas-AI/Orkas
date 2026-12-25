@@ -4887,18 +4887,24 @@ describe('conversation process metadata formatting', () => {
     ['library_save', { source_path: '/Users/user/work/summary.md', name: 'plans/summary.md' }, 'Save to Library · plans/summary.md'],
     ['library_save', { action: 'checkout', source_path: 'draft.md', name: 'plans/launch.md' }, 'View reference · plans/launch.md'],
     ['project_instructions', { instructions: 'private project instructions' }, 'Update project instructions'],
+    ['submit_handoff', { summary: 'private handoff result', files: ['reports/handoff.md'] }, 'Run action'],
     ['todo_tasks', { action: 'list' }, 'View to-dos'],
     ['todo_tasks', { action: 'get', task_id: 'task-1' }, 'View to-dos'],
     ['todo_tasks', { action: 'create', content: 'private to-do text', due_at: '2026-12-01' }, 'Update to-dos'],
     ['todo_tasks', { action: 'complete', task_id: 'task-1', note: 'private note' }, 'Update to-dos'],
     ['todo_tasks', { action: 'delete', task_id: 'task-1' }, 'Update to-dos'],
-    ['todo_tasks', {}, 'Update to-dos'],
+    ['todo_tasks', {}, 'Run action'],
+    ['auto_tasks', {}, 'Run action'],
     ['auto_tasks', { action: 'list' }, 'View automations'],
     ['auto_tasks', { action: 'get', task_id: 'at_0123abcd' }, 'View automations'],
     ['auto_tasks', { action: 'create', title: 'Weekly sales summary', content: 'private instruction' }, 'Update automations · Weekly sales summary'],
     ['auto_tasks', { action: 'disable', task_id: 'at_0123abcd' }, 'Update automations'],
     ['chat_history', { action: 'search', query: 'release checklist', scope: 'current' }, 'Search conversation · release checklist'],
     ['chat_history', { action: 'read', scope: 'current', page: { mode: 'latest', count: 10 } }, 'View conversation'],
+    ['cross_session_memory', {}, 'Run action'],
+    ['cross_session_memory', { action: 'read', target: 'project', id: 'not-displayed' }, 'View memory · project'],
+    ['cross_session_memory', { action: 'search', target: 'user', query: 'private query' }, 'View memory · user'],
+    ['cross_session_memory', { action: 'batch', target: 'agent' }, 'Update memory · agent'],
     ['cross_session_memory', { action: 'list', target: 'agent' }, 'View memory · agent'],
     [
       'cross_session_memory',
@@ -4922,6 +4928,7 @@ describe('conversation process metadata formatting', () => {
       ['orkas_kb_read', { path: 'plans/launch.md' }, 'View reference · plans/launch.md'],
       ['chat_search', { query: 'release checklist' }, 'Search conversation · release checklist'],
       ['chat_read', { scope: 'current' }, 'View conversation'],
+      ['read_files', { paths: [{ path: 'reports/result.md' }] }, 'Read file · reports/result.md'],
     ];
     for (const [tool, input, expected] of cases) {
       expect(context._formatEventLine({
@@ -5295,6 +5302,11 @@ describe('conversation process metadata formatting', () => {
     ['call_connector_tool', { connector_id: 'Notion' }, 'Use connector · Notion'],
     ['add_custom_connector', { display_name: 'Internal Docs' }, 'Add connector · Internal Docs'],
     ['mcp__Product_Design__review', {}, 'Use connector · Product_Design · review'],
+    ['File: ./drafts/report.md', {}, 'Run action'],
+    ['OUTPUT="./test.log" run', {}, 'Run action'],
+    ['../scripts/run.py', {}, 'Run action'],
+    ['.config', {}, 'Run action'],
+    ['Design-Tools.docs.find', {}, 'Use connector · Design-Tools · docs.find'],
     [
       'browser.navigate',
       { url: 'https://example.com/docs/getting-started' },
@@ -5326,6 +5338,29 @@ describe('conversation process metadata formatting', () => {
     expect(event({ phase: 'start', execution_state: 'proposed' })).not.toContain('Generate audio');
     expect(event({ phase: 'end', duration_ms: 1200 })).toBe('Check narration timing · Done · 1s');
     expect(event({ phase: 'end' })).toBe('Check narration timing · Done · 1s');
+  });
+
+  it.each([
+    ['auto_tasks', 'automations', 'list', 'update', 'get'],
+    ['todo_tasks', 'to-dos', 'list', 'update', 'get'],
+    ['cross_session_memory', 'memory', 'search', 'replace', 'read'],
+  ])('keeps a %s read distinct from an update through empty progress and replay', (name, label, read, write, late) => {
+    const context = loadConversationRenderer();
+    const display = context._createProcessDisplayContext();
+    const event = (id: string, data: Record<string, unknown>) => context._formatEventLine({
+      stream: 'tool', data: { name, id, ...data },
+    }, display);
+    event('read', { phase: 'start', arguments: { action: read } });
+    event('write', { phase: 'start', arguments: { action: write } });
+    expect(event('read', { phase: 'progress', arguments: {}, elapsedSeconds: 2 })).toBe('Started · View ' + label);
+    event('read', { phase: 'start', execution_state: 'proposed' });
+    expect(event('write', { phase: 'end' })).toBe('Update ' + label + ' · Done');
+    expect(event('read', { phase: 'end' })).toBe('View ' + label + ' · Done · 2s');
+    expect(event('read', { phase: 'end' })).toBe('View ' + label + ' · Done · 2s');
+    expect(event('late', { phase: 'start', execution_state: 'proposed' })).toBe('Preparing: Run action');
+    expect(event('late', { phase: 'end', arguments: { action: late } })).toBe('View ' + label + ' · Done');
+    expect(event('unknown', { phase: 'end', arguments: { action: 'other', title: 'private' }, isError: true }))
+      .toBe('Run action · Failed');
   });
 
   it('keeps a speech preparation generic for missing or string arguments and accepts a late structured result', () => {
@@ -6970,7 +7005,7 @@ describe('conversation process metadata formatting', () => {
     expect(createdResource).toMatchObject({ display: 'flex', 'margin-top': '8px' });
     expect(bubbleActions).toMatchObject({ position: 'relative', order: '-1' });
     expect(source).toContain(
-      '<div class="chat-bubble">${planAnnHtml}${referencesHtml}${contentHtml}${attachmentsHtml}${createdAgentHtml}${createdSkillHtml}</div>',
+      '<div class="chat-bubble">${planAnnHtml}${referencesHtml}${todoCardsHtml}${contentHtml}${attachmentsHtml}${createdAgentHtml}${createdSkillHtml}</div>',
     );
     expect(source).toContain(
       '<div class="chat-msg-actions" data-role="msg-actions"></div>',
@@ -7640,6 +7675,26 @@ describe('conversation process metadata formatting', () => {
     expect(firstWait.lifecycleKey).toBe('cli-idle:1');
     expect(activity.lifecycleKey).toBe('cli:fetch-1');
     expect(secondWait.lifecycleKey).toBe('cli-idle:2');
+  });
+
+  it.each(['en', 'zh'])('labels only measured long approval waits within the total on live and replayed rows (%s)', lang => {
+    const context = loadConversationRenderer();
+    const locale = JSON.parse(fs.readFileSync(path.join(__dirname, '../../src/renderer/locales/' + lang + '.json'), 'utf8'));
+    context.t = (key: string, params: any = {}) => (locale[key] || key).replace(/{(\w+)}/g, (_: string, k: string) => params[k]);
+    const label = (wait?: unknown, display = context._createProcessDisplayContext(), total = 2893000) =>
+      context._formatEventLine({ stream: 'tool', data: {
+        name: 'bash', id: 'cmd', phase: 'end', end_to_end_duration_ms: total, duration_ms: 2892500,
+        ...(wait === undefined ? {} : { tool_timing: { total_ms: total, approval_ms: wait } }),
+      } }, display);
+    const normal = label();
+    expect(normal).toContain(lang === 'zh' ? '48分13秒' : '48m 13s');
+    for (const value of [0, 999, -1, '2000', 2893001]) expect(label(value)).toBe(normal);
+    expect(label(1000)).not.toEqual(normal);
+    const display = context._createProcessDisplayContext();
+    const long = label(2890000, display);
+    expect(long).toContain(lang === 'zh' ? '48分13秒（含等待审批 48分10秒）' : '48m 13s (including 48m 10s awaiting approval)');
+    expect(label(2890000)).toBe(long);
+    expect(label(2890000, display)).toBe(long);
   });
 
   it('keeps safe duration and error details without exposing credentials or absolute paths', () => {
@@ -8943,7 +8998,7 @@ describe('conversation auto recipient', () => {
     input.value += '\n> @Writing Helper original quote\nemail@Reviewer';
     context._toggleComposerRecipient(target, a);
     expect(input.value).toBe('review this @Reviewer check sources\n> @Writing Helper original quote\nemail@Reviewer');
-    // D29: prose around a mention gets no default owner; the planner splits it.
+    // Literal mentions in the quote and email add no recipient.
     expect(context._composerSelectedRecipients(target).map((r: any) => r.id)).toEqual(['b']);
     context._toggleComposerRecipient(target, b);
     expect(input.value).toBe('review this check sources\n> @Writing Helper original quote\nemail@Reviewer');
@@ -9113,8 +9168,8 @@ describe('conversation auto recipient', () => {
     expect(modelChip).toMatchObject({ hidden: false, disabled: false });
 
     render('plan this @Orkas Codex implement');
-    expect(modelChip).toMatchObject({ hidden: false, disabled: false });
-    // Only an explicitly addressed model-backed leg needs the model control.
+    expect(modelChip).toMatchObject({ hidden: false, disabled: true });
+    // The control is available for model-backed work and for planned sends.
     for (const text of [
       '@Orkas Codex check this @Writing Helper summarize',
       '@指挥官 plan this @Orkas Codex implement',
@@ -9187,8 +9242,10 @@ describe('conversation auto recipient', () => {
     expect(planned('@FamilyTutor @OtherTutor')).toBe(false);
     expect(planned('@FamilyTutor @OtherTutor check this')).toBe(true);
     expect(planned('@FamilyTutor write it @OtherTutor make a ppt')).toBe(true);
-    expect(planned('写一个登录页 @FamilyTutor 出视觉稿')).toBe(true);
-    expect(planned('帮我翻译 @FamilyTutor')).toBe(true);
+    expect(planned('写一个登录页 @FamilyTutor 出视觉稿')).toBe(false);
+    expect(planned('帮我翻译 @FamilyTutor')).toBe(false);
+    expect(planned('先检查正文 @FamilyTutor，再检查附件 @FamilyTutor')).toBe(false);
+    expect(planned('@指挥官 写一个登录页 @FamilyTutor 出视觉稿')).toBe(true);
     // Commander alone has one possible owner wherever it is named.
     expect(planned('先看一下现状 @指挥官 再定计划')).toBe(false);
     expect(planned('check first @commander review')).toBe(false);
@@ -9370,6 +9427,59 @@ function setupConversationStatusController(context: any, cid = 'c1', options = {
 }
 
 describe('conversation controller settlement', () => {
+  it('hides the previous failure at retry start, even across history recovery, and shows a new failure', () => {
+    const context = loadConversationRenderer();
+    const row = { conversation_id: 'c1', status: 'failed' };
+    const failed = { id: 'old', from: 'commander', failure_kind: 'model', ts: '2026-08-08T12:00:00Z' };
+    context._syncFailedFromHistory('c1', [failed]);
+    const terminal = {
+      type: 'terminal', conversation_id: 'c1', run_id: 'original', status: 'failed',
+      finished_at_ms: Date.parse(failed.ts),
+    };
+    context._syncFailedFromTaskTerminal(terminal);
+    expect(context._convRowStatus(row)).toBe('failed');
+
+    const { hooks } = setupConversationStatusController(context, 'c1', { retryMessageId: failed.id });
+    expect(context._convRowStatus(row)).toBe('idle');
+    context._syncFailedFromHistory('c1', [failed]);
+    hooks.onStreamEvent({ type: 'send_accepted', run_id: 'retry' });
+    context._syncFailedFromTaskTerminal(terminal);
+    context._syncFailedFromHistory('c1', [{ role: 'assistant', _msg_id: failed.id, failed: true, time: failed.ts }]);
+    expect(context._convRowStatus(row)).toBe('idle');
+    context._syncFailedFromTaskTerminal({
+      type: 'terminal', conversation_id: 'c1', run_id: 'retry', status: 'failed',
+      finished_at_ms: Date.parse(failed.ts) + 1000,
+    });
+    expect(context._convRowStatus(row)).toBe('failed');
+  });
+
+  it.each([false, true])('restores a rejected retry only if no newer result arrived (completed: %s)', (completed) => {
+    const context = loadConversationRenderer();
+    const row = { conversation_id: 'c1' };
+    context._syncFailedFromHistory('c1', [{ from: 'commander', failure_kind: 'model' }]);
+    const { hooks, msg } = setupConversationStatusController(context, 'c1', { retryMessageId: 'old' });
+    expect(context._convRowStatus(row)).toBe('idle');
+    if (completed) context._syncFailedFromTaskTerminal({
+      type: 'terminal', conversation_id: 'c1', run_id: 'other', status: 'completed', finished_at_ms: 2000,
+    });
+    hooks.onDone(msg, 'c1', { errored: true, retryFailure: { unconfirmed: false }, sendStatus: 'rejected' });
+    expect(context._convRowStatus(row)).toBe(completed ? 'idle' : 'failed');
+  });
+
+  it('keeps a completed turn authoritative while an older retry is being queued', async () => {
+    const context = loadConversationRenderer();
+    const { hooks, msg } = setupConversationStatusController(context);
+    context.performance = performance;
+    context.apiFetch = async () => ({ status: 400, json: async () => ({ ok: false, retry_unavailable: true }) });
+    context._syncFailedFromTaskTerminal({
+      type: 'terminal', conversation_id: 'c1', run_id: 'completed', status: 'completed', finished_at_ms: 2000,
+    });
+    const retry = context.sendInConversation('c1', 'Retry', { retry_message_id: 'older' });
+    hooks.onDone(msg, 'c1', { errored: true });
+    await retry;
+    expect(context._convRowStatus({ conversation_id: 'c1' })).toBe('idle');
+  });
+
   it.each([
     ['before dispatch', 'failure'],
     ['stream bridge absent', 'failure'],

@@ -8,11 +8,48 @@ import type { CompletionParams, ToolDefinition } from "../src/providers/base.js"
 import type { Message, MessageContent, StreamEvent } from "../src/shared/types.js";
 import type { Model } from "@earendil-works/pi-ai";
 import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
+import { resolveConfiguredPiModel } from "../../main/model/provider_catalog";
 import { Session } from "../src/agent/session.js";
 import { MIRRORED_PI_AI_SERIALIZER_VERSION, restoreHostMessageRoles } from "../src/providers/pi-provider.js";
 import * as fs from "node:fs";
 
 describe("Providers (pi-ai backed)", () => {
+  it.each((['complete', 'stream'] as const).flatMap(method => (['off', 'low'] as const).map(reasoning => [method, reasoning] as const)))
+  ('retains Codex rejection metadata without changing retry classification (%s/%s)', async (method, reasoning) => {
+    const token = Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'fixture' } })).toString('base64url');
+    const provider = createPiProvider({ provider: 'openai-codex', model: 'gpt-6.1-sol', apiKey: `fixture.${token}.fixture` });
+    const failures: any[] = [];
+    try {
+      for (const type of ['error', 'response.failed']) {
+        for (const code of ['invalid_request_error', 'rate_limit_error', 'PRIVATE_CODE']) {
+          const error = { code, param: 'input[0].id', message: 'PRIVATE diagnostic' };
+          const envelope = type === 'error' ? { type, ...error } : { type, response: { error } };
+          const fetch = vi.fn(async () => new Response(`event: ${type}\ndata: ${JSON.stringify(envelope)}\n\n`, {
+            headers: { 'content-type': 'text/event-stream' },
+          }));
+          vi.stubGlobal('fetch', fetch);
+          const params: CompletionParams = { model: 'gpt-6.1-sol', reasoning,
+            messages: [{ role: 'user', content: [{ type: 'text', text: 'Probe' }] }],
+            onRequestFailure: failure => failures.push(failure) };
+          let delivered: unknown;
+          if (method === 'complete') delivered = await provider.complete(params).catch(error => error);
+          else for await (const event of provider.stream(params)) if (event.type === 'error') delivered = event.error;
+          expect(delivered).toBeInstanceOf(ProviderError);
+          // These codes remain diagnostic-only: the former unknown error's
+          // recovery decision, user error and single SDK send are preserved.
+          expect(classifyRetryableError(delivered)).toBe('network');
+          expect((delivered as Error).message).toContain('PRIVATE diagnostic');
+          expect(fetch).toHaveBeenCalledTimes(1);
+          expect(failures.at(-1)).toMatchObject({ httpStatus: 200, phase: 'after_response',
+            source: 'sdk_error', code: code === 'PRIVATE_CODE' ? 'unknown' : code,
+            responsesStatus: { rejected_index: 0, rejected_field: 'id' } });
+        }
+      }
+      expect(failures).toHaveLength(6);
+      expect(JSON.stringify(failures)).not.toContain('PRIVATE');
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it.each([
     ['complete', 'openai-completions'], ['stream', 'openai-completions'],
     ['complete', 'openai-responses'], ['stream', 'openai-responses'],
@@ -1055,8 +1092,11 @@ describe("Providers (pi-ai backed)", () => {
       // The requester approved retaining the official default for unsupported
       // off requests, including when the provider has a configured effort.
       const modelId = scenario === "supported-off" ? "glm-5.2" : "glm-5.3";
-      const model = getBuiltinModel("zai", modelId)!;
-      expect(model).toBeDefined();
+      const resolved = resolveConfiguredPiModel({
+        getPiModel: (provider, id) => getBuiltinModel(provider as never, id as never),
+      }, "zai", modelId);
+      expect(resolved).not.toBeNull();
+      const model = resolved!.model;
       if (scenario === "unsupported-off") expect(model.thinkingLevelMap?.off).toBeNull();
       const unknownModel = { ...model, thinkingLevelMap: undefined };
       const payloads: Record<string, any>[] = [];
@@ -1077,7 +1117,9 @@ describe("Providers (pi-ai backed)", () => {
       vi.stubGlobal("fetch", fetchStub);
       try {
         const provider = createPiProvider({ provider: "zai", model: modelId, apiKey: "synthetic-key",
-          defaultReasoning: "low", ...(scenario === "unknown-off" ? { customModel: unknownModel } : {}) });
+          defaultReasoning: "low",
+          ...(scenario === "unknown-off" ? { customModel: unknownModel }
+            : resolved!.needsCustomModel ? { customModel: model } : {}) });
         const params: CompletionParams = { model: modelId, reasoning: scenario === "explicit-high" ? "high" : "off",
           messages: [{ role: "user", content: [{ type: "text", text: "Prepare a plan" }] }] };
         if (method === "complete") {
@@ -1389,7 +1431,7 @@ describe("Providers (pi-ai backed)", () => {
       const anthropic = await capture("anthropic", "claude-haiku-4-5");
       const google = await capture("google", "gemini-2.5-flash");
       const openrouter = await capture("openrouter", "aion-labs/aion-2.0");
-      const zai = await capture("zai", "glm-4.7");
+      const zai = await capture("zai", "glm-5.3");
       const qwen = await capture("qwen-token-plan", "qwen3.8-max");
       const together = await capture("together", "MiniMaxAI/MiniMax-M3.1-Flash");
 
@@ -1696,6 +1738,7 @@ describe("Providers (pi-ai backed)", () => {
           budgetObserved: true, contextWindow: 1000000, outputLimit: 128000,
           phase: "after_response", code: "unknown", httpStatus: 200,
           source: "sdk_error", lastEvent: "text_delta",
+          ...(failure === "truncated" ? { responseKind: "sse" } : {}),
           aborted: failure === "aborted", elapsedMs: expect.any(Number),
         }]]);
 
@@ -2529,6 +2572,35 @@ describe("pi-provider wrapError", () => {
       expect(onRequestFailure).toHaveBeenCalledTimes(1);
     } finally { vi.unstubAllGlobals(); }
   });
+  it('keeps ambiguous, transient and post-output SSE failures out of keep-count recovery', async () => {
+    const message = 'Trying to keep the first 5000 tokens when the context overflows. However, the model is loaded with context length of only 4096 tokens.';
+    const frame = (error: object) => 'data: ' + JSON.stringify({ error }) + '\n\n';
+    const output = 'data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: 'accepted' } }] }) + '\n\n';
+    const provider = createPiProvider({ provider: 'custom', apiKey: 'fixture', customModel: {
+      id: 'fixture', name: 'fixture', provider: 'custom', api: 'openai-completions',
+      baseUrl: 'https://fixture.invalid/v1', reasoning: false, input: ['text'], contextWindow: 131072, maxTokens: 4096,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    } });
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      for (const body of [
+        frame({ message: message.replace('5000', '4096') }), frame({ message: message.replace('5000', '4095') }),
+        frame({ message: 'Rate limit. ' + message }), frame({ message: 'Too many tokens' }),
+        frame({ message, code: 'content_filter' }), frame({ message, status: 503 }),
+        frame({ message, status: '429' }), frame({ message, code: 12345 }),
+        frame({ message, code: 'rate_limit_exceeded' }), frame({ message, type: 'authentication_error' }),
+        output + frame({ message }),
+      ]) {
+        vi.stubGlobal('fetch', async () => new Response(body, { headers: { 'content-type': 'text/event-stream' } }));
+        const result = await provider.complete({ messages: [{ role: 'user', content: [{ type: 'text', text: 'probe' }] }] })
+          .then(() => undefined, error => error);
+        expect(result).toBeInstanceOf(Error);
+        expect(result).not.toBeInstanceOf(ContextOverflowError);
+      }
+      expect(JSON.stringify(warning.mock.calls)).not.toContain(message);
+    } finally { vi.unstubAllGlobals(); warning.mockRestore(); }
+  });
+
   describe('custom endpoint overflow stated only in an HTTP rejection message', () => {
     // Real bodies: DeepSeek (claude-code-router#895), vLLM ErrorResponse with an
     // integer code, Anthropic Messages, Kimi. None carries a recognized code.

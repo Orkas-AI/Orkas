@@ -5,13 +5,18 @@ export type ProviderCredentialFailure = 'auth' | 'permission' | 'rate_limit' | '
 /** Adapter-owned rejection evidence, distinct from a local payload/transport
  * exception that happens to carry an HTTP-looking status. */
 export function providerRequestWasRejected(error: unknown): boolean {
+  return providerRejectionSource(error) !== undefined;
+}
+
+/** A status inside an accepted stream belongs to the protocol envelope. */
+export function providerRejectionSource(error: unknown): 'request' | 'stream' | undefined {
   let current = error;
   for (let depth = 0; current && typeof current === 'object' && depth < 8; depth++) {
     const record = current as Record<string, unknown>;
-    if (record.providerRequestRejected === true) return true;
+    if (record.providerRequestRejected === true) return record.providerStreamRejection === true ? 'stream' : 'request';
     current = record.cause ?? record.error;
   }
-  return false;
+  return undefined;
 }
 
 const CODE_KINDS: Readonly<Record<string, ProviderCredentialFailure>> = Object.freeze({
@@ -67,6 +72,7 @@ export function providerErrorFacts(error: unknown, includeSerializedMessages = t
     seen.add(current);
     const rec = current as Record<string, unknown>;
     if (rec.name === 'AbortError') codes.push('ABORT_ERR');
+    if (rec.orkas_retry_exhausted === true) codes.push('PROVIDER_RETRIES_EXHAUSTED');
     readStatus(rec.status);
     readStatus(rec.statusCode);
     readStatus(rec.http_status);
@@ -83,7 +89,22 @@ export function providerErrorFacts(error: unknown, includeSerializedMessages = t
   return { status, codes };
 }
 
+export function credentialFailureForStatus(status: number | undefined): ProviderCredentialFailure | null {
+  if (status === 401) return 'auth';
+  if (status === 402) return 'balance';
+  if (status === 403) return 'permission';
+  if (status === 429) return 'rate_limit';
+  return null;
+}
+
 export function providerCredentialFailure(error: unknown, includeSerializedMessages = true): ProviderCredentialFailure | null {
+  // Rotation already resolved the candidate and its policy. Do not reclassify
+  // its terminal decision from the original response or serialized SDK text.
+  const terminal = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+  if (terminal === 'PROVIDER_RETRIES_EXHAUSTED') return null;
+  if (typeof terminal === 'string' && /^PROVIDER_(AUTH|PERMISSION|BALANCE|RATE_LIMIT)_EXHAUSTED$/.test(terminal)) {
+    return CODE_KINDS[terminal.toLowerCase()];
+  }
   const { status, codes } = providerErrorFacts(error, includeSerializedMessages);
   if (status === 402) return 'balance';
   const kinds = new Set(codes.map((code) => {
@@ -94,10 +115,7 @@ export function providerCredentialFailure(error: unknown, includeSerializedMessa
   if (kinds.has('balance') && [...kinds].every((kind) => kind === 'balance' || kind === 'rate_limit')) return 'balance';
   if (kinds.size === 1) return [...kinds][0];
   if (kinds.size > 1) return null;
-  if (status === 401) return 'auth';
-  if (status === 403) return 'permission';
-  if (status === 429) return 'rate_limit';
-  return null;
+  return credentialFailureForStatus(status);
 }
 
 /** Case-insensitive header lookup supporting both WHATWG `Headers` (what
@@ -119,11 +137,13 @@ function headerValue(headers: unknown, name: string): string | undefined {
   return undefined;
 }
 
-/** Milliseconds the provider asked us to wait before retrying a 429, or
- * undefined when no parsable hint exists (the runner then keeps its default
- * backoff). The value is returned as given, with no upper bound: the runner
- * honours it only when recovering a stream cut off by a rate limit, and gives
- * up instead of waiting once the recovery's total wait would pass its cap.
+/** Milliseconds the provider asked us to wait before retrying, or undefined
+ * when no parsable hint exists (the runner then keeps its default backoff).
+ * The value is returned as given, with no upper bound; each consumer applies
+ * its own. The runner honours it on retryable main model requests and gives
+ * up instead of retrying early once the recovery's total wait
+ * would pass its cap. The desktop host keeps the failing model out of new
+ * requests for the hint, clamped to its cooldown cap.
  *
  * SDK-level errors (OpenAI/Anthropic `APIError`, undici response errors)
  * expose the failing response's headers as `.headers` or `.response.headers`;

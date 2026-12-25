@@ -80,6 +80,18 @@ function loadChatUseHelpers(projectId = '', boundIds: string[] = []) {
 }
 
 describe('chat use inline chips', () => {
+  it('keeps cold project drafts readable and only chips bound local agents', () => {
+    // Navigation binds every composer before loading the project bundle. A
+    // persisted @mention must remain authored text while its owner is absent.
+    const h = loadChatUseHelpers('project-a', ['writer']);
+    const text = '@Quinn [研发] 👩‍💻 inspect; @写作助手 draft; @unknown stays';
+    expect(h.composerTokens(text, 'project-chat-input').map((token: any) => token.selection.id))
+      .toEqual(['writer']);
+    expect(h.composerTokens(text, 'chat-input').map((token: any) => token.selection.id))
+      .toEqual(['writer']);
+    expect(h.transform(text)).toBe(text);
+  });
+
   it.each(['chat-input', 'project-chat-input'])('only chips project-bound names in typed or pasted text: %s', (inputId) => {
     const h = loadChatUseHelpers('project-a', ['writer']);
     const text = '@写作助手 draft A; @Orkas Codex inspect B; @Disabled do C';

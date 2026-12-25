@@ -50,7 +50,7 @@ import * as fs from 'node:fs';
 import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { outputPublicationReceipt } from '../../util/output-publication';
+import { outputPublicationReceipt, type OutputPublicationOptions, type OutputRejectionReason } from '../../util/output-publication';
 
 import { createLogger } from '../../logger';
 import { logErrorRef, logPathRef, maskId } from '../../util/log-redact';
@@ -74,7 +74,7 @@ import { getActiveUserId } from '../users';
 import { applyConnectorArgDefaults } from '../../model/core-agent/connector-meta-tools';
 import { listAgentEntries } from '../memory';
 import * as connectors from '../connectors';
-import { createConnectorToolDiscovery, validateDiscoveryParams } from '../connectors/tool-discovery';
+import { ConnectorDiscoveryError, createConnectorToolDiscovery, validateDiscoveryParams } from '../connectors/tool-discovery';
 import { requestActionConfirm, connectorAccountKey } from '../connectors/action_confirm';
 import { connectorActionRisk, isConnectorActionBlocked } from '../connectors/action_policy';
 import { observeTaskDraftResult } from '../connectors/task-created-drafts';
@@ -149,7 +149,8 @@ export type BridgeCapability =
   | 'memory.agent'
   | 'project.context.write'
   | 'outputs.publish'
-  | 'commander.handoff';
+  | 'commander.handoff'
+  | 'submit_handoff';
 
 export interface CommanderHandoffRequest {
   reason: string;
@@ -184,7 +185,8 @@ export interface StartBridgeOpts {
   workingDir?: string;
   signal?: AbortSignal;
   /** Host-owned selection of this turn's observed produced files. */
-  onOutputsPublished?: (paths: string[]) => string[];
+  onSubmitHandoff?: (input: Record<string, unknown>) => Promise<string>;
+  onOutputsPublished?: (paths: string[], options?: OutputPublicationOptions) => string[];
   onAutoTaskSaved?: (taskId: string, title: string) => void;
   onTodoTaskSaved?: (taskId: string, projectId: string, content: string) => void;
   onAutoTaskDeleted?: (taskId: string) => void;
@@ -246,6 +248,7 @@ async function _capabilitiesForRun(
   recordConnectorDisplayName: (id: string, name: string) => void,
 ): Promise<BridgeCapability[]> {
   const capabilities = [...BASE_CAPABILITIES];
+  if (opts.onSubmitHandoff) capabilities.push('submit_handoff');
   if (browserTaskRunId(opts.uid, opts.cid)) capabilities.push('browser');
   if (!opts.projectId || await projectExists(opts.uid, opts.projectId)) {
     capabilities.push('tasks.read', 'tasks.write', 'automation');
@@ -421,7 +424,14 @@ function _buildMethods(
       for (const { instance } of visible) {
         recordConnectorDisplayName(instance.id, instance.display_name);
       }
-      const result = discoverConnectorTools(visible, discoveryParams);
+      let result: ReturnType<typeof discoverConnectorTools>;
+      try {
+        result = discoverConnectorTools(visible, discoveryParams);
+      } catch (error) {
+        // The existing socket error envelope only transports the message.
+        if (error instanceof ConnectorDiscoveryError) throw new Error(`${error.code}: ${error.message}`, { cause: error });
+        throw error;
+      }
       const text = JSON.stringify(result, null, 2);
       if (Buffer.byteLength(text) <= CONNECTOR_RESULT_CAP) return result;
       // Only explicit single-action expansion can exceed the discovery budget.
@@ -560,10 +570,13 @@ function _buildMethods(
           || params.paths.length > 50 || params.paths.some((p) => typeof p !== 'string' || !p.trim())) {
         throw new Error('paths must contain at most 50 non-empty file paths');
       }
-      const paths = [...new Set((params.paths as string[]).map((p) => path.resolve(opts.workingDir!, p)))];
-      if (paths.some((p) => !isPathAllowed(p, [opts.workingDir!]))) throw new Error('output must be inside the current workspace');
-      const accepted = opts.onOutputsPublished!(paths);
-      return outputPublicationReceipt(paths, accepted);
+      const resolved = (params.paths as string[]).map((p) => path.resolve(opts.workingDir!, p));
+      const paths = [...new Set(resolved)];
+      const outside = paths.find(p => !isPathAllowed(p, [opts.workingDir!]));
+      if (outside) throw new Error(`paths[${resolved.indexOf(outside)}]: output must be inside the current workspace`);
+      const rejections = new Map<string, OutputRejectionReason>();
+      const accepted = opts.onOutputsPublished!(paths, { rejections });
+      return outputPublicationReceipt(resolved, accepted, rejections);
     },
   });
 
@@ -635,7 +648,6 @@ function _buildMethods(
       if (target !== 'user' && !(target === 'project' && projectWritable)) {
         throw new Error(projectWritable ? 'target must be "project" or "user"' : 'target must be "user"');
       }
-      const selector = String(params.id || params.old_text || '');
       if (target === 'user') {
         switch (action) {
           case 'list': return memory.toolListReceipt(opts.uid, 'user');
@@ -648,6 +660,12 @@ function _buildMethods(
       assertActive();
       const scope = { project: opts.projectId! };
       const writeOpts = { signal: call.signal, modelWriter: 'cli' as const };
+      const id = typeof params.id === 'string' ? params.id.trim() : '';
+      const oldText = typeof params.old_text === 'string' ? params.old_text : '';
+      if ((action === 'replace' || action === 'remove') && id && oldText.trim()) {
+        throw new Error('id and old_text are mutually exclusive');
+      }
+      const selector = id || oldText;
       switch (action) {
         case 'batch': return memory.toolWriteReceipt(await batchMemoryEntries(opts.uid, scope, params.expected_revision, params.operations, writeOpts));
         case 'add': return memory.toolWriteReceipt(await addMemoryEntry(opts.uid, scope, String(params.content || ''), writeOpts));
@@ -696,6 +714,14 @@ function _buildMethods(
         return result.ok ? { ok: true, path: result.name, bytes: result.bytes } : result;
       },
     });
+  }
+
+  if (capabilities.has('submit_handoff') && opts.onSubmitHandoff) {
+    const submit = opts.onSubmitHandoff;
+    methods.submit_handoff = async params => {
+      assertActive();
+      return submit(params);
+    };
   }
 
   if (capabilities.has('commander.handoff')) Object.assign(methods, {

@@ -12,7 +12,7 @@ import { smallTextMessage } from '../../../src/main/features/video_timeline_rend
 // The production page probe on a controlled DOM: one text element of a given size on a canvas.
 // 2026-11-17 Luna explainer runs scored 58 and 67 for reading on a phone while the old 18 px
 // floor never fired: on a 1080 px wide upright video, 18 px shows as 6 px on a 360 px phone.
-function smallText(width: number, height: number, fontSize: string): Issue[] {
+function smallText(width: number, height: number, fontSize: string, inside?: string): Issue[] {
   const canvas = { left: 0, top: 0, width, height, right: width, bottom: height };
   const box = { left: Math.round(width * 0.2), top: Math.round(height * 0.3), width: 300, height: 80 };
   const rect = { ...box, right: box.left + box.width, bottom: box.top + box.height };
@@ -30,7 +30,8 @@ function smallText(width: number, height: number, fontSize: string): Issue[] {
     id: 'line', tagName: 'SPAN', nodeType: 1, parentElement: body, children: [],
     childNodes: [{ nodeType: 3, textContent: 'Readable line' }],
     style: { ...base, fontSize },
-    getBoundingClientRect: () => rect, getClientRects: () => [rect], closest: () => null, getAttribute: () => null,
+    getBoundingClientRect: () => rect, getClientRects: () => [rect], getAttribute: () => null,
+    closest: (selector: string) => (inside && selector.split(',').some((part) => part.trim() === `[${inside}]`) ? body : null),
     contains: (other: any) => other === text,
     scrollWidth: box.width, clientWidth: box.width, scrollHeight: box.height, clientHeight: box.height,
   };
@@ -62,6 +63,15 @@ describe('small text, judged at the size a phone shows it', () => {
 
   it('still catches the page whose styles were dropped, which falls back to 16 px', () => {
     expect(smallText(1080, 1920, '16px')).toHaveLength(1);
+  });
+
+  // 2026-12-17: an app window built in the page at the app's own sizes was flagged label by
+  // label and the hint asked to enlarge it, which pushes the window toward a poster; its words
+  // are read where the scene moves in on them, like a screenshot's own words.
+  it('leaves the type of an app window built in the page to the move-in, like a screenshot', () => {
+    expect(smallText(1920, 1080, '18px', 'data-orkas-interface')).toEqual([]);
+    expect(smallText(1920, 1080, '18px', 'data-orkas-screen')).toEqual([]);
+    expect(smallText(1920, 1080, '18px', 'data-role')).toHaveLength(1);
   });
 });
 

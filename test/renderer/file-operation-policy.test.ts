@@ -23,6 +23,7 @@ describe('file operation policy', () => {
     'photo.png', 'clip.mp4', 'voice.mp3', 'skills.zip',
     'page.html', 'style.css', 'script.js', 'source.py', 'data.jsonl', 'events.ndjson',
     'config.toml', 'report.tex', 'notes.rst', 'captions.srt', 'captions.vtt',
+    'scene.blend', 'model.glb',
   ])('allows supported chat attachment %s', (name) => {
     expect(policy.canAddToChat(name)).toBe(true);
   });

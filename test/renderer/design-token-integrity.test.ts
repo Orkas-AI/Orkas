@@ -23,6 +23,8 @@ const RUNTIME_INJECTED = new Set([
   '--task-side-panel-header-height', // modules/task-side-panel.js; task_side_panel_e2e_layout.spec.ts
   '--activity-group-height', // modules/web-assist.js, set before `.is-contained` applies it
   '--conv-item-title-inset', // modules/task-unread.js, measured from the sidebar row's title
+  // modules/video-canvas.js, from the view and the film's shape; video_canvas_e2e_layout.spec.ts
+  '--iz', '--middle', '--next-room', '--paper-lines', '--shot-height',
 ]);
 
 function readRendererCss() {

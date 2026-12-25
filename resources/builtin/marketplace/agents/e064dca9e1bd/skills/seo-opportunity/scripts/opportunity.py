@@ -36,10 +36,15 @@ _CSV_COLUMNS = {
 
 
 def _csv_number(text: str) -> float | None:
+    """A numeric cell, or None when it is empty or not a plain number
+    (N/A, <0.1%, 1.2K): that one value is missing, the row is still read."""
     value = (text or "").strip().replace(",", "").replace("\u00a0", "").replace(" ", "")
     if not value or value in ("-", "--"):
         return None
-    number = float(value.rstrip("%"))
+    try:
+        number = float(value.rstrip("%"))
+    except ValueError:
+        return None
     return number / 100 if value.endswith("%") else number
 
 

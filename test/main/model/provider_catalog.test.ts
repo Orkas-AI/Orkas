@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 import { getBuiltinModel } from '@earendil-works/pi-ai/providers/all';
 import { PUBLIC_PROVIDER_MODELS } from '../../../src/main/model/public_model_catalog';
+import { modelThinkingLevels } from '../../../src/main/model/thinking-levels';
 import {
   CATALOG,
   CURATED_MODELS,
@@ -391,6 +392,37 @@ describe('provider_catalog › CURATED_MODELS', () => {
     expect(native).toEqual(original);
   });
 
+  it.each([
+    ['minimax/minimax-m4', 1_000_000, 131_072],
+    ['qwen/qwen4-35b-a3b', 500_000, 65_536],
+  ] as const)('resolves the curated OpenRouter option %s with its own capabilities', (id, contextWindow, maxTokens) => {
+    const catalog = { getPiModel: (provider: string, modelId: string) => (getBuiltinModel as any)(provider, modelId) };
+    expect(resolveConfiguredPiModel(catalog, 'openrouter', id)).toMatchObject({
+      isConfiguredFallback: false,
+      templateModelId: id,
+      model: { id, api: 'openai-completions', contextWindow, maxTokens, input: ['text', 'image'] },
+    });
+  });
+
+  it.each([
+    ['anthropic', 'claude-opus-5-6', 'anthropic-messages', 1_000_000],
+    ['anthropic', 'claude-sonnet-5-6', 'anthropic-messages', 1_000_000],
+    ['openrouter', 'anthropic/claude-opus-5.6', 'anthropic-messages', 1_000_000],
+    ['openrouter', 'anthropic/claude-sonnet-5.6', 'anthropic-messages', 1_000_000],
+    ['openrouter', 'moonshotai/kimi-k3.1-pro', 'openai-completions', 770_000],
+    ['openrouter', 'qwen/qwen4-max', 'openai-completions', 1_000_000],
+    ['openrouter', 'z-ai/glm-5.4', 'openai-completions', 1_048_576],
+  ] as const)('offers %s / %s with its native protocol before receiving Server config', (provider, id, api, contextWindow) => {
+    const catalog = { getPiModel: (providerId: string, modelId: string) => (getBuiltinModel as any)(providerId, modelId) };
+    expect(curatedModelsFor(provider).find(row => row.id === id && !row.hiddenFromPicker)).toBeDefined();
+    expect(isSelectableModel(provider, id)).toBe(true);
+    expect(resolveConfiguredPiModel(catalog, provider, id)).toMatchObject({
+      isConfiguredFallback: false,
+      templateModelId: id,
+      model: { id, api, contextWindow, maxTokens: 128_000, input: ['text', 'image'] },
+    });
+  });
+
   // A reservation is subtracted from the window before the input budget is worked
   // out, so an SDK ceiling near the window leaves a long conversation almost no
   // input: minimax-m3's 512K of 524K capped input at 10,076 tokens, below the
@@ -445,7 +477,7 @@ describe('provider_catalog › CURATED_MODELS', () => {
     expect(native.maxTokens).toBe(945_000);
   });
 
-  it('exposes GLM 5.3 and 5.2 as native runnable Z.AI models', () => {
+  it('keeps GLM 5.3 and 5.2 selectable with their own Z.AI runtime limits', () => {
     const ids = (CURATED_MODELS.zai || []).map((m) => m.id);
     expect(ids).toEqual([
       'glm-5.3',
@@ -458,11 +490,9 @@ describe('provider_catalog › CURATED_MODELS', () => {
       },
     };
     for (const modelId of ids) {
+      expect(isSelectableModel('zai', modelId)).toBe(true);
       expect(resolveConfiguredPiModel(catalog, 'zai', modelId), modelId).toMatchObject({
         requestedModelId: modelId,
-        templateModelId: modelId,
-        isConfiguredFallback: false,
-        needsCustomModel: false,
         model: {
           id: modelId,
           provider: 'zai',
@@ -523,7 +553,7 @@ describe('provider_catalog › CURATED_MODELS', () => {
   });
 
   it('natively resolves GPT-6 tiers and every retained GPT-5.6 tier', () => {
-    const expected = ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6.1-terra',
+    const expected = ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6.1-terra',
       'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'];
     expect((CURATED_MODELS.openai || []).map((m) => m.id)).toEqual(expected);
     expect((CURATED_MODELS['openai-codex'] || []).map((m) => m.id)).toEqual(expected);
@@ -563,6 +593,9 @@ describe('provider_catalog › CURATED_MODELS', () => {
   });
 
   it.each([
+    ['openai', 'gpt-6.3-astra', 'openai-responses', 'https://api.openai.com/v1', 272_000, 128_000],
+    ['openai-codex', 'gpt-6.3-astra', 'openai-codex-responses', 'https://chatgpt.com/backend-api', 272_000, 128_000],
+    ['openrouter', 'openai/gpt-6.3-astra', 'openai-completions', 'https://openrouter.ai/api/v1', 1_050_000, 128_000],
     ['openai', 'gpt-6.2-astra', 'openai-responses', 'https://api.openai.com/v1', 272_000, 128_000],
     ['openai', 'gpt-6.2-sol', 'openai-responses', 'https://api.openai.com/v1', 272_000, 64_000],
     ['openai-codex', 'gpt-6.2-astra', 'openai-codex-responses', 'https://chatgpt.com/backend-api', 272_000, 128_000],
@@ -651,6 +684,7 @@ describe('provider_catalog › CURATED_MODELS', () => {
       .map((m) => m.id)
       .filter((id) => id.startsWith('openai/gpt-'));
     const nativeIds = [
+      'openai/gpt-6.3-astra',
       'openai/gpt-6.2-astra',
       'openai/gpt-6.2-sol',
       'openai/gpt-6.1-sol',
@@ -772,6 +806,7 @@ describe('provider_catalog › CURATED_MODELS', () => {
         api: 'openai-completions',
         baseUrl: 'https://openrouter.ai/api/v1',
         input: ['text'],
+        maxTokens: 4_096,
       },
     });
   });
@@ -1137,7 +1172,7 @@ describe('provider_catalog › CURATED_MODELS', () => {
     }
   });
 
-  it('uses the public API fallback, normalizes catalog metadata, and restores fallback when withdrawn', async () => {
+  it('keeps all release tiers and runtime capabilities when a legacy two-tier cache predates Max', async () => {
     const users = await import('../../../src/main/features/users');
     const storage = await import('../../../src/main/storage');
     const uid = 'publicapicatalogoverride';
@@ -1148,12 +1183,20 @@ describe('provider_catalog › CURATED_MODELS', () => {
         id: 'orkas-llm-1.5',
         name: 'Orkas-1.5',
         recommended: true,
-        includedModels: ['DeepSeek V4.1 Flash', 'GPT-6 Luna', 'Claude-Sonnet-5', 'Gemini-3.8 Flash'],
+        includedModels: ['DeepSeek V4.1 Flash', 'GPT-6 Luna', 'Claude Haiku 5.5', 'Gemini Helium'],
       },
       expect.objectContaining({
         id: 'orkas-llm-1.5-pro',
         name: 'Orkas-1.5 Pro',
-        includedModels: ['GPT-6.1 Sol', 'Claude Opus 5.5', 'Kimi K3'],
+        includedModels: ['GPT-6.2 Sol', 'Claude Sonnet 5.6', 'Gemini 4 Neon'],
+      }),
+      expect.objectContaining({
+        id: 'orkas-llm-1.5-max',
+        name: 'Orkas-1.5 Max',
+        includedModels: ['GPT-6.3 Astra', 'Claude Opus 5.6', 'Gemini 4 Carbon'],
+        contextWindow: 272_000,
+        maxTokens: 32_000,
+        maxInputImages: 20,
       }),
     ];
     try {
@@ -1183,20 +1226,13 @@ describe('provider_catalog › CURATED_MODELS', () => {
           },
         },
       });
-      expect(curatedModelsFor('orkas-api')).toEqual([{
-        id: 'orkas-llm-1.5',
-        name: 'Orkas-1.5 Dynamic',
-        recommended: true,
-        description: 'Catalog daily paragraph.',
-        includedModels: ['DeepSeek V5', 'Future Display Model'],
-        maxInputImages: 12,
-      }, {
-        id: 'orkas-llm-1.5-pro',
-        name: 'Orkas-1.5 Pro Dynamic',
-        description: 'Catalog complex paragraph.',
-        includedModels: ['GPT Next', 'Claude Next'],
-        template: 'gpt-5.5',
-      }]);
+      const cached = curatedModelsFor('orkas-api');
+      expect(cached).toEqual([
+        { ...builtin[0], maxInputImages: 12 }, builtin[1], builtin[2],
+      ]);
+      expect(cached[1]).toMatchObject({ template: 'gpt-5.5' });
+      expect(cached[0]).not.toHaveProperty('description');
+      expect(cached[1]).not.toHaveProperty('description');
 
       storage.writeJsonSync(file, {
         version: 1,
@@ -1214,7 +1250,7 @@ describe('provider_catalog › CURATED_MODELS', () => {
     const uid = 'publicapicataloginvaliddescription';
     users.activateUser(uid);
     const file = modelCatalogFixtureFile(uid);
-    const builtinIds = ['orkas-llm-1.5', 'orkas-llm-1.5-pro'];
+    const builtinIds = ['orkas-llm-1.5', 'orkas-llm-1.5-pro', 'orkas-llm-1.5-max'];
     const invalidDescriptions: unknown[] = ['', '   ', 'x'.repeat(501), 42, { zh: 'not-a-string' }];
     try {
       for (const [index, description] of invalidDescriptions.entries()) {
@@ -1248,7 +1284,7 @@ describe('provider_catalog › CURATED_MODELS', () => {
     const uid = 'publicapicataloginvalid';
     users.activateUser(uid);
     const file = modelCatalogFixtureFile(uid);
-    const builtinIds = ['orkas-llm-1.5', 'orkas-llm-1.5-pro'];
+    const builtinIds = ['orkas-llm-1.5', 'orkas-llm-1.5-pro', 'orkas-llm-1.5-max'];
     const invalidLists: unknown[] = [
       ['valid', '   '],
       Array.from({ length: 13 }, (_, index) => `Model ${index}`),
@@ -1431,6 +1467,26 @@ describe('provider_catalog › CURATED_MODELS', () => {
     } finally {
       fs.rmSync(path.dirname(file), { recursive: true, force: true });
     }
+  });
+
+  it.each(['glm-5.2', 'glm-5.1'])('preserves the saved Z.ai %s selection and its Off setting after SDK removal', (savedId) => {
+    const getPiModel = (provider: string, id: string) =>
+      id === 'glm-5.2' ? undefined : getBuiltinModel(provider as never, id as never);
+
+    expect(isSelectableModel('zai', savedId)).toBe(true);
+    const resolved = resolveConfiguredPiModel({ getPiModel }, 'zai', savedId);
+    expect(resolved?.needsCustomModel).toBe(true);
+    expect(resolved?.model).toMatchObject({
+      id: 'glm-5.2',
+      provider: 'zai',
+      api: 'openai-completions',
+      baseUrl: 'https://api.z.ai/api/coding/paas/v4',
+      contextWindow: 1_000_000,
+      maxTokens: 131_072,
+      thinkingLevelMap: { off: 'none' },
+      compat: { thinkingFormat: 'zai', zaiToolStream: true },
+    });
+    expect(modelThinkingLevels(resolved!.model)).toEqual(['off', 'high', 'max']);
   });
 
   it('resolves configured model ids by cloning a same-family pi-ai template', async () => {
@@ -1931,12 +1987,20 @@ it('describes the existing public API models with their product-facing names', (
         id: 'orkas-llm-1.5',
         name: 'Orkas-1.5',
         recommended: true,
-        includedModels: ['DeepSeek V4.1 Flash', 'GPT-6 Luna', 'Claude-Sonnet-5', 'Gemini-3.8 Flash'],
+        includedModels: ['DeepSeek V4.1 Flash', 'GPT-6 Luna', 'Claude Haiku 5.5', 'Gemini Helium'],
       }),
       expect.objectContaining({
         id: 'orkas-llm-1.5-pro',
         name: 'Orkas-1.5 Pro',
-        includedModels: ['GPT-6.1 Sol', 'Claude Opus 5.5', 'Kimi K3'],
+        includedModels: ['GPT-6.2 Sol', 'Claude Sonnet 5.6', 'Gemini 4 Neon'],
+      }),
+      expect.objectContaining({
+        id: 'orkas-llm-1.5-max',
+        name: 'Orkas-1.5 Max',
+        includedModels: ['GPT-6.3 Astra', 'Claude Opus 5.6', 'Gemini 4 Carbon'],
+        contextWindow: 272_000,
+        maxTokens: 32_000,
+        maxInputImages: 20,
       }),
     ]);
   });
@@ -1959,14 +2023,16 @@ it('openrouter Claude shortcuts keep every Claude 5 variant', () => {
       .map((m) => m.id)
       .filter((id) => id.includes('/claude-'));
     expect(claudeIds).toEqual([
+      'anthropic/claude-opus-5.6',
+      'anthropic/claude-sonnet-5.6',
       'anthropic/claude-opus-5.5',
-      'anthropic/claude-opus-5',
+      'anthropic/claude-sonnet-5.5',
+      'anthropic/claude-haiku-5.5',
       'anthropic/claude-fable-5.2',
       'anthropic/claude-fable-5.1',
+      'anthropic/claude-opus-5',
       'anthropic/claude-fable-5',
-      'anthropic/claude-sonnet-5.5',
       'anthropic/claude-sonnet-5',
-      'anthropic/claude-haiku-5.5',
     ]);
   });
 

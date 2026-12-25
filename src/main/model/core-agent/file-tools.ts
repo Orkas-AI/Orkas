@@ -27,6 +27,7 @@
  */
 
 import { lookupSkillRuntimeRef } from './skill-runtime-ref';
+import { parameterError } from '../../../../bin/tool-parameter-errors.cjs';
 import { fileFailure, type FileFailureDiagnostic } from '../../../core-agent/src/tools/file-diagnostics';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
@@ -39,9 +40,13 @@ import {
   statFile,
   readRange,
   readImageAsJpeg,
+  imagePreview,
+  readArchiveSource,
+  readArchiveRange,
   getExtractedText,
   getCachedMeta,
   kindOf,
+  isRichDocument,
   NON_TEXT_FILE_EXTENSIONS,
   NoTextError,
   resolveTextEncoding,
@@ -49,19 +54,21 @@ import {
   UnsupportedFileKindError,
   type FileMeta,
 } from '../../features/file_indexer';
+import { ZipReadError } from '../../util/zip-reader';
 import { userMarketplaceSkillsDir, userSkillsDir } from '../../paths';
 import { chatAttachmentDirForConversation } from '../../util/project-layout';
 import { getWorkspacePath, workspaceAccessError } from '../../features/user_workspace';
 import { isPathAllowed, resolveSandboxRoot } from '../../util/path-sandbox';
 import { localAccessAllowsOutsideWorkspace, localAccessRequiresSensitiveApproval } from '../../features/permissions';
 import { locationOnlyRead, sensitivePathReasons } from '../../features/local_access_policy';
+import { withApprovalProgress } from './approval-timing';
 import { requestBashDecision } from './bash-permissions';
 import { macosTccSensitivePath } from '../../util/macos-tcc';
 import { parseSkillPath } from '../../features/expert_signals/skill_path';
 import { isSkillEnabled } from '../../features/component_enabled';
 import { recordRead } from './read-tracker';
 import { issueFileRevision } from './file-revision';
-import { formatSearchFileResults, type SearchFileHit } from './search-file-result';
+import { fileToolReadPath, formatSearchFileResults, type SearchFileHit } from './search-file-result';
 import { formatGrepFileResults, formatGrepSnippet, type GrepHit } from './grep-file-result';
 import { logErrorRef, logPathRef, maskId } from '../../util/log-redact';
 import {
@@ -153,6 +160,9 @@ export interface FileToolsOpts {
    *  channels for those resources, and a sandbox-level lock keeps the LLM
    *  honest even when its prompt strays. */
   readOnlyExtraRoots?: readonly string[];
+  /** Resolved read-only roots skipped by search_files without a root.
+   * This never grants access or removes a workspace, attachment or editable root. */
+  explicitSearchRoots?: ReadonlySet<string>;
   /** Mutable read-only roots granted after runner construction by a trusted
    * rich-message resolver. Never populated from raw model/renderer paths. */
   runtimeReadOnlyRoots?: readonly string[];
@@ -307,11 +317,12 @@ export function isPortableSkillDocumentPath(absPath: string): boolean {
   }
 }
 
-function pdfExtractionAttributes(meta: FileMeta | null): string[] {
+function pdfExtractionAttributes(meta: FileMeta | null, standalone = true): string[] {
   const attrs = meta?.extractionEmpty ? ['extraction="empty_pages"'] : [];
   const coverage = meta?.pdfPagesWithoutText;
   if (coverage) {
-    attrs.push(`no_text_pages="${coverage.ranges}"`, 'visual_tool="pdf_render"');
+    attrs.push(`no_text_pages="${coverage.ranges}"`);
+    if (standalone) attrs.push('visual_tool="pdf_render"');
     if (coverage.truncated) attrs.push('no_text_pages_truncated="true"');
   }
   return attrs;
@@ -323,11 +334,12 @@ function pdfExtractionAttributes(meta: FileMeta | null): string[] {
  *  numbers. The `<n>\t` prefix is a DISPLAY annotation — NOT part of the file —
  *  so `edit_file` old_string must omit it. Returns the numbered text plus the
  *  last line number shown (for the `lines="a-b"` header). */
-function addLineNumbers(text: string, startLine: number): { text: string; lastLine: number } {
+function addLineNumbers(text: string, startLine: number, showNumbers = true): { text: string; lastLine: number } {
   if (text === '') return { text: '', lastLine: startLine };
   const endsWithNewline = text.endsWith('\n');
   const lines = text.split('\n');
   if (endsWithNewline) lines.pop(); // drop the '' that trails a final newline
+  if (!showNumbers) return { text, lastLine: startLine + lines.length - 1 };
   const numbered = lines.map((line, i) => `${startLine + i}\t${line}`).join('\n');
   const lastLine = startLine + lines.length - 1;
   return { text: endsWithNewline ? `${numbered}\n` : numbered, lastLine };
@@ -354,21 +366,6 @@ function fileReadBatchObservation(
   };
 }
 
-function permissionWaitProgress(ctx: ToolContext | undefined, operation: string): (elapsedMs: number) => void {
-  return (elapsedMs: number) => {
-    ctx?.emitProgress?.({
-      phase: 'permission',
-      message: `Waiting for user approval for ${operation}`,
-      data: {
-        heartbeat: true,
-        userAction: true,
-        elapsedMs,
-        timeoutMs: elapsedMs + 60_000,
-      },
-    });
-  };
-}
-
 function guardPath(opts: FileToolsOpts, abs: string): string | null {
   const roots = allowedRoots(opts);
   if (!(roots.length && isPathAllowed(abs, roots)) && !localAccessAllowsOutsideWorkspace()) {
@@ -391,7 +388,7 @@ async function gateSensitivePathAccess(
   const reasons = sensitivePathReasons(abs, 'read', { trustedRoots });
   if (!reasons.length) return null;
   const folderRead = locationOnlyRead(abs, { trustedRoots });
-  const decision = await requestBashDecision({
+  const decision = await withApprovalProgress(ctx, `Waiting for user approval for ${operation}`, onWaiting => requestBashDecision({
     uid: opts.userId,
     cid: opts.cid ?? '',
     agentId: opts.agentId ?? '',
@@ -402,8 +399,8 @@ async function gateSensitivePathAccess(
     taskTarget: resolveSandboxRoot(abs),
     reasons,
     ...(folderRead ? { folderRead } : {}),
-    onWaiting: permissionWaitProgress(ctx, operation),
-  });
+    onWaiting,
+  }));
   if (decision !== 'deny') return null;
   return errText(
     'E_SENSITIVE_PATH_DENIED',
@@ -551,10 +548,6 @@ export function createProgramSourceLoader(opts: FileToolsOpts): ProgramSourceLoa
   };
 }
 
-function isExtractableRichKind(kind: string): boolean {
-  return kind === 'pdf' || kind === 'docx' || kind === 'spreadsheet' || kind === 'presentation';
-}
-
 type ReadAddress = {
   charStart?: number;
   charEnd?: number;
@@ -681,7 +674,7 @@ function createReadFileTool(
       type: 'object',
       additionalProperties: false,
       properties: {
-        path: { type: 'string', minLength: 1, description: 'Path relative to the working directory, a visible absolute path, or @skill/<read-ref>[/relative-path] for a Skill advertised in this run.' },
+        path: { type: 'string', minLength: 1, description: 'Relative to the working directory, visible absolute, or @skill/<read-ref>[/relative-path] for an advertised Skill.' },
         range: taggedReadRangeSchema(),
       },
       required: ['path'],
@@ -737,12 +730,18 @@ function createReadFileTool(
             os_code: osCode,
             error: logErrorRef(err),
           });
+          const recovery = resolvedPath.skillRef || path.isAbsolute(raw)
+            ? 'If the user supplied this exact path, ask for the correct accessible path or an attachment. '
+              + (resolvedPath.skillRef
+                ? 'If you inferred the path, use search_files to locate the source before asking the user.'
+                : 'If you inferred the directory, try the supplied relative path in the working directory first. '
+                  + 'If still missing, use search_files to locate the source without the guessed root. Ask if absent or ambiguous.')
+            : 'Use search_files within the authorized scope to locate only this missing file. '
+              + 'Use the returned read_path for an unambiguous match. Ask if absent or ambiguous.';
           const content = errText('E_NOT_FOUND', detail)
             + '\n\n<missing-file-recovery>\n'
             + 'Do not infer this file\'s contents. For your own earlier write, use its confirmed saved path from the successful tool result. '
-            + 'If the user supplied this exact path, ask for the correct accessible path or an attachment. '
-            + 'If you inferred the path, use search_files to locate the source before asking the user.\n'
-            + '</missing-file-recovery>';
+            + 'Only for required inputs: ' + recovery + '\n</missing-file-recovery>';
           return { content, isError: true };
         }
         if (osCode === 'EACCES' || osCode === 'EPERM') {
@@ -772,15 +771,35 @@ function createReadFileTool(
         };
       }
 
-      const kind = kindOf(abs);
-      const portableSkillDocument = isPortableSkillDocumentPath(abs);
+      const outerKind = kindOf(abs);
+      const archiveEntry = input.archive_entry as string | undefined;
+      if (archiveEntry !== undefined && outerKind !== 'archive') {
+        return { content: errText('E_BAD_INPUT', 'archive_entry requires a ZIP path.'), isError: true };
+      }
+      const isZip = outerKind === 'archive';
+      const portableSkillDocument = !isZip && isPortableSkillDocumentPath(abs);
       try {
+        if (isZip && input.rawText && !archiveEntry) {
+          return { content: errText('E_RAW_TEXT_UNSUPPORTED', 'List the ZIP without raw_text, then select a text file with archive_entry.'), isError: true };
+        }
+        if (isZip && !input.rawText && !input.metadataOnly && readFilesInlineTokenBudget(ctx) === 0) {
+          return readFilesBudgetError(input.multiFileBatch === true);
+        }
+        const archive = isZip && (archiveEntry !== undefined || !input.metadataOnly)
+          ? await withReadFilesExtractionSlot(ctx.signal, () => readArchiveSource(opts.userId, abs, archiveEntry))
+          : undefined;
+        const kind = archive?.meta.kind ?? outerKind;
+        const fileAttrs = [`path="${displayPath}"`, `kind="${kind}"`];
+        if (archiveEntry) {
+          const escaped = archiveEntry.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+          fileAttrs.push(`archive_entry="${escaped}"`);
+        }
         if (input.rawText === true) {
           if (kind !== 'text') {
             return {
               content: errText(
                 'E_RAW_TEXT_UNSUPPORTED',
-                `${displayPath}: raw_text supports plain-text files only (kind=${kind}). For PDF and Office documents, omit raw_text.`,
+                `${displayPath}: raw_text supports plain-text files only (kind=${kind}). For PDF and Office documents including ODT, omit raw_text.`,
               ),
               isError: true,
             };
@@ -788,16 +807,17 @@ function createReadFileTool(
           const maxBytes = Math.max(1, Math.trunc(
             opts.rawTextMaxBytes ?? 8 * 1024 * 1024,
           ));
-          if (sourceStat.size > maxBytes) {
+          const size = archive?.meta.bytes ?? sourceStat.size;
+          if (size > maxBytes) {
             return {
               content: errText(
                 'E_RAW_TEXT_LIMIT',
-                `${displayPath}: ${sourceStat.size} bytes exceeds the ${maxBytes}-byte raw_text limit. Read bounded ranges instead.`,
+                `${displayPath}: ${size} bytes exceeds the ${maxBytes}-byte raw_text limit. Read bounded ranges instead.`,
               ),
               isError: true,
             };
           }
-          const bytes = await fileSystemForPath(abs).promises.readFile(abs);
+          const bytes = archive?.data ?? await fileSystemForPath(abs).promises.readFile(abs);
           let content: string;
           // Decoded text is not the file's bytes, so it carries no hash or edit evidence.
           if (input.encoding && input.encoding !== 'utf-8') {
@@ -809,7 +829,7 @@ function createReadFileTool(
             }
             return {
               content: JSON.stringify({ path: displayPath, encoding, content, total_chars: content.length }),
-              observations: {
+              observations: archive ? undefined : {
                 fileReads: [{ path: abs, charRange: [0, content.length], lineRange: [1, content.split('\n').length] }],
               },
             };
@@ -826,6 +846,9 @@ function createReadFileTool(
             };
           }
           const sourceHash = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+          if (archive) {
+            return { content: JSON.stringify({ path: displayPath, content, total_chars: content.length, file_hash: sourceHash }) };
+          }
           const revision = input.includeRevision === true
             ? issueFileRevision(ctx, abs, bytes.length, sourceHash)
             : undefined;
@@ -850,20 +873,24 @@ function createReadFileTool(
         }
 
         if (input.metadataOnly === true) {
-          const meta = kind === 'image'
-            ? null
-            : kind === 'text'
-              ? await statFile(opts.userId, abs)
-              : await withReadFilesExtractionSlot(ctx.signal, () => statFile(opts.userId, abs, {
-                includePdfTextCoverage: kind === 'pdf',
-              }));
+          let meta: FileMeta | null;
+          if (kind === 'image') {
+            meta = archive?.meta ?? null;
+          } else if (archive) {
+            meta = (await withReadFilesExtractionSlot(ctx.signal, () => readArchiveRange(archive, { maxContentChars: 0 }))).meta;
+          } else if (kind === 'text') {
+            meta = await statFile(opts.userId, abs);
+          } else {
+            meta = await withReadFilesExtractionSlot(ctx.signal, () => statFile(opts.userId, abs, {
+              includePdfTextCoverage: kind === 'pdf',
+            }));
+          }
           const sourceBytes = meta?.bytes ?? sourceStat.size;
           const attrs = [
-            `path="${displayPath}"`,
-            `kind="${kind}"`,
+            ...fileAttrs,
             `bytes="${sourceBytes}"`,
             ...(meta?.totalChars !== undefined ? [`total_chars="${meta.totalChars}"`] : []),
-            ...pdfExtractionAttributes(meta),
+            ...pdfExtractionAttributes(meta, !isZip),
           ];
           log.info('read_files metadata loaded', {
             user_id: maskId(opts.userId),
@@ -877,9 +904,11 @@ function createReadFileTool(
         }
 
         if (kind === 'image') {
-          const img = await readImageAsJpeg(opts.userId, abs);
+          const img = archive
+            ? await withReadFilesExtractionSlot(ctx.signal, () => imagePreview(archive.data))
+            : await readImageAsJpeg(opts.userId, abs);
           const previewDimensions = `${img.width}x${img.height}`;
-          const header = `<file path="${displayPath}" kind="image" bytes="${img.bytes}" `
+          const header = `<file ${fileAttrs.join(' ')} bytes="${img.bytes}" `
             + `source_dimensions="${img.sourceWidth}x${img.sourceHeight}" preview_dimensions="${previewDimensions}" `
             + `compressed="${previewDimensions} color JPEG q=70"/>`;
           log.info('read_files image loaded', {
@@ -891,6 +920,7 @@ function createReadFileTool(
           return {
             content: `${header}\nImage loaded — the compressed color JPEG follows as a user-turn image.`,
             images: [{ data: img.base64, mediaType: img.mediaType }],
+            observations: archive ? undefined : { imageReads: [{ path: abs, hash: img.sourceHash }] },
           };
         }
 
@@ -907,10 +937,10 @@ function createReadFileTool(
         // A first rich-document read prepares the extraction cache in this
         // same tool call. This removes the model-visible stat/read handshake
         // while retaining file_indexer's cache and extraction implementation.
-        if (kind !== 'text') {
+        if (!archive && kind !== 'text') {
           await withReadFilesExtractionSlot(ctx.signal, () => statFile(opts.userId, abs));
         }
-        const result = await readRange(opts.userId, abs, {
+        const rangeOptions = {
           // The shared estimator charges at least one token per four UTF-16
           // units. No larger body can fit, even before headers and preludes.
           maxContentChars: readFilesInlineTokenBudget(ctx, portableSkillDocument) * 4,
@@ -928,7 +958,10 @@ function createReadFileTool(
                   ? { charEnd: behavior.defaultCharLimit }
                   : {}),
             }),
-        });
+        };
+        const result = archive
+          ? await withReadFilesExtractionSlot(ctx.signal, () => readArchiveRange(archive, rangeOptions))
+          : await readRange(opts.userId, abs, rangeOptions);
 
         // Capture the requested/default page after EOF clamping but before
         // budget clipping. File pagination alone cannot describe completeness
@@ -965,7 +998,7 @@ function createReadFileTool(
           executionReadPrelude,
           result.notUtf8 ? READ_NOT_UTF8_RECOVERY : '',
         ].filter(Boolean).join('\n\n');
-        const extractionAttrs = pdfExtractionAttributes(result.meta);
+        const extractionAttrs = pdfExtractionAttributes(result.meta, !isZip);
         const renderPage = (body: string, includePrelude = true) => {
           const ce = cs + body.length;
           const requestComplete = ce === requestedPageEnd;
@@ -976,10 +1009,10 @@ function createReadFileTool(
             ? requestedPageEnd : Math.min(total, ce + READ_FILES_DEFAULT_SLICE_CHARS);
           // Number the lines for display (the model thinks in lines for code);
           // char offsets remain the addressing/paging unit.
-          const { text: numberedContent, lastLine } = addLineNumbers(body, result.startLine);
+          // Extracted line numbers can conflict with worksheet addresses.
+          const { text: numberedContent, lastLine } = addLineNumbers(body, result.startLine, kind !== 'spreadsheet');
           const attrs = [
-            `path="${displayPath}"`,
-            `kind="${kind}"`,
+            ...fileAttrs,
             `total_chars="${total}"`,
             `covered="${cs}-${ce}"`,
             `lines="${result.startLine}-${lastLine}"`,
@@ -1029,6 +1062,9 @@ function createReadFileTool(
             ...(result.encoding ? { encoding: result.encoding } : {}),
             ...(result.notUtf8 ? { not_utf8: true } : {}),
           });
+          // A ZIP listing or member is not the outer file's content. Do not
+          // merge its cursor with other members or establish an edit baseline.
+          if (isZip) return { content: page.content };
           // skill_invoked attribution: when the LLM reads a SKILL.md body through
           // read_files, the body is the progressive-disclosure "use this skill"
           // signal (per Claude Code conventions). Emit AFTER the successful
@@ -1110,13 +1146,17 @@ function createReadFileTool(
         };
       } catch (err) {
         ctx.signal?.throwIfAborted();
+        if (err instanceof ZipReadError) {
+          return { content: errText(err.code, err.message), isError: true };
+        }
         if (err instanceof TextEncodingMismatchError) {
           log.info('read_files encoding rejected', { user_id: maskId(opts.userId), path: logPathRef(abs), encoding: err.encoding });
           return textEncodingMismatch(displayPath, err.encoding);
         }
         if (err instanceof NoTextError) {
           log.warn('read_files no text', { user_id: maskId(opts.userId), path: logPathRef(abs) });
-          return { content: errText('E_NO_TEXT', `${displayPath}: ${err.kind} has no text representation`), isError: true };
+          const hint = err.kind === 'audio' || err.kind === 'video' ? ' Use metadata_only=true for file metadata.' : '';
+          return { content: errText('E_NO_TEXT', `${displayPath}: ${err.kind} has no text representation${hint}`), isError: true };
         }
         if (err instanceof UnsupportedFileKindError) {
           log.warn('read_files unsupported kind', { user_id: maskId(opts.userId), path: logPathRef(abs), kind: err.kind });
@@ -1201,7 +1241,7 @@ function readBatchFailure(results: readonly ToolResult[], inputFailure?: FileFai
 /** Unified one-or-many reader. It deliberately delegates every item to the
  * same internal reader so scope checks, rich-file handling,
  * line-number rendering, skill attribution, and OCC stamps stay identical. */
-function createReadFilesTool(opts: FileToolsOpts): AgentTool {
+export function createReadFilesTool(opts: FileToolsOpts): AgentTool {
   // Ordinary batch reads default to a bounded slice. Portable skill documents
   // use their wider shared allowance. The delegated reader classifies them
   // after the access gate and reports explicit ranges when pagination is needed.
@@ -1210,7 +1250,7 @@ function createReadFilesTool(opts: FileToolsOpts): AgentTool {
     name: 'read_files',
     executionMode: 'parallel',
     description:
-      'Read one or more visible files; use ranges to inspect structure or samples. PDF and Office files are prepared automatically when raw_text is omitted. For text, read_status marks the requested page as unread, partial, or complete (clamped to EOF). Use remaining_request_range to finish an unread or partial page; has_more/next_range paginate the file. Use metadata_only for metadata.',
+      'Read one or more existing files. Use ranges for structure or samples. PDF and Office files, including ODT, extract when raw_text is omitted. Audio/video need metadata_only. read_status: unread, partial or complete (clamped to EOF). Finish pages with remaining_request_range, paginate with has_more/next_range.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -1219,12 +1259,13 @@ function createReadFilesTool(opts: FileToolsOpts): AgentTool {
           type: 'array',
           minItems: 1,
           maxItems: READ_FILES_MAX_ITEMS,
-          description: `At most ${READ_FILES_MAX_ITEMS} files per call. Split larger input sets into separate batches.`,
+          description: `At most ${READ_FILES_MAX_ITEMS} files per call. Split larger batches.`,
           items: {
             type: 'object',
             additionalProperties: false,
             properties: {
-              path: { type: 'string', minLength: 1, description: 'Path relative to the working directory, a visible absolute path, or @skill/<read-ref>[/relative-path] for a Skill advertised in this run.' },
+              path: { type: 'string', minLength: 1, description: 'Use the supplied filename relative to the working directory, visible absolute path, or advertised @skill/<read-ref>[/path].' },
+              archive_entry: { type: 'string', minLength: 1, description: 'ZIP only. Omit to list files, or give an exact listed name to read one document/image.' },
               range: taggedReadRangeSchema(),
               encoding: { type: 'string', minLength: 1, description: 'Decode a non-UTF-8 text file with this encoding label, such as gb18030, big5, shift_jis or utf-16le. Fails if the bytes are invalid for it.' },
               include_revision: {
@@ -1237,7 +1278,7 @@ function createReadFilesTool(opts: FileToolsOpts): AgentTool {
         },
         metadata_only: {
           type: 'boolean',
-          description: 'Prepare document extraction and return metadata for every path without file or image bodies.',
+          description: 'Metadata without file bodies. For images omit for source_dimensions and preview_dimensions.',
         },
         raw_text: {
           type: 'boolean',
@@ -1250,24 +1291,15 @@ function createReadFilesTool(opts: FileToolsOpts): AgentTool {
     },
     async execute(input, ctx) {
       if (!Array.isArray(input.paths) || input.paths.length === 0) {
-        return { content: errText('E_BAD_INPUT', '`paths` must be a non-empty array'), isError: true };
+        return parameterError('`paths` must be a non-empty array of {path} objects.', ['paths']);
       }
       if (input.paths.length > READ_FILES_MAX_ITEMS) {
-        return {
-          content: errText('E_BAD_INPUT', `read_files accepts at most ${READ_FILES_MAX_ITEMS} files per call`),
-          isError: true,
-        };
+        return parameterError(`read_files accepts at most ${READ_FILES_MAX_ITEMS} files per call`, ['paths']);
       }
       const requests: unknown[] = input.paths;
       const rawText = input.raw_text === true;
       if (rawText && input.metadata_only === true) {
-        return {
-          content: errText(
-            'E_BAD_INPUT',
-            'read_files raw_text cannot be combined with metadata_only.',
-          ),
-          isError: true,
-        };
+        return parameterError('read_files raw_text cannot be combined with metadata_only.', ['raw_text', 'metadata_only']);
       }
       // Validation failures use the same ordered per-item results as missing
       // or unreadable files. Invalid items never reach the scoped reader.
@@ -1291,6 +1323,9 @@ function createReadFilesTool(opts: FileToolsOpts): AgentTool {
         if (typeof request.path !== 'string' || !request.path) {
           return invalid('`path` must be a non-empty string');
         }
+        if (request.archive_entry !== undefined && (typeof request.archive_entry !== 'string' || !request.archive_entry)) {
+          return invalid('archive_entry must be a non-empty file name from the ZIP directory.');
+        }
         if (rawText && request.range !== undefined) {
           return invalid('raw_text cannot be combined with ranges');
         }
@@ -1303,6 +1338,7 @@ function createReadFilesTool(opts: FileToolsOpts): AgentTool {
         }
         const item = {
           path: request.path,
+          ...(request.archive_entry !== undefined ? { archive_entry: request.archive_entry } : {}),
           ...(encoding ? { encoding } : {}),
           ...(rawText && request.include_revision === true ? { includeRevision: true } : {}),
         };
@@ -1358,19 +1394,23 @@ function createReadFilesTool(opts: FileToolsOpts): AgentTool {
           results.push(result);
         }
         const files = results.map((result, index) => {
-          const requestedPath = String(normalized[index].path);
+          const request = normalized[index];
+          const target = {
+            requested_path: String(request.path),
+            ...('archive_entry' in request ? { archive_entry: request.archive_entry } : {}),
+          };
           if (result.isError) {
-            return { requested_path: requestedPath, ok: false, error: result.content };
+            return { ...target, ok: false, error: result.content };
           }
           try {
             return {
-              requested_path: requestedPath,
-              ok: true,
+              ...target,
+              ok: true as const,
               ...JSON.parse(result.content) as Record<string, unknown>,
             };
           } catch {
             return {
-              requested_path: requestedPath,
+              ...target,
               ok: false,
               error: errText('E_READ_FAILED', 'raw_text produced an invalid internal response.'),
             };
@@ -1403,13 +1443,18 @@ function createReadFilesTool(opts: FileToolsOpts): AgentTool {
       }
       // Prepare authorized reads concurrently; allocate their formatted bodies
       // in request order only after the actual sizes and document kinds are known.
-      const prepared: PreparedFileRead[] = await Promise.all(normalized.map((request, index) => (
-        itemErrors[index] ?? readFile.execute({
+      const prepared: PreparedFileRead[] = await Promise.all(normalized.map(async (request, index) => {
+        const result = itemErrors[index] ?? await readFile.execute({
           ...request,
           metadataOnly: input.metadata_only === true,
           multiFileBatch: normalized.length > 1,
-        }, ctx)
-      )));
+        }, ctx);
+        if (result.isError && 'archive_entry' in request && typeof request.archive_entry === 'string') {
+          const name = JSON.stringify(request.archive_entry.slice(0, 1024));
+          return { ...result, content: result.content + `\nrequested_archive_entry=${name}` };
+        }
+        return result;
+      }));
       const hasSkill = prepared.some(result => !result.isError && result.verbatimDocument);
       const inlineBudget = readFilesInlineTokenBudget(ctx, hasSkill);
       const emptyEnvelope =
@@ -1462,6 +1507,7 @@ function createReadFilesTool(opts: FileToolsOpts): AgentTool {
         ...(includesVerbatimDocument ? { verbatimDocument: true } : {}),
         observations: {
           ...readBatchFailure(results, inputFailure),
+          ...(images.length ? { imageReads: results.flatMap(result => result.observations?.imageReads ?? []) } : {}),
           ...(requiredTokens > 0 && {
             readResultCapacity: { minimumTokens: requiredTokens, availableTokens: inlineBudget },
           }),
@@ -1493,9 +1539,9 @@ function compileMatcher(query: string): (target: { abs: string; root: string }) 
 type SearchIncompleteReason = 'time_budget' | 'cancelled' | 'result_limit' | 'extraction_limit' | 'io_error' | 'protected_scope';
 
 function searchCompletion(reasons: Set<SearchIncompleteReason>): string {
-  return reasons.size
-    ? `complete=false reasons=${[...reasons].join(',')}. Results cover only the searched scope; narrow root or filters to continue.`
-    : 'complete=true';
+  if (!reasons.size) return 'complete=true';
+  const status = `complete=false reasons=${[...reasons].join(',')}.`;
+  return `${status} Results cover only the searched scope; narrow root or filters to continue.`;
 }
 
 /** Keep the first root's attribution for identical paths. Nested roots
@@ -1629,12 +1675,12 @@ function createSearchFilesTool(opts: FileToolsOpts): AgentTool {
     name: 'search_files',
     executionMode: 'parallel',
     description:
-      'Find files by substring or glob when the path is unknown. Repository scans respect ignore files and avoid dependency/build trees; exact read_files paths remain available. Returns path/name/size/mtime/source without extracting content.',
+      'Find files by substring or glob when the path is unknown, missing or duplicated. Repository scans honor ignores and skip dependency/build trees. Returns path/name/size/mtime/source without reading contents.',
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Name substring or glob; patterns with / match root-relative paths. Omit to list everything.' },
-        root: { type: 'string', description: 'Optional directory: relative to the working directory, a visible absolute directory, or @skill/<read-ref>[/directory]. Omit to search all visible roots.' },
+        root: { type: 'string', description: 'Optional directory relative to the working directory, visible absolute or @skill/<read-ref>[/directory]. Omit for visible task roots. Never guess.' },
         include_glob: { type: 'array', items: { type: 'string' }, maxItems: 16, description: 'Optional include globs matched against root-relative paths or basenames.' },
         exclude_glob: { type: 'array', items: { type: 'string' }, maxItems: 16, description: 'Optional exclude globs.' },
         include_ignored: { type: 'boolean', description: 'Include ignored files when explicitly needed; dependency/build directories remain bounded.' },
@@ -1659,8 +1705,11 @@ function createSearchFilesTool(opts: FileToolsOpts): AgentTool {
       if (opts.cid) {
         rootKinds.push({ root: chatAttachmentDirForConversation(opts.userId, opts.cid), source: 'attachment' });
       }
-      for (const root of [...(opts.extraRoots || []), ...(opts.readOnlyExtraRoots || [])]) {
+      for (const root of opts.extraRoots ?? []) {
         if (root) rootKinds.push({ root, source: 'extra' });
+      }
+      for (const root of opts.readOnlyExtraRoots ?? []) {
+        if (root && !opts.explicitSearchRoots?.has(path.resolve(root))) rootKinds.push({ root, source: 'extra' });
       }
       const requestedRootInput = typeof input.root === 'string' ? input.root.trim() : '';
       const requestedRootResolution = requestedRootInput
@@ -1677,10 +1726,14 @@ function createSearchFilesTool(opts: FileToolsOpts): AgentTool {
         let st: fs.Stats;
         try { st = fileSystemForPath(requestedRoot).statSync(requestedRoot); }
         catch (err) {
+          const missing = ['ENOENT', 'ENOTDIR'].includes((err as NodeJS.ErrnoException).code ?? '');
+          const guidance = missing && !requestedRootResolution?.skillRef && path.isAbsolute(requestedRootInput)
+            ? ' If you inferred this root, omit root to search visible locations by filename. Keep explicit user scope.'
+            : '';
           return {
             content: errText(
               'E_NOT_FOUND',
-              `${requestedRootDisplay}: ${displayErrorMessage(err, requestedRoot, requestedRootDisplay)}`,
+              `${requestedRootDisplay}: ${displayErrorMessage(err, requestedRoot, requestedRootDisplay)}${guidance}`,
             ),
             isError: true,
           };
@@ -1784,7 +1837,7 @@ function createSearchFilesTool(opts: FileToolsOpts): AgentTool {
           }
           return { content: reasons.size
             ? `0 matches in searched scope.\n${completion}`
-            : `${query ? `No matches for "${query}".` : 'No files found.'}\n${completion}` };
+            : `${query ? `No matches for "${query}"` : 'No files found'} in the searched scope.\n${completion}` };
         }
         log.info('search_files completed', { user_id: maskId(opts.userId), query_chars: query.length, hits: total, shown: hits.length });
         const header = total > hits.length
@@ -1949,13 +2002,13 @@ function createGrepFilesTool(opts: FileToolsOpts): AgentTool {
     name: 'grep_files',
     executionMode: 'parallel',
     description:
-      'Search visible text, PDF and modern Office content; skips images and other binaries. Prefer shell `rg`/`rg --files` for repository text/file searches when available.',
+      'Search visible text, PDF, ODT and modern Office content; skips images and other binaries. Prefer shell `rg`/`rg --files` for repository text/file searches when available.',
     inputSchema: {
       type: 'object',
       properties: {
         pattern: { type: 'string', description: 'Pattern to search for.' },
         root: { type: 'string', description: 'One file/directory relative to the working directory, visible absolute, or @skill/<read-ref>[/path]. No globs/path lists; omit for all visible roots.' },
-        regex: { type: 'boolean', description: 'Default false — treat pattern as a case-insensitive substring.' },
+        regex: { type: 'boolean', description: 'Default false: literal. True: JavaScript regex. Use case_sensitive, not (?i).' },
         glob: { type: 'string', description: 'Optional file glob. No "/" matches basenames; with "/" matches relative paths, e.g. "src/**/*.ts".' },
         include_glob: { type: 'array', items: { type: 'string' }, maxItems: 16, description: 'Optional additional include globs. A file may match any include glob.' },
         exclude_glob: { type: 'array', items: { type: 'string' }, maxItems: 16, description: 'Optional globs to exclude, e.g. ["node_modules/**","**/*.min.js"].' },
@@ -1980,6 +2033,10 @@ function createGrepFilesTool(opts: FileToolsOpts): AgentTool {
           ? new RegExp(pattern, caseSensitive ? '' : 'i')
           : new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), caseSensitive ? '' : 'i');
       } catch (err) {
+        if (useRegex && pattern.startsWith('(?i)')) {
+          return { content: errText('E_BAD_INPUT',
+            'Invalid JavaScript regex. Remove leading (?i) and use case_sensitive=false (default) for case-insensitive matching.'), isError: true };
+        }
         return { content: errText('E_BAD_INPUT', `invalid regex: ${(err as Error).message}`), isError: true };
       }
 
@@ -2199,7 +2256,7 @@ function createGrepFilesTool(opts: FileToolsOpts): AgentTool {
             }
             candidates++;
             const kind = kindOf(abs);
-            if (isExtractableRichKind(kind)) {
+            if (isRichDocument(kind)) {
               if (extractPaths.has(abs)) return false;
               if (extractTargets.length < MAX_EXTRACT_FILES) {
                 extractPaths.add(abs);
@@ -2264,9 +2321,9 @@ function createGrepFilesTool(opts: FileToolsOpts): AgentTool {
           }
           if (reasons.size) return { content: `0 matches in searched scope.\n${completion}` };
           if ((includeGlobs.length || excludeGlobs.length) && !candidates) {
-            return { content: `No files matched glob filters in the visible scope. include=${includeGlobs.map(glob => glob.raw).join(', ') || '(all)'} exclude=${excludeGlobs.map(glob => glob.raw).join(', ') || '(none)'}\n${completion}` };
+            return { content: `No files matched glob filters in the searched scope. include=${includeGlobs.map(glob => glob.raw).join(', ') || '(all)'} exclude=${excludeGlobs.map(glob => glob.raw).join(', ') || '(none)'}\n${completion}` };
           }
-          return { content: `No matches for ${useRegex ? `/${pattern}/${caseSensitive ? '' : 'i'}` : `"${pattern}"`}.\nscanned=${scanned} extracted=${extracted} skipped=${skipped}\n${completion}` };
+          return { content: `No matches for ${useRegex ? `/${pattern}/${caseSensitive ? '' : 'i'}` : `"${pattern}"`} in the searched scope.\nscanned=${scanned} extracted=${extracted} skipped=${skipped} backend=${[...backends].join('+') || 'walk'} (extracted counts rich documents only; native text search is outside scanned)\n${completion}` };
         }
         const tail = `  scanned=${scanned} extracted=${extracted} skipped=${skipped} backend=${[...backends].join('+') || 'walk'}`;
         const visibleHits = requestedRootResolution?.skillRef
@@ -2303,7 +2360,7 @@ function createListFilesTool(opts: FileToolsOpts): AgentTool {
     name: 'list_files',
     executionMode: 'parallel',
     description:
-      'List direct children of a visible directory. Output lines are "d <name>" for directories and "f <name>" for files.',
+      'List direct children ("d <name>" directory, "f <name>" file). Use the JSON read_path when present, otherwise the name directly.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2331,8 +2388,16 @@ function createListFilesTool(opts: FileToolsOpts): AgentTool {
 
       try {
         const entries = await fileSystemForPath(abs).promises.readdir(abs, { withFileTypes: true });
-        const lines = entries.map((e) => `${e.isDirectory() ? 'd' : 'f'} ${e.name}`);
-        return { content: lines.join('\n') };
+        const here = !resolvedPath.skillRef && ctx.workingDir && abs === path.resolve(ctx.workingDir);
+        const lines = entries.map((e) => {
+          const kind = e.isDirectory() ? 'd' : 'f';
+          const escaped = /[\x00-\x1f]/.test(e.name);
+          if (here && !escaped) return `${kind} ${e.name}`;
+          const visible = displayDescendantPath(path.join(abs, e.name), abs, displayPath);
+          const address = fileToolReadPath(visible, ctx.workingDir);
+          return `${kind} ${escaped ? JSON.stringify(e.name) : e.name}\tread_path=${JSON.stringify(address)}`;
+        });
+        return { content: lines.length ? lines.join('\n') : 'No direct children in the requested directory.' };
       } catch (err) {
         // Conversation workspaces are intentionally materialised only by the
         // first producing tool. Listing that not-yet-created cwd is therefore

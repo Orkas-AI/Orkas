@@ -120,6 +120,13 @@ function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
+/** The contract names the main frame as the default, so `main` selects it.
+ *  Chromium frame ids are opaque hex tokens and never equal this name. */
+function frameSelector(value: unknown): { frameId?: string } {
+  const id = value === undefined || value === null ? '' : String(value).trim();
+  return id && id.toLowerCase() !== 'main' ? { frameId: id } : {};
+}
+
 const OPERATIONS = new Set(['tabs', 'open', 'navigate', 'observe', 'read_value', 'options', 'screenshot', 'choose_files', 'act', 'wait', 'close', 'retain']);
 const NAVIGATION_ACTIONS = new Set(['goto', 'back', 'forward', 'reload']);
 const PAGE_ACTIONS = new Set(['click', 'fill', 'select', 'check', 'uncheck', 'scroll', 'drag', 'upload', 'press', 'hover', 'double_click', 'right_click']);
@@ -198,7 +205,7 @@ export function buildBrowserTool(callbacks: BrowserToolCallbacks): AgentTool {
           if (!callbacks.screenshot) return error('Screenshots are unavailable');
           const refused = await applyViewport(tabId);
           if (refused) return refused;
-          return callbacks.screenshot({ ...(tabId ? { tabId } : {}), ...(input.frame_id ? { frameId: String(input.frame_id) } : {}), ...(input.clip ? { clip: input.clip as number[] } : {}) }, context?.signal);
+          return callbacks.screenshot({ ...(tabId ? { tabId } : {}), ...frameSelector(input.frame_id), ...(input.clip ? { clip: input.clip as number[] } : {}) }, context?.signal);
         }
         if (operation === 'choose_files') {
           if (!callbacks.chooseFiles) return error('File selection is unavailable');
@@ -210,7 +217,7 @@ export function buildBrowserTool(callbacks: BrowserToolCallbacks): AgentTool {
           const refused = await applyViewport(tabId);
           if (refused) return refused;
           const offsets: { textOffset?: number; frameId?: string; tokenBudget?: number } = {
-            ...(input.frame_id ? { frameId: String(input.frame_id) } : {}),
+            ...frameSelector(input.frame_id),
             // A full page is sized like a read_files page so it stays inline
             // with its element refs instead of spilling to a preview.
           };
@@ -234,7 +241,9 @@ export function buildBrowserTool(callbacks: BrowserToolCallbacks): AgentTool {
           const pageId = optionalString(input.page_id);
           const elementRef = optionalString(input.element_ref);
           if (!elementRef) {
-            return invalid('`element_ref` is required for read_value', [{ field: 'element_ref', expected: `element_ref ${FROM_OBSERVE}.` }]);
+            return invalid('`element_ref` is required for ' + operation, [
+              { field: 'element_ref', expected: `element_ref ${FROM_OBSERVE} is required for ${operation}.` },
+            ]);
           }
           if (pageId && pageId.length > 64) return invalid('`page_id` must be at most 64 characters', [{ field: 'page_id', reason: 'too_big', expected: `page_id ${FROM_OBSERVE}.` }]);
           return output(await callbacks.readValue({ ...(tabId ? { tabId } : {}), ...(pageId ? { pageId } : {}), elementRef,

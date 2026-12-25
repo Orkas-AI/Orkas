@@ -245,13 +245,7 @@ describe('ipc/local_agents permission responses', () => {
     });
     expect(getAgent).toHaveBeenCalledWith('a1');
     expect(updateAgent).toHaveBeenCalledWith('a1', {
-      runtime: {
-        kind: 'cli',
-        cli: 'codex',
-        model_override: 'gpt-test',
-        thinking_level: 'high',
-        permission_policy: 'full_access',
-      },
+      cli_runtime_patch: { cli: 'codex', permission_policy: 'full_access' },
     });
     await expect(pending).resolves.toBe('allow_once');
     await expect(concurrentTask).resolves.toBe('allow_once');
@@ -304,13 +298,7 @@ describe('ipc/local_agents permission responses', () => {
       permission_policy: 'inherit',
     });
     expect(updateAgent).toHaveBeenCalledWith('a1', {
-      runtime: {
-        kind: 'cli',
-        cli: 'codex',
-        model_override: 'gpt-test',
-        thinking_level: 'high',
-        custom_args: ['--profile', 'review'],
-      },
+      cli_runtime_patch: { cli: 'codex', permission_policy: 'inherit' },
     });
     await expect(pending).resolves.toBe('allow_once');
   });

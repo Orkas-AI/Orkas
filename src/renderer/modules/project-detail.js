@@ -115,6 +115,11 @@ async function loadProjectDetail(pid, { refreshShared = false, recordVisit = ref
     && account === (typeof currentUserId === 'string' ? currentUserId : '');
   const prevPid = _projectDetailPid;
   if (prevPid !== pid) {
+    if (typeof _closeAutoRowMenu === 'function') _closeAutoRowMenu();
+    const autoList = document.getElementById('project-auto-list');
+    const autoEmpty = document.getElementById('project-auto-empty');
+    if (autoList) autoList.innerHTML = '';
+    if (autoEmpty) autoEmpty.style.display = 'none';
     _projectTodoPendingFocus = null;
     _projectDetailResolvedPid = '';
     _projectLibraryScopeGeneration++;
@@ -146,6 +151,7 @@ async function loadProjectDetail(pid, { refreshShared = false, recordVisit = ref
     _setTodoLoadError(false);
     _renderProjectTodosList();
     _projectMemory = [];
+    _projectMemoryItems = [];
     _projectMemoryFull = false;
     _projectMemoryEditor = null;
     _projectMemoryLoadSeq += 1;
@@ -412,8 +418,11 @@ async function _ensureProjectAutoTabLoaded(pid) {
   // The shell render and the hydrated render can both observe a persisted
   // Automation tab. They belong to the same detail-load generation and must
   // share one list refresh even when the first request finishes very quickly.
-  if (_projectAutoLoadedSeq === _projectDetailLoadSeq) return;
-  if (_projectAutoTabLoad?.pid === pid) return _projectAutoTabLoad.promise;
+  const loadSeq = _projectDetailLoadSeq;
+  if (_projectAutoLoadedSeq === loadSeq) return;
+  if (_projectAutoTabLoad?.loadSeq === loadSeq) return _projectAutoTabLoad.promise;
+  const isCurrent = () => loadSeq === _projectDetailLoadSeq && pid === _projectDetailPid
+    && _projectDetailActiveTab === 'auto';
   const run = (async () => {
     const loader = typeof loadRendererFeature === 'function'
       ? loadRendererFeature
@@ -421,16 +430,14 @@ async function _ensureProjectAutoTabLoaded(pid) {
     if (typeof loadProjectAutoList !== 'function' && typeof loader === 'function') {
       await loader('auto');
     }
-    if (pid !== _projectDetailPid || _projectDetailActiveTab !== 'auto') return;
+    if (!isCurrent()) return;
     _bindProjectAutoAddBtn();
     if (typeof loadProjectAutoList === 'function') {
       await loadProjectAutoList(pid);
-      if (pid === _projectDetailPid && _projectDetailActiveTab === 'auto') {
-        _projectAutoLoadedSeq = _projectDetailLoadSeq;
-      }
+      if (isCurrent()) _projectAutoLoadedSeq = loadSeq;
     }
   })();
-  _projectAutoTabLoad = { pid, promise: run };
+  _projectAutoTabLoad = { loadSeq, promise: run };
   try {
     await run;
   } catch (err) {
@@ -929,6 +936,8 @@ function _setProjectAutoTabCount(n) {
 //    outcomes scoped to this project. The commander and the user can write it;
 //    dispatched project agents receive it as read-only context.
 let _projectMemory = [];
+// Listed entries in the same order: who wrote each one and when.
+let _projectMemoryItems = [];
 let _projectMemoryLoadSeq = 0;
 let _projectMemoryLoadedPid = '';
 let _projectMemoryEditor = null; // { mode:'add'|'edit', oldText:string } | null
@@ -939,14 +948,16 @@ async function _loadProjectMemory(pid) {
   const loadSeq = ++_projectMemoryLoadSeq;
   _projectMemoryLoadedPid = '';
   const account = typeof currentUserId === 'string' ? currentUserId : '';
-  if (!pid) { _projectMemory = []; _projectMemoryFull = false; _renderProjectMemoryList(); return; }
+  if (!pid) { _projectMemory = []; _projectMemoryItems = []; _projectMemoryFull = false; _renderProjectMemoryList(); return; }
   let nextMemory = [];
+  let nextItems = [];
   let nextFull = false;
   let loaded = false;
   try {
     const res = await window.orkas.invoke('memory.list', { target: 'project', projectId: pid });
     loaded = !!res?.ok && Array.isArray(res.entries);
     nextMemory = loaded ? res.entries : [];
+    nextItems = loaded && Array.isArray(res.items) ? res.items : [];
     nextFull = loaded && !!res.usage?.full;
   } catch (err) {
     _projectDetailLog.warn('load project memory failed', _projectMemoryFailure(err, true));
@@ -955,6 +966,7 @@ async function _loadProjectMemory(pid) {
   if (loadSeq !== _projectMemoryLoadSeq || pid !== _projectDetailPid
       || account !== (typeof currentUserId === 'string' ? currentUserId : '')) return;
   _projectMemory = nextMemory;
+  _projectMemoryItems = nextItems;
   _projectMemoryFull = nextFull;
   _projectMemoryLoadedPid = loaded ? pid : '';
   _renderProjectMemoryList();
@@ -974,10 +986,21 @@ function _renderProjectMemoryList() {
     const row = document.createElement('div');
     row.className = 'project-memory-item';
 
+    const body = document.createElement('div');
+    body.className = 'project-memory-item-body';
     const textEl = document.createElement('div');
     textEl.className = 'project-memory-item-text';
     textEl.textContent = text;
-    row.appendChild(textEl);
+    body.appendChild(textEl);
+    const item = _projectMemoryItems[index];
+    const meta = item && String(item.text || '').trim() === text ? memoryEntryMetaText(item) : '';
+    if (meta) {
+      const metaEl = document.createElement('div');
+      metaEl.className = 'memory-entry-meta muted project-memory-item-meta';
+      metaEl.textContent = meta;
+      body.appendChild(metaEl);
+    }
+    row.appendChild(body);
 
     const actions = document.createElement('div');
     actions.className = 'project-memory-item-actions';
@@ -1124,6 +1147,7 @@ async function _mutateProjectMemory(channel, payload) {
     try {
       if (Array.isArray(res.entries)) {
         _projectMemory = res.entries;
+        _projectMemoryItems = Array.isArray(res.items) ? res.items : [];
         _projectMemoryFull = !!res.usage?.full;
         _renderProjectMemoryList();
       } else {
@@ -1549,10 +1573,10 @@ function _renderTodoCard(task, context) {
   statusSel.className = 'btn btn-sm project-todo-status-select is-' + status;
   statusSel.dataset.action = 'todo-status';
   statusSel.dataset.status = status;
-  statusSel.title = t('project.todo.move') + ' · ' + t('project.todo.status_' + status);
+  statusSel.title = t('todo.status') + ' · ' + t('project.todo.status_' + status);
   statusSel.setAttribute('aria-label', statusSel.title);
   statusSel.setAttribute('aria-haspopup', 'menu');
-  statusSel.innerHTML = `<span class="project-todo-status-label">${escapeHtml(t('project.todo.move'))}</span>`
+  statusSel.innerHTML = `<span class="project-todo-status-label">${escapeHtml(t('todo.status'))}</span>`
     + (typeof uiIconHtml === 'function' ? uiIconHtml('chevron-down', 'project-todo-status-caret') : '');
   top.appendChild(statusSel);
   const content = document.createElement('button');
@@ -1731,6 +1755,14 @@ function _renderTodoCard(task, context) {
     appendMeta(assignee);
   }
 
+  const createdDay = typeof _todoCardDateLabel === 'function' ? _todoCardDateLabel(task.created_at) : '';
+  if (createdDay) {
+    const created = document.createElement('span');
+    created.className = 'todo-card-created';
+    created.textContent = t('project.todo.created_on', { date: createdDay });
+    created.title = created.textContent;
+    appendMeta(created);
+  }
   row.appendChild(metaRow);
   row.appendChild(actions);
 
@@ -2677,6 +2709,16 @@ function _openTodoRowMenu(evt, tid, context = _projectTodoContext()) {
       onClick: () => _runTodoTask(tid, context) });
   }
   items.push({ label: t('project.todo.edit'), onClick: () => _openProjectTodoEditor(task, context) });
+  if (typeof window.openTodoForwardPicker === 'function') {
+    const agent = task.owner_agent_id || task.owner_agent
+      ? _findProjectAgent(task.owner_agent_id, task.owner_agent, context.agents) : null;
+    items.push({ label: t('project.todo.forward'), onClick: () => window.openTodoForwardPicker({
+      project_id: context.pid || '', task_id: task.id, content: task.content, status: task.status,
+      project_name: context.project?.name, due_at: task.due_at, created_at: task.created_at,
+      owner_agent: agent?.name || task.owner_agent, owner_agent_id: task.owner_agent_id,
+      attachment_count: Array.isArray(task.attachments) ? task.attachments.length : 0,
+    }) });
+  }
   items.push({ label: t('project.todo.delete'), danger: true, onClick: () => _deleteTodoTask(tid, context) });
   showContextMenu(evt, items);
 }
@@ -4980,7 +5022,7 @@ async function _submitProjectChat() {
   if (typeof _chatAttachIsSending === 'function' && _chatAttachIsSending(draftCid)) return;
   const quotes = (typeof _getQuotes === 'function') ? _getQuotes(draftCid).slice() : [];
   if (_composerSendIsEmpty(raw, 'project', quotes, _chatAttachList(draftCid))) return;
-  const requestText = raw || t('chat.reference_default_prompt');
+  const requestText = raw || (window.ChatTodoQuote?.defaultPrompt(quotes) || t('chat.reference_default_prompt'));
   const pendingUseSelections = (typeof getChatUseSelections === 'function')
     ? getChatUseSelections('project')
     : [];
@@ -5015,9 +5057,9 @@ async function _submitProjectChat() {
       return;
     }
     draftItems = attachmentSnapshot.items;
-    const references = (typeof _referenceSnapshotsForQuotes === 'function')
-      ? _referenceSnapshotsForQuotes(quotes)
-      : [];
+    const quoteSelection = _quoteSendSelection(quotes);
+    const references = quoteSelection.references;
+    const todoCards = window.ChatTodoQuote?.cards(quoteSelection.sent) || [];
     // Keep the resource chips intact until every draft attachment has entered
     // the new conversation. A failed adoption must leave the full composer
     // request available for retry.
@@ -5136,6 +5178,7 @@ async function _submitProjectChat() {
     _consumeSubmittedQuotes(draftCid, quotes);
 
     if (account && currentUserId !== account) return;
+    if (quoteSelection.unsent.length) _carryQuotesToTask(convId, quoteSelection.unsent);
     const ownsDraft = submittedDraft.matches();
     const openCreated = ownsDraft && navigationEpoch === _composerNavigationEpoch;
     if (typeof composerDiscardStoredDraft === 'function') {
@@ -5164,6 +5207,7 @@ async function _submitProjectChat() {
         ...(_adopted.length ? { attachments: _adopted } : {}),
         ...(useSelections.length ? { use_selections: useSelections } : {}),
         ...(references.length ? { references } : {}),
+        ...(todoCards.length ? { todo_cards: todoCards } : {}),
       };
       // Stopping this first turn hands the composer state back in the new
       // conversation, so the user can adjust the request instead of retyping it.
@@ -5171,13 +5215,15 @@ async function _submitProjectChat() {
         _rememberSentComposerSnapshot(convId, {
           text: requestText,
           recipient,
-          references: quotes,
+          references: quoteSelection.sent,
+          unsent: quoteSelection.unsent,
           attachments: _adopted.map((name) => ({ name })),
         });
       }
       // Finish composer preparation in finally before waiting for the model reply.
       return sendInConversation(convId, content, Object.keys(extra).length ? extra : undefined, {
         restoreComposerOnFailure: true,
+        ...(quoteSelection.unsent.length ? { onAccepted: () => _showUnsentQuotesNotice(quoteSelection) } : {}),
         source_view: 'project',
         content_length: requestText.length,
       });

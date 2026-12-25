@@ -9,7 +9,7 @@
  */
 
 import * as fs from 'node:fs';
-import * as os from 'node:os';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
 import { createLogger } from '../../logger';
@@ -166,7 +166,7 @@ async function renderOfficeFileToHtml(
   let tempDir = '';
   let workFile = '';
   try {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-office-preview-'));
+    tempDir = fs.mkdtempSync(path.join(tmpdir(), 'orkas-office-preview-'));
     workFile = path.join(tempDir, safeOfficePreviewSourceName(title, kind));
     const output = path.join(tempDir, 'preview.html');
     fs.writeFileSync(workFile, fallbackBuffer);

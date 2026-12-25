@@ -80,6 +80,7 @@ export type TurnOutcome = (
       createdSkills?: Array<{ skill_id: string; name: string; kind: 'created' | 'updated' }>;
       failureKind?: GroupMessageFailureKind;
       failureCode?: string;
+      publicFailure?: { replyText: string; message: string };
     }
   | { kind: 'silent' }
 );
@@ -124,12 +125,9 @@ function outcomeForDirectTurn(evt: TurnFinishedEvent): TurnOutcome {
     // When the stream errored mid-turn but partial text / side effects
     // already landed, append the error pill instead of dropping the partial.
     const partial = evt.finalText || '';
-    const body = evt.errText
-      ? (partial ? `${partial}\n\n${errorBubble(evt.errText, evt.failureKind, evt.failureCode, evt.providerResponse)}` : errorBubble(evt.errText, evt.failureKind, evt.failureCode, evt.providerResponse))
-      : partial;
     return {
       kind: 'persist',
-      text: body,
+      ...(evt.errText ? failureContent(evt, evt.errText, partial) : { text: partial }),
       ...failureFields(evt, !!evt.errText),
       ...(evt.form ? { form: evt.form } : {}),
       ...(evt.produced.length ? { produced: evt.produced } : {}),
@@ -145,14 +143,14 @@ function outcomeForDirectTurn(evt: TurnFinishedEvent): TurnOutcome {
       return { kind: 'persist', text: '', ...failureFields(evt) };
     }
     // Real failure (zero-activity empty, or other err).
-    return { kind: 'persist', text: errorBubble(evt.errText, evt.failureKind, evt.failureCode, evt.providerResponse), ...failureFields(evt, true) };
+    return { kind: 'persist', ...failureContent(evt, evt.errText), ...failureFields(evt, true) };
   }
   // agent empty + no side effects.
-  if (evt.errText) return { kind: 'persist', text: errorBubble(evt.errText, evt.failureKind, evt.failureCode, evt.providerResponse), ...failureFields(evt, true) };
+  if (evt.errText) return { kind: 'persist', ...failureContent(evt, evt.errText), ...failureFields(evt, true) };
   if (evt.commanderResuming && !evt.failureKind && !evt.failureCode) return { kind: 'silent' };
   return {
     kind: 'persist',
-    text: errorBubble(t('model.empty_response'), 'model', 'empty_response'),
+    ...failureContent({ failureKind: 'model', failureCode: 'empty_response' }, t('model.empty_response')),
     failureKind: 'model',
     failureCode: 'empty_response',
   };
@@ -188,12 +186,11 @@ function failureFields(
   return { failureKind, ...(failureCode ? { failureCode } : {}) };
 }
 
-function errorBubble(
+function failureContent(
+  { failureKind, failureCode, providerResponse }: Pick<TurnFinishedEvent, 'failureKind' | 'failureCode' | 'providerResponse'>,
   msg: string,
-  failureKind?: GroupMessageFailureKind,
-  failureCode?: string,
-  providerResponse?: true,
-): string {
+  replyText = '',
+) {
   let visible: string;
   if (isStorageFullError({ message: msg, code: failureCode })) {
     visible = t('errors.storage_full');
@@ -204,7 +201,11 @@ function errorBubble(
   } else {
     visible = t('model.call_failed', { message: providerResponse ? msg : normalizeRunError(msg) });
   }
-  return `<span style="color:var(--danger)">${escapeHtmlForBubble(visible)}</span>`;
+  const bubble = `<span style="color:var(--danger)">${escapeHtmlForBubble(visible)}</span>`;
+  return {
+    text: replyText ? `${replyText}\n\n${bubble}` : bubble,
+    publicFailure: { replyText, message: visible },
+  };
 }
 
 function normalizeRunError(msg: string): string {

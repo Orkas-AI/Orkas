@@ -6,11 +6,13 @@ import { createLogger } from '../../logger';
 import { readJson, readJsonlPageWithOffsets, writeJson, writeJsonSync } from '../../storage';
 import { logErrorSummary, maskId } from '../../util/log-redact';
 import { conversationMessageReadFile } from '../../util/project-layout';
-import type { GroupMessage } from './visibility';
+import type { ChatUseSelection, GroupMessage } from './visibility';
 
 export interface QueuedMessageRecovery {
   message: GroupMessage;
   recipient: { kind: 'commander' | 'agent'; id: string; name: string };
+  /** Editor-only source, kept off the transcript and model payload. */
+  queue_parts?: Array<{ type: 'text'; text: string } | ({ type: 'use' } & ChatUseSelection)>;
   publishing?: true;
 }
 
@@ -160,6 +162,28 @@ async function recoveryFiles(uid: string, cid: string): Promise<string[]> {
   }
 }
 
+/** Reconcile uncertain writes against durable user message IDs only. */
+export async function publishedQueuedMessageIds(uid: string, cid: string, ids: Iterable<string>): Promise<Set<string>> {
+  const publishing = new Set(ids);
+  const published = new Set<string>();
+  if (publishing.size) {
+    const historyFile = conversationMessageReadFile(uid, cid);
+    let cursor: number | null | undefined;
+    try {
+      do {
+        const page = await readJsonlPageWithOffsets(historyFile, 256, cursor, {
+          strict: true, skipInvalidRecords: true, project: messageIdentity,
+        });
+        for (const { record: id } of page.entries) if (publishing.delete(id)) published.add(id);
+        cursor = page.nextCursor;
+      } while (cursor !== null && publishing.size);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+  return published;
+}
+
 export async function listQueuedMessageRecoveries(uid: string, cid: string, files?: string[]): Promise<QueuedMessageRecovery[]> {
   const ids = (files ?? await recoveryFiles(uid, cid)).filter(name => /^[0-9a-f]{12}\.json$/.test(name))
     .map(name => name.slice(0, -5)).filter(id => !isActiveQueuedMessage(uid, cid, id));
@@ -176,30 +200,18 @@ export async function listQueuedMessageRecoveries(uid: string, cid: string, file
   }
   // Ordinary queued items need no history reads. Reconcile only if the
   // previous process reached the publication boundary and left its snapshot.
-  const publishing = new Set(recovered.filter(record => record.publishing).map(record => record.message.id));
-  const published = new Set<string>();
-  if (publishing.size) {
-    const historyFile = conversationMessageReadFile(uid, cid);
-    let cursor: number | null | undefined;
-    try {
-      do {
-        const page = await readJsonlPageWithOffsets(historyFile, 256, cursor, {
-          strict: true, skipInvalidRecords: true, project: messageIdentity,
-        });
-        for (const { record: id } of page.entries) if (publishing.delete(id)) published.add(id);
-        cursor = page.nextCursor;
-      } while (cursor !== null && publishing.size);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        log.warn('queued message history reconciliation failed', { cid: maskId(cid), error: logErrorSummary(error) });
-        return recovered.filter(record => !record.publishing && !isActiveQueuedMessage(uid, cid, record.message.id));
-      }
-    }
-    for (const id of published) {
-      try { await forgetQueuedMessage(uid, cid, id); }
-      catch (error) {
-        log.warn('published queued recovery cleanup failed', { cid: maskId(cid), error: logErrorSummary(error) });
-      }
+  const publishing = recovered.filter(record => record.publishing).map(record => record.message.id);
+  let published: Set<string>;
+  try {
+    published = await publishedQueuedMessageIds(uid, cid, publishing);
+  } catch (error) {
+    log.warn('queued message history reconciliation failed', { cid: maskId(cid), error: logErrorSummary(error) });
+    return recovered.filter(record => !record.publishing && !isActiveQueuedMessage(uid, cid, record.message.id));
+  }
+  for (const id of published) {
+    try { await forgetQueuedMessage(uid, cid, id); }
+    catch (error) {
+      log.warn('published queued recovery cleanup failed', { cid: maskId(cid), error: logErrorSummary(error) });
     }
   }
   return recovered.filter(({ message }) => !published.has(message.id) && !isActiveQueuedMessage(uid, cid, message.id))

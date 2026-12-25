@@ -1,6 +1,6 @@
 # Local transcription, editing and delivery
 
-For video audio extraction, format conversion, export specifications or background music ducking, read [media-delivery.md](media-delivery.md).
+Rendering and transcription require one audio stream per file. For a multistream source, extract the chosen stream first. Only `extract` and `convert` accept `audio_stream`. See [media-delivery.md](media-delivery.md) for extraction, conversion, export settings and background music ducking.
 
 For a single supplied background track spanning the complete assembled audio, prefer the project-level `music` field in [project-format.md](project-format.md). For explicitly timed overlays, partial music coverage or transitions, use `tracks` in [timeline-mixing.md](timeline-mixing.md). For word-time transcription or selecting transcript units to cut, read [word-editing.md](word-editing.md); those timings are estimates, not forced alignment.
 
@@ -8,7 +8,17 @@ For transcription, copy the recording into the project and call `transcribe` wit
 
 For cuts and mixes, model the requested sequence as project segments. Probe before choosing trim windows. Reorder/reuse sources by reference, use gaps for silence, fades at joins, and lower music gain under speech. Use the schema 2 `processing` list for adjustable denoising, silence editing or vocal enhancement; load [audio-processing.md](audio-processing.md) for those operations. The legacy per-segment boolean `denoise` remains readable. Apply cleanup only when requested; avoid combining both denoise controls unintentionally. For words such as 'remove the sentence about pricing', locate the time range from a transcript before editing.
 
+For a supplied recording that must loop cleanly, check the wrap **and adjacent samples** on every channel. Matching endpoints alone can move a click one sample inward. For one untrimmed mono or stereo PCM16 source, set schema 3 project field `loop_seam_ms` to the permitted edit window per edge (positive, up to 100 ms). Render WAV at the original rate and channels without other processing. The renderer leaves smooth channels intact, bridges isolated spikes or tapers sustained offsets, then verifies the decoded PCM. Inspect `receipt.loop_seam` for adjacent jumps, edited frames and length. Check retained transients, tone and level against the source. If the source or constraints are incompatible, report the limitation. This edit is separate from looping a background track in a mix.
+
 Run `render` for the requested export format. It normalizes clip format, applies edits, concatenates sequentially, mixes supplied music, applies the selected export settings, probes duration and performs a full decode check. A failed render removes only its temporary candidate. Previous exports, source files and speech attempts survive.
+
+Use the render receipt only for its unchanged export. For a copy, match the file to the receipt's `sha256` before reusing those measurements.
+
+For a separately written or modified PCM WAV, open the final file with Python's `wave` module. In the same pass as any sample checks, compare `getnchannels()`, `getsampwidth()` (bytes), `getframerate()` (Hz) and `getnframes()` with the requirements. Count bytes returned by `readframes()` in blocks and reject truncated data (expected bytes = frames × channels × sample width). Keep the source and seam checks above. No extra shell probe is needed.
+
+For other formats, use [`audio -- probe`](project-format.md) for metadata. Pass a JSON request with `project` and an `input_path` inside that project. Let the tool resolve FFprobe internally. Metadata alone cannot verify sample values.
+
+When a cut must retain the source sample rate, set `export.sample_rate` to the probed rate in Hz. Compare the receipt's measured `sample_rate` with the source before publishing. Opus always reports 48000 Hz for playback. Disclose any incompatible playback requirement.
 
 Caption cues for generated speech use the actual segment start and duration after editing; they are sentence-level estimates, not word alignment. If speech itself was trimmed or silence editing changed timing, do not deliver the original full-text cue as accurate subtitles: transcribe the final audio when subtitles are required. Mixed recordings without authored text also require a final transcription for full subtitles.
 

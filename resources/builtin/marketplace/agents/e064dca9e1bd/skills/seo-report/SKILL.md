@@ -1,8 +1,8 @@
 ---
 ownerAgent: e064dca9e1bd
 name: seo-report
-description_zh: "在 seo-crawl 之后一次跑完有界的 SEO/GEO 诊断（页面及最多五个抽样页的技术、内容、结构化数据、GEO 和关键词分析），生成可内联渲染的看板和 ACTION-PLAN.md；也可用已有审计结果生成报告。"
-description_en: "Run the bounded SEO/GEO diagnosis after seo-crawl (technical, content, schema, GEO and keyword analysis of the page plus up to five sample pages) and render the inline dashboard and ACTION-PLAN.md; also builds the report from existing audit results."
+description_zh: "在 seo-crawl 之后一次跑完有界的 SEO/GEO 诊断（页面及最多五个抽样页的技术、内容、结构化数据、GEO 和关键词分析），返回可内联渲染的看板和要写成 ACTION-PLAN.md 的行动计划；也可用已有审计结果生成报告。"
+description_en: "Run the bounded SEO/GEO diagnosis after seo-crawl (technical, content, schema, GEO and keyword analysis of the page plus up to five sample pages) and return the inline dashboard and the action plan to write as ACTION-PLAN.md; also builds the report from existing audit results."
 ---
 
 # seo-report
@@ -38,8 +38,13 @@ summary supplies representative links, then call this orchestrator once:
 ```
 
 It runs root tech/content/schema/GEO/opportunity analysis and audits up to five
-sample pages once each: the `--sample-url` values, or without them the first
-five of the crawl's representative internal links. `--no-samples` is only for
+sample pages once each: the `--sample-url` values, or without them five
+distinct pages among the crawl's representative internal links, taken from
+different site sections first (a link that differs only by tracking
+parameters, or redirects to the root or an audited page, is skipped). It
+fetches each remaining representative link once for a page-level check of
+indexing, title, description and H1 (no GEO score) and lists only the pages
+with findings. `--no-samples` is only for
 QUICK, a check the user limited to one page; a site, domain or homepage audit
 omits it. A local-file crawl samples nothing. Pass supplied Search Console or
 Bing exports (CSV or connector JSON) as `--gsc`/`--bing`, or `--gsc-pages`/
@@ -47,7 +52,7 @@ Bing exports (CSV or connector JSON) as `--gsc`/`--bing`, or `--gsc-pages`/
 `multi-summary.json` and `report.json`, and returns the dashboard, `action_plan_md`, page matrix, and optional CWV
 failure in one envelope. A failed sample is recorded and not retried. The
 workspace-relative output directory rejects absolute and parent-traversal
-paths. Use `write_file` for the returned `action_plan_md`.
+paths. It does not write `ACTION-PLAN.md`; write the returned `action_plan_md` there with `write_file` before replying.
 
 For report-only assembly from existing inputs:
 
@@ -85,7 +90,7 @@ The `dashboard` object is validated against the directive schema before printing
 :::
 ````
 
-2. Use the generated `action_plan_md` as the audit baseline in `ACTION-PLAN.md` (use `write_file`); append strategy rather than reconstructing audit facts. Preserve its audit scope, observed HTTP statuses and findings in the file and inline (translation is fine without changing facts). Preserve every P0/P1 item's Evidence, concrete action, Leading indicator, and Failure criterion exactly enough to remain testable; do not replace the generated plan with a generic checklist. If tools are unavailable, present these four fields as the required executor contract instead of inventing findings.
+2. Use the generated `action_plan_md` as the audit baseline in `ACTION-PLAN.md` (use `write_file`); append strategy rather than reconstructing audit facts. Preserve its audit scope, observed HTTP statuses and findings in the file and inline (translation is fine without changing facts). Preserve every P0/P1 item's Evidence, concrete action, Leading indicator, and Failure criterion exactly enough to remain testable; do not replace the generated plan with a generic checklist. If tools are unavailable, present these four fields as the required executor contract instead of inventing findings. In the reply, say how each fix you list is checked after the change (its Leading indicator).
 
 3. Make a strategy answer usable without opening the artifact. After the
 dashboard, inline:
@@ -137,9 +142,16 @@ each step has an answer.
    the channel mix (organic, paid, direct, referral/social) and the brand share
    of organic, from a connected SEO data provider, the competitor's own
    statements, or published third-party estimates with source and date, all
-   Estimated. Never scrape the web UI of a paid SEO tool. When organic search is
-   a minor or brand-heavy channel, say so first: page architecture then explains
-   how search converts, not how the company grew.
+   Estimated. Never scrape the web UI of a paid SEO tool. For paid, check the
+   free public ad libraries: Google Ads Transparency Center by domain and
+   advertiser, and Meta Ad Library by brand and domain keyword across all
+   countries, not only the brand's page. Report ad counts, advertiser, dates and
+   landing pages; counts show where they buy traffic, not its share or spend,
+   and Google keeps about a year, so zero there does not rule out earlier ads.
+   For referral/social, read their creator, affiliate and partner pages. Report
+   an unchecked channel as not checked, never as unknowable. When organic search
+   is a minor or brand-heavy channel, say so first: page architecture then
+   explains how search converts, not how the company grew.
 3. **Which pages actually rank.** Sitemap counts and templates show what exists,
    not what works. For each page group you discuss, check 5–10 representative
    queries in live results with `web_search` and record the winning position and

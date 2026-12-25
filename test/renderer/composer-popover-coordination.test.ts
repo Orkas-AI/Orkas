@@ -288,6 +288,42 @@ describe('composer popover coordination', () => {
 
 
 describe('composer model snapshot ordering', () => {
+  it.each(['saved', 'rejected', 'switch-failed', 'removed', 'disabled', 'reselected-current'] as const)(
+    'selects a new version only after saving and reports a failure once (%s)', async outcome => {
+      const { context } = delayedModelPicker();
+      const current = { entryId: 'a', model: 'first' };
+      const other = { entryId: 'b', model: 'old' };
+      context.entries = [current, other];
+      vm.runInContext('_composerModelEntries = entries.slice()', context);
+      const toasts: unknown[] = [];
+      const selections: unknown[] = [];
+      context.uiToast = (text: string, options: unknown) => toasts.push([text, options]);
+      let finish!: (value: unknown) => void;
+      const save = new Promise(resolve => { finish = resolve; });
+      context.window.orkas.invoke = async (channel: string, args: unknown) => {
+        if (channel === 'auth.updateEntryModel') return save;
+        if (channel === 'auth.selectEntry') {
+          selections.push(args);
+          return { ok: outcome !== 'switch-failed', entries: [other, current] };
+        }
+        throw new Error('Unexpected channel');
+      };
+      const saving = context._updateComposerModelVersion(other, 'conversation', { id: 'next' }, null, null);
+      const click = context._selectComposerModel(other, 'conversation');
+      if (outcome === 'removed') vm.runInContext('_composerModelEntries = [entries[0]]', context);
+      if (outcome === 'disabled') vm.runInContext('_composerModelEntries[1] = { ...entries[1], selectable: false }', context);
+      if (outcome === 'reselected-current') await context._selectComposerModel(current, 'conversation');
+      expect(selections).toEqual([]);
+      finish({ ok: outcome !== 'rejected' });
+      await Promise.all([saving, click]);
+      const shouldSelect = outcome === 'saved' || outcome === 'switch-failed';
+      expect(selections).toEqual(shouldSelect ? [{ entryId: 'b', model: 'next' }] : []);
+      expect(vm.runInContext('_composerModelEntries[0].entryId', context)).toBe(outcome === 'saved' ? 'b' : 'a');
+      const success = outcome === 'saved' || outcome === 'reselected-current';
+      expect(toasts).toEqual(success ? [] : [['new_chat.model_picker.switch_failed', { variant: 'error' }]]);
+    },
+  );
+
   const oldEntries = [{ entryId: 'entry-a', provider: 'custom', model: 'old', modelName: 'Old' }];
   const newEntries = [{ entryId: 'entry-b', provider: 'custom', model: 'new', modelName: 'New' }];
   it.each(['read', 'event', 'selection', 'version'])('does not replace newer %s state with an older list response', async cause => {

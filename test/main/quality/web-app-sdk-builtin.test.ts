@@ -19,6 +19,13 @@ describe('Web app authoring package', () => {
     expect(body).toContain('Verify visible actions');
     expect(body).toContain('close/reopen');
   });
+  it('guides persistent records to the SDK while distinguishing desktop key-value storage and browser preferences', () => {
+    const body = fs.readFileSync(path.join(skill, 'SKILL.md'), 'utf8');
+    expect(body).toMatch(/survive reopening, prefer the matching SDK/i);
+    expect(body).toMatch(/`data` for\s+records and desktop `storage` for simple key-value state/i);
+    expect(body).toMatch(/browser-only UI\s+preferences may use `localStorage`/i);
+    expect(body).toMatch(/previews use temporary data and cannot prove.*persistence/i);
+  });
   it.each(['local', 'web'] as const)('explains system-field authority in the generated %s contract and links both starter files', appType => {
     const catalog = catalogDocument(appType) as any;
     const table = catalog.dataDefinition.properties.tables.items.properties;

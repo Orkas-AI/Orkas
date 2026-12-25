@@ -57,6 +57,7 @@ import {
 } from '../util/file-import';
 import { logErrorSummary, logPathRef, maskId } from '../util/log-redact';
 import { numberedWritePathCandidates } from '../util/uniquify-path';
+import { writeLibraryArchiveCopy, type LibraryArchiveConflict } from '../util/library-archive';
 
 const log = createLogger('contexts');
 
@@ -491,20 +492,22 @@ function writeContextSourceAtomic(target: string, data: string | Uint8Array): vo
     fs.accessSync(resolved, fs.constants.W_OK);
     mode = fs.statSync(resolved).mode & 0o777;
   }
-  if (typeof data === 'string') writeTextAtomicSync(resolved, data, 'utf8', { mode });
-  else writeBytesAtomicSync(resolved, data, { mode });
+  if (typeof data === 'string') writeTextAtomicSync(resolved, data, 'utf8', { replacementMode: mode });
+  else writeBytesAtomicSync(resolved, data, { replacementMode: mode });
 }
 
-export function writeContextFile(relpath: string, content: string): Result<{ path: string }> {
+export function writeContextFile(
+  relpath: string, content: string, archive?: { keepBoth: boolean },
+): Result<{ path: string }> | LibraryArchiveConflict {
   let p: string;
-  try { p = resolvePath(relpath); }
+  try { p = resolvePath(relpath, { createOnly: !!archive }); }
   catch (err) { return { ok: false, error: (err as Error).message }; }
   const ext = extOf(p);
   if (!TEXT_EXTS.has(ext)) {
     return { ok: false, error: `unsupported text extension: ${ext || '(none)'}` };
   }
   fs.mkdirSync(path.dirname(p), { recursive: true });
-  if (fs.existsSync(p) && !fs.statSync(p).isFile()) {
+  if (!archive && fs.existsSync(p) && !fs.statSync(p).isFile()) {
     return { ok: false, error: 'path is a directory' };
   }
   const body = typeof content === 'string' ? content : '';
@@ -515,12 +518,24 @@ export function writeContextFile(relpath: string, content: string): Result<{ pat
   // Content-level dedup: reject if the same bytes are already tracked at a
   // different path. Skips the root-index file (never vectorised) and empty
   // content (sha1 of an empty string is meaningless for dedup).
-  if (path.basename(p) !== CONTEXTS_INDEX_FILENAME && body.length > 0) {
+  const isIndex = path.basename(p) === CONTEXTS_INDEX_FILENAME;
+  if (archive && isIndex) return { ok: false, error: t('errors.cant_edit_index') };
+  const resolvingCollision = archive && (archive.keepBoth || fs.lstatSync(p, { throwIfNoEntry: false }));
+  if (!resolvingCollision && !isIndex && body.length > 0) {
     const sha1 = crypto.createHash('sha1').update(body, 'utf8').digest('hex');
     const dup = checkDuplicateContent(sha1);
     if (dup) return dup;
   }
-  try { writeContextSourceAtomic(p, body); }
+  try {
+    if (archive) {
+      const saved = writeLibraryArchiveCopy(p, Buffer.from(body, 'utf8'),
+        archive.keepBoth ? numberedContextPaths(p, false) : null, MAX_FILE_BYTES);
+      if (saved.ok === false) return saved;
+      relpath = path.relative(contextsRoot(), saved.path).split(path.sep).join('/');
+    } else {
+      writeContextSourceAtomic(p, body);
+    }
+  }
   catch (err) { return { ok: false, error: (err as Error).message }; }
   invalidateIndex();
   if (path.basename(p) !== CONTEXTS_INDEX_FILENAME) {

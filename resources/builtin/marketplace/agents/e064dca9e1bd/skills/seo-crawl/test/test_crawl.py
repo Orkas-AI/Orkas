@@ -12,6 +12,7 @@ import gzip
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -104,6 +105,21 @@ class ExtractTest(unittest.TestCase):
     def test_images_alt_coverage(self):
         self.assertEqual(self.f["images_total"], 2)
         self.assertEqual(self.f["images_missing_alt"], 1)
+        self.assertEqual(self.f["images_empty_alt"], 0)
+
+    def test_empty_alt_is_counted_apart_from_a_missing_alt_attribute(self):
+        # alt="" marks a decorative image (HTML, WCAG); only an <img> with no
+        # alt attribute lacks alt. 2026-12-13: linear.app's 27 alt="" images
+        # were reported as "27 of 38 images lack alt" with none missing.
+        html = ('<html><body><img src="/a.png" alt="A chart of signups"><img src="/b.png">'
+                '<img src="/c.png" alt=""><img src="/d.png" alt="  "><img src="/e.png" alt>'
+                '<img src="/f.png" ALT=""><img src="/g.png" title="not an alt"></body></html>')
+        f = extract_fields(html, "https://orkas.ai/", status=200)
+        self.assertEqual(f["images_total"], 7)
+        self.assertEqual(f["images_missing_alt"], 2)  # /b.png and /g.png
+        self.assertEqual(f["images_empty_alt"], 4)  # alt="", alt="  ", bare alt, ALT=""
+        self.assertEqual([im["alt"] for im in f["images"]],
+                         ["A chart of signups", None, "", "  ", "", "", None])
 
     def test_structured_data(self):
         self.assertTrue(self.f["has_structured_data"])
@@ -332,6 +348,35 @@ class SavedLinkLookupTest(unittest.TestCase):
         self.assertEqual(process.returncode, 1)
         self.assertEqual(process.stdout, "")
         self.assertIn("workspace", json.loads(process.stderr)["error"].lower())
+
+
+class DocumentTitleTest(unittest.TestCase):
+    """The page title is the document's first HTML <title>. Inline SVG icons
+    carry their own <title> for accessibility (one recorded news homepage had
+    dozens), and joining them produced a 560-character "title"."""
+
+    def _title(self, body: str, head: str = "<title>Nachrichten</title>") -> str:
+        html = f"<!doctype html><html><head>{head}</head><body>{body}</body></html>"
+        return extract_fields(html, "https://example.org/")["title"]
+
+    def test_svg_titles_are_not_the_page_title(self):
+        icons = '<svg role="img"><title>Suche</title><path d="M0"/></svg>' * 3
+        self.assertEqual(self._title(f"<main><h1>Top</h1>{icons}</main>"), "Nachrichten")
+
+    def test_mathml_title_is_not_the_page_title(self):
+        self.assertEqual(self._title("<math><title>x</title><mi>x</mi></math>"), "Nachrichten")
+
+    def test_only_the_first_html_title_counts(self):
+        self.assertEqual(self._title("<title>Second</title>"), "Nachrichten")
+
+    def test_a_page_with_only_svg_titles_has_no_title(self):
+        page = extract_fields('<html><head></head><body><svg><title>Logo</title></svg></body></html>',
+                              "https://example.org/")
+        self.assertEqual(page["title"], "")
+        self.assertEqual(page["title_length"], 0)
+
+    def test_self_closing_svg_does_not_hide_a_later_title(self):
+        self.assertEqual(self._title("", head='<svg/><title>Nachrichten</title>'), "Nachrichten")
 
 
 class NoindexTest(unittest.TestCase):
@@ -863,15 +908,18 @@ class AnswerFirstExtractTest(unittest.TestCase):
             "Orkas is a local-first AI agent platform that keeps data on device and runs fully offline.")
         self.assertGreaterEqual(len(fp), 60)  # consumer treats >=60 as answer-first
 
-    def test_cta_or_nav_before_content_reads_as_no_answer_up_top(self):
+    def test_promo_line_before_content_reads_as_no_answer_up_top(self):
+        # A line of copy ahead of the explanation is the opening the reader
+        # meets. (2026-12-13: a bare "Buy now" label is page chrome instead,
+        # see OpeningChromeTest.)
         html = (
             '<html><body><header><h1>Widget</h1></header>'
-            '<div>Buy now</div>'
+            '<div>Spring sale on every widget model this week</div>'
             '<p>A much longer explanatory paragraph that only appears after the CTA '
             'block above and is not front-loaded.</p></body></html>'
         )
         fp = self._fp(html)
-        self.assertEqual(fp, "Buy now")
+        self.assertEqual(fp, "Spring sale on every widget model this week")
         self.assertLess(len(fp), 60)  # consumer flags no_answer_first
 
     def test_heading_text_is_excluded_from_the_first_block(self):
@@ -913,18 +961,19 @@ class AnswerFirstExtractTest(unittest.TestCase):
         self.assertTrue(self._fp(wrapped).startswith("Linear is a purpose-built tool"))
 
     def test_in_page_links_after_the_masthead_or_with_prose_still_count(self):
-        # An in-page CTA after the heading is the opening the reader meets.
-        cta = ('<html><body><h1>Widget</h1><a href="#pricing">See pricing</a>'
+        # An in-page CTA after the heading is the opening the reader meets
+        # (when it is more than a short label; see OpeningChromeTest).
+        cta = ('<html><body><h1>Widget</h1><a href="#pricing">See pricing for every plan and team size</a>'
                '<p>A much longer explanatory paragraph that only appears after the CTA.</p></body></html>')
-        self.assertEqual(self._fp(cta), "See pricing")
+        self.assertEqual(self._fp(cta), "See pricing for every plan and team size")
         # Prose that merely contains an in-page link is prose.
         inline = ('<html><body><p>Read the <a href="#faq">FAQ</a> for the full answer '
                   'about plans and limits.</p></body></html>')
         self.assertEqual(self._fp(inline), "Read the FAQ for the full answer about plans and limits.")
         # An ordinary link before the masthead is not a bypass link.
-        offsite = ('<html><body><a href="https://status.x.test/">Status page</a>'
+        offsite = ('<html><body><a href="https://status.x.test/">Check the live status page for incidents</a>'
                    '<header>Brand</header><p>The body answer sentence is right here.</p></body></html>')
-        self.assertEqual(self._fp(offsite), "Status page")
+        self.assertEqual(self._fp(offsite), "Check the live status page for incidents")
 
     def test_empty_body_yields_empty_first_paragraph(self):
         self.assertEqual(self._fp('<html><body></body></html>'), "")
@@ -962,3 +1011,321 @@ class FirstSentenceUnitTest(unittest.TestCase):
 
     def test_empty_in_empty_out(self):
         self.assertEqual(crawl._first_sentence("   "), "")
+
+
+class OpeningChromeTest(unittest.TestCase):
+    """2026-12-13 requester decision: the answer-first opening fired on all 12
+    recorded homepages because its "opening" was page chrome. Development
+    shapes: lenovo.com.cn opened on a store label (商城) and a breadcrumb
+    (联想知识库 › 全部文章), apple.com on a year range (1930—2026), nintendo's
+    Zelda page on a date (2026. 11.5), linear.app/pricing on a price ($0).
+    Chrome is told apart by structure and length only: overlay containers,
+    text that is only a time/date/number, and blocks made only of very short
+    label fragments. A page with no prose opening has no measurable opening."""
+
+    PROSE = "<p>Example plans and builds products for software teams of every size.</p>"
+
+    def _page(self, body):
+        return extract_fields("<html><body>" + body + "</body></html>", "https://x.test/", status=200)
+
+    def assertOpening(self, body, expected):
+        page = self._page(body)
+        self.assertEqual(page["first_paragraph"], expected, body)
+        self.assertIs(page["opening_found"], True, body)
+
+    def test_short_labels_dates_and_numbers_before_the_prose_are_skipped(self):
+        prose = "Example plans and builds products for software teams of every size."
+        for chrome in (
+            "<div><a href='https://shop.x.test'>商城</a></div>",          # store label
+            "<div>AI 产品</div><div>云产品</div>",                          # tab labels
+            "<div>Search… ⌘K</div>",                                       # search box label
+            "<div><span>Linear for Agents</span></div>",                    # 3-word title label
+            "<p>1930—2026</p>",                                            # year range
+            "<div>2026. 11.5</div>",                                       # date
+            "<span>$0</span>",                                             # price
+            "<time>12:30 pm</time>",                                       # bare time
+            "<div>Mon 12.05.</div>",                                       # weekday and date
+            "<div><a href='/kb'>联想知识库</a> › <span>全部文章</span></div>",  # breadcrumb
+            "<div><span>Effective date:</span> <span>November 05, 2026</span></div>",
+        ):
+            self.assertOpening(chrome + self.PROSE, prose)
+
+    def test_overlay_containers_are_skipped_without_matching_their_words(self):
+        prose = "Example plans and builds products for software teams of every size."
+        notice = "We use small files to remember your settings and measure visits. You can accept or reject them."
+        for overlay in (
+            '<div role="dialog" aria-label="x"><p>{}</p><button>Accept</button></div>',
+            '<div role="alertdialog"><p>{}</p></div>',
+            '<section aria-modal="true"><p>{}</p></section>',
+            '<dialog open><p>{}</p></dialog>',
+            '<div hidden><p>{}</p></div>',
+            '<div data-nosnippet><div><p>{}</p></div></div>',
+        ):
+            self.assertOpening(overlay.format(notice) + self.PROSE, prose)
+
+    def test_prose_look_alikes_stay_the_opening(self):
+        cases = {
+            # A short sentence is prose; the consumer still measures its length.
+            "<p>Apple is committed to your privacy.</p>": "Apple is committed to your privacy.",
+            # A line of four or more words without a terminator is not a label.
+            "<p>Learn the essentials and start working in Linear</p>":
+                "Learn the essentials and start working in Linear",
+            "<p>Plan your next launch</p>": "Plan your next launch",
+            # A number with a word of four or more letters is a sentence.
+            "<p>Since 2019.</p>": "Since 2019.",
+            "<p>联想知识库产品</p>": "联想知识库产品",  # seven CJK characters: four words
+            # Numbers inside a sentence keep it prose.
+            "<p>Over 2,000 teams ship with Example every day.</p>": "Over 2,000 teams ship with Example every day.",
+            # Short runs split by inline links are prose once one run is long.
+            "<p><a href='/a'>Plans</a> and <a href='/b'>pricing</a> for every team size and budget</p>":
+                "Plans and pricing for every team size and budget",
+            # A Chinese sentence with its terminator.
+            "<p>收录联想全系产品规格、使用指南与常见问题解答。</p>": "收录联想全系产品规格、使用指南与常见问题解答。",
+            # aria-hidden text is still visible on the page: not an overlay.
+            "<div aria-hidden='true'><p>Visible decorative copy that readers still see on the page.</p></div>":
+                "Visible decorative copy that readers still see on the page.",
+        }
+        for body, expected in cases.items():
+            self.assertOpening(body + self.PROSE, expected)
+
+    def test_overlay_bookkeeping_survives_nesting_void_and_self_closing_tags(self):
+        prose = "Example plans and builds products for software teams of every size."
+        # A nested element of the same tag does not end the overlay early.
+        self.assertOpening('<div role="dialog"><div><p>Inner overlay sentence here.</p></div>'
+                           '<p>Still inside the overlay.</p></div>' + self.PROSE, prose)
+        # Hidden void elements or a self-closing hidden element hide nothing after them.
+        self.assertOpening('<img hidden src="/a.png"><input hidden><div hidden/>' + self.PROSE, prose)
+
+    def test_a_page_without_a_prose_opening_has_no_measurable_opening(self):
+        for body in ("", "<div>商城</div><div>1930—2026</div><div role='dialog'><p>Long consent text here.</p></div>",
+                     "<nav><a href='/'>Home</a></nav><div><a href='/a'>A</a> <a href='/b'>B</a></div>"):
+            page = self._page(body)
+            self.assertEqual(page["first_paragraph"], "", body)
+            self.assertIs(page["opening_found"], False, body)
+
+    def test_visible_text_and_word_count_still_include_chrome(self):
+        page = self._page("<div>商城</div><div role='dialog'><p>Overlay words here.</p></div>" + self.PROSE)
+        self.assertIn("商城", page["text_sample"])
+        self.assertIn("Overlay words here.", page["text_sample"])
+
+
+def _hop(url, status, headers=None, location=None):
+    return {"final_url": url, "status": status, "headers": headers or {}, "location": location,
+            "html": "", "truncated": False, "content_type": "", "pinned_ip": "1.2.3.4"}
+
+
+class LinkStatusTest(unittest.TestCase):
+    """2026-12-13 requester decision D: request at most 12 representative
+    internal links and report broken ones. Development evidence: lenovo.com.cn
+    links 'https:///www.lenovo.com/bz/es/', which resolves on its own host to
+    a page that answers 404."""
+
+    ROUTES = {
+        ("https://s.test/ok", "HEAD"): 200,
+        ("https://s.test/moved", "HEAD"): (301, "/ok2"),
+        ("https://s.test/ok2", "HEAD"): 200,
+        ("https://s.test/gone", "HEAD"): 404,
+        ("https://s.test/gone", "GET"): 404,
+        ("https://s.test/head-unsupported", "HEAD"): 405,
+        ("https://s.test/head-unsupported", "GET"): 200,
+        ("https://s.test/error", "HEAD"): 500,
+        ("https://s.test/error", "GET"): 503,
+        ("https://s.test/busy", "HEAD"): 429,
+        ("https://s.test/declined", "HEAD"): (403, None, {"proxy-status": 'replay; error=http_request_denied; details="not recorded"'}),
+        ("https://s.test/forbidden", "HEAD"): 403,
+        ("https://s.test/forbidden", "GET"): 403,
+        ("https://s.test/upstream-timeout", "HEAD"): (504, None, {"proxy-status": "cdn; error=connection_timeout"}),
+        ("https://s.test/upstream-timeout", "GET"): (504, None, {"proxy-status": "cdn; error=connection_timeout"}),
+        ("https://s.test/loop", "HEAD"): (302, "/loop"),
+    }
+    ERRORS = {
+        "https://s.test/slow": TimeoutError("timed out"),
+        "https://s.test/refused": ConnectionRefusedError(61, "refused"),
+        "https://s.test/tls": crawl.ssl.SSLError("bad certificate"),
+        "https://s.test/private": URLSafetyError("host resolves to non-public address 10.0.0.1"),
+    }
+
+    def setUp(self):
+        self.calls = []
+        patcher = mock.patch.object(crawl, "_fetch_once", side_effect=self.fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def fake(self, url, timeout, ua, method="GET", read_body=True):
+        self.calls.append((url, method, read_body, timeout))
+        if url in self.ERRORS:
+            raise self.ERRORS[url]
+        route = self.ROUTES[(url, method)]
+        status, location, headers = (route + (None, None))[:3] if isinstance(route, tuple) else (route, None, None)
+        return _hop(url, status, headers, location)
+
+    def results(self, urls, **kwargs):
+        out = crawl.check_links(urls, **kwargs)
+        return {row["url"]: row for row in out["links"]}, out
+
+    def test_statuses_follow_redirects_and_confirm_errors_with_a_get(self):
+        urls = ["https://s.test/ok", "https://s.test/moved", "https://s.test/gone",
+                "https://s.test/head-unsupported", "https://s.test/error", "https://s.test/forbidden"]
+        rows, out = self.results(urls)
+        self.assertEqual([row["url"] for row in out["links"]], urls)  # input order kept
+        self.assertEqual({u: (r["result"], r["status"]) for u, r in rows.items()}, {
+            "https://s.test/ok": ("ok", 200),
+            "https://s.test/moved": ("ok", 200),
+            "https://s.test/gone": ("broken", 404),
+            "https://s.test/head-unsupported": ("ok", 200),
+            "https://s.test/error": ("broken", 503),
+            "https://s.test/forbidden": ("broken", 403),
+        })
+        self.assertEqual(rows["https://s.test/moved"]["final_url"], "https://s.test/ok2")
+        # HEAD first; a GET without reading the body confirms an error status.
+        self.assertEqual(sorted((u, m) for u, m, _, _ in self.calls if m == "GET"), [
+            ("https://s.test/error", "GET"), ("https://s.test/forbidden", "GET"),
+            ("https://s.test/gone", "GET"), ("https://s.test/head-unsupported", "GET")])
+        self.assertTrue(all(read is False for _, _, read, _ in self.calls))
+        self.assertTrue(all(timeout == crawl.LINK_CHECK_TIMEOUT for _, _, _, timeout in self.calls))
+        self.assertEqual(out["requests"], len(self.calls))
+        self.assertEqual(out["requests"], 11)
+
+    def test_unreachable_links_are_broken_and_unobserved_ones_not_checked(self):
+        urls = ["https://s.test/slow", "https://s.test/refused", "https://s.test/tls", "https://s.test/loop",
+                "https://s.test/private", "https://s.test/busy", "https://s.test/declined",
+                "https://s.test/upstream-timeout"]
+        rows, _ = self.results(urls)
+        self.assertEqual({u: r["result"] for u, r in rows.items()}, {
+            "https://s.test/slow": "broken", "https://s.test/refused": "broken", "https://s.test/tls": "broken",
+            "https://s.test/loop": "broken",
+            # The SSRF guard refused the address: nothing was requested.
+            "https://s.test/private": "not_checked",
+            # A rate limit or a request an intermediary declined says nothing about the link.
+            "https://s.test/busy": "not_checked", "https://s.test/declined": "not_checked",
+            # An intermediary that reached for the target and timed out is the target failing.
+            "https://s.test/upstream-timeout": "broken",
+        })
+        for url in ("https://s.test/slow", "https://s.test/refused", "https://s.test/tls", "https://s.test/loop"):
+            self.assertIsNone(rows[url]["status"] if url != "https://s.test/loop" else None)
+            self.assertTrue(rows[url]["detail"], url)
+        self.assertEqual(rows["https://s.test/upstream-timeout"]["status"], 504)
+        # Neither the rate-limited nor the declined link is retried with a GET.
+        self.assertNotIn(("https://s.test/busy", "GET"), [(u, m) for u, m, _, _ in self.calls])
+        self.assertNotIn(("https://s.test/declined", "GET"), [(u, m) for u, m, _, _ in self.calls])
+        self.assertNotIn("10.0.0.1", json.dumps(rows))
+
+    def test_the_check_is_bounded_in_links_requests_time_and_concurrency(self):
+        with self.assertRaises(ValueError):
+            crawl.check_links(["https://s.test/ok"] * 13)
+        rows, out = self.results(["https://s.test/moved", "https://s.test/gone", "https://s.test/ok"],
+                                 max_requests=3, workers=1)
+        self.assertEqual(out["requests"], 3)
+        self.assertEqual(rows["https://s.test/moved"]["result"], "ok")
+        self.assertEqual(rows["https://s.test/ok"]["result"], "not_checked")
+        self.calls.clear()
+        rows, out = self.results(["https://s.test/ok", "https://s.test/gone"], budget=0)
+        self.assertEqual((out["requests"], self.calls), (0, []))
+        self.assertEqual({r["result"] for r in rows.values()}, {"not_checked"})
+
+        import threading
+        import time as _time
+        active, peak, lock = [0], [0], threading.Lock()
+
+        def slow(url, timeout, ua, method="GET", read_body=True):
+            with lock:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+            _time.sleep(0.05)
+            with lock:
+                active[0] -= 1
+            return _hop(url, 200)
+        with mock.patch.object(crawl, "_fetch_once", side_effect=slow):
+            out = crawl.check_links(["https://s.test/p{}".format(i) for i in range(12)])
+        self.assertEqual(out["requests"], 12)
+        self.assertLessEqual(peak[0], crawl.LINK_CHECK_WORKERS)
+        self.assertGreater(peak[0], 1)
+
+    def test_proxy_status_parsing_needs_the_denied_error_token(self):
+        denied = crawl._declined_by_intermediary
+        self.assertTrue(denied({"proxy-status": "replay; error=http_request_denied"}))
+        self.assertTrue(denied({"proxy-status": 'cdn, edge; error=http_request_denied; details="policy"'}))
+        for headers in ({}, {"proxy-status": "cdn; error=connection_timeout"},
+                        {"proxy-status": "cdn; error=http_request_denied_extra"},
+                        {"x-note": "error=http_request_denied"}):
+            self.assertFalse(denied(headers), headers)
+
+    def test_cli_checks_links_and_rejects_other_modes(self):
+        result = crawl.main(["--check-link", "https://s.test/ok", "--check-link", "https://s.test/gone"])
+        self.assertTrue(result["ok"])
+        self.assertEqual([(r["url"], r["result"]) for r in result["links"]],
+                         [("https://s.test/ok", "ok"), ("https://s.test/gone", "broken")])
+        self.assertEqual(result["requests"], 3)
+        for argv in (["https://s.test/", "--check-link", "https://s.test/ok"],
+                     ["--check-link", "https://s.test/ok", "--out", "x.json"],
+                     ["--check-link", "file:///etc/passwd"]):
+            with self.assertRaises(ValueError, msg=argv):
+                crawl.main(argv)
+
+
+class LinkStatusProxyTest(unittest.TestCase):
+    """The link check's HEAD and GET over a real socket, through a configured
+    forward proxy, with no response body read."""
+
+    def setUp(self):
+        import http.server
+        import threading
+
+        seen = self.seen = []
+
+        class Proxy(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _answer(self, with_body):
+                seen.append((self.command, self.path))
+                path = self.path.split("links.example.test", 1)[-1]
+                if path == "/recorded":
+                    self.send_response(200)
+                elif path == "/head-unsupported" and self.command == "HEAD":
+                    self.send_response(405)
+                elif path == "/head-unsupported":
+                    self.send_response(200)
+                else:
+                    self.send_response(403)
+                    self.send_header("Proxy-Status", 'replay; error=http_request_denied; details="not recorded"')
+                body = b"x" * 100000 if with_body else b""
+                self.send_header("Content-Length", str(100000))
+                self.end_headers()
+                if with_body:
+                    self.wfile.write(body)
+
+            def do_HEAD(self):
+                self._answer(False)
+
+            def do_GET(self):
+                self._answer(True)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        proxy = "http://127.0.0.1:{}".format(self.server.server_address[1])
+        env = mock.patch.dict(os.environ, {"HTTP_PROXY": proxy, "NO_PROXY": ""}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        real_lookup = socket.getaddrinfo
+
+        def fixture_lookup(host, port, *args, **kwargs):
+            # Only the local proxy answers for this synthetic hostname.
+            return real_lookup("8.8.8.8" if host == "links.example.test" else host, port, *args, **kwargs)
+
+        resolver = mock.patch.object(socket, "getaddrinfo", side_effect=fixture_lookup)
+        resolver.start()
+        self.addCleanup(resolver.stop)
+
+    def test_head_get_fallback_and_a_declined_request_through_a_proxy(self):
+        out = crawl.check_links(["http://links.example.test/recorded", "http://links.example.test/head-unsupported",
+                                 "http://links.example.test/not-recorded"])
+        self.assertEqual([(r["result"], r["status"]) for r in out["links"]],
+                         [("ok", 200), ("ok", 200), ("not_checked", None)])
+        self.assertEqual(sorted(self.seen), sorted([
+            ("HEAD", "http://links.example.test/recorded"), ("HEAD", "http://links.example.test/head-unsupported"),
+            ("GET", "http://links.example.test/head-unsupported"), ("HEAD", "http://links.example.test/not-recorded")]))
+        self.assertEqual(out["requests"], 4)

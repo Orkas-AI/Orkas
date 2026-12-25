@@ -2,7 +2,7 @@ import { getDeviceId } from './machine_device_id';
 import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import { isIP } from 'node:net';
-import * as os from 'node:os';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { spawn } from 'node:child_process';
 
@@ -220,6 +220,7 @@ async function loadImageReferenceBuffersWithinBudget(
     try {
       const downloaded = await downloadBinaryWithProxyPolicy(url, {
         label: 'reference image download',
+        publicAsset: true,
         signal: composed.signal,
         maxBytes: MAX_REFERENCE_DOWNLOAD_BYTES,
         isAllowedDirectAddress: address => isIP(address) !== 0 && !isPrivateReferenceHost(address),
@@ -319,7 +320,7 @@ async function prepareVideo(
   }
 
   const ffmpeg = process.env.FFMPEG_PATH || bundledFfmpegPaths().ffmpeg || 'ffmpeg';
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orkas-ref-video-'));
+  const tmpDir = await fs.mkdtemp(path.join(tmpdir(), 'orkas-ref-video-'));
   const outPath = path.join(tmpDir, 'reference.mp4');
   try {
     emitProgress(opts.onProgress, 'reference_compress', `Compressing reference video ${opts.index}/${opts.total}`, {

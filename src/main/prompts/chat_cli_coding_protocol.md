@@ -22,5 +22,5 @@ The host owns the working directory: `cd` / `mv` won't change it.
 Once the user submits, the next dispatch lands inside the new directory
 and the original task is re-sent — continue from there.
 
-If you're not sure whether the user wants to switch, ask in plain text
+If you're not sure whether the user wants to switch, $directory_switch_clarification
 first; emit the block only after they have agreed.

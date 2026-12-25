@@ -125,3 +125,14 @@ export function ensureEditChatRuntimeProcessItem(
     },
   });
 }
+
+/** Match the mapper's current-call suffix without erasing completed output.
+ * A repeated reset or stale event leaves the already-updated body unchanged. */
+export function discardEditChatDraft(text: string, event: { text?: unknown; keepChars?: unknown }): string {
+  const draft = event.text;
+  const keep = event.keepChars;
+  return typeof draft === 'string' && draft.length > 0
+    && typeof keep === 'number' && Number.isSafeInteger(keep) && keep >= 0
+    && text.length === keep + draft.length && text.endsWith(draft)
+    ? text.slice(0, keep) : text;
+}

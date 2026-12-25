@@ -14,6 +14,58 @@ function isAlive(pid: number): boolean {
 }
 
 describe('local_agents/backends/_acp process lifecycle', () => {
+  it.each([false, 'negotiated'] as const)('isolates ACP replies and publishes only successful generated images (resume=%s)', async resume => {
+    const fixture = String.raw`
+      const send = message => process.stdout.write(JSON.stringify(message) + '\n');
+      const update = (update, sessionId = 'current') => send({ method: 'session/update', params: { sessionId, update } });
+      const text = text => ({ sessionUpdate: 'agent_message_chunk', content: { text } });
+      const image = [{ type: 'content', content: { type: 'image', data: 'AAAA', mimeType: 'image/png' } }];
+      const start = (toolCallId, title, kind) => update({ sessionUpdate: 'tool_call', toolCallId, title, kind, status: 'pending' });
+      const result = (toolCallId, status) => update({ sessionUpdate: 'tool_call_update', toolCallId, status, content: image });
+      require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const { id, method } = JSON.parse(line);
+        if (method === 'initialize') send({ id, result: { protocolVersion: 1 } });
+        if (method === 'session/new') {
+          update(text('stale'));
+          send({ id, result: { sessionId: 'current' } });
+        }
+        if (method !== 'session/prompt') return;
+        update(text('foreign'), 'other');
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'foreign', status: 'completed', content: image }, 'other');
+        send({ id: 87, method: 'session/request_permission', params: { sessionId: 'other',
+          toolCall: { title: 'Foreign edit' }, options: [{ optionId: 'once', kind: 'allow_once' }] } });
+        start('edit', 'Edit', 'edit');
+        result('edit', 'in_progress');
+        // A partial update can omit unchanged status and include only a preview.
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'edit', content: image });
+        start('read', 'Inspect input', 'read');
+        start('browser', 'inner_browser (orkas MCP Server)', 'other');
+        start('generate', 'Generate image', 'other');
+        result('edit', 'failed');
+        result('read', 'completed');
+        result('browser', 'completed');
+        result('generate', 'completed');
+        send({ method: 'session/update', params: { update: text('legacy ') } });
+        update(text('answer'));
+        send({ id, result: { stopReason: 'end_turn' } });
+      });`;
+    const events: any[] = [];
+    const requestPermission = vi.fn(async () => 'deny' as const);
+    const onActivity = vi.fn();
+    await makeAcpBackend({ logName: 'local-agents:test-acp', argv: ['-e', fixture], clientName: 'fixture', resume }).run({
+      binPath: TEST_NODE, cwd: process.cwd(), prompt: 'Inspect and generate',
+      signal: new AbortController().signal, timeoutMs: 3000, requestPermission, onActivity,
+      onEvent: event => events.push(event),
+    });
+    expect.soft(events.at(-1)).toMatchObject({ status: 'completed', output: resume ? 'answer' : 'legacy answer' });
+    expect.soft(requestPermission).not.toHaveBeenCalled();
+    expect.soft(onActivity).toHaveBeenCalled();
+    expect.soft(events.filter(e => e.type === 'tool-event' && e.phase === 'result')).toMatchObject([
+      { callId: 'edit', tool: 'Edit', isError: true }, { callId: 'read' }, { callId: 'browser' }, { callId: 'generate' },
+    ]);
+    expect(events.filter(e => e.type === 'media-output').map(e => e.callId)).toEqual(['generate']);
+  });
+
   it.each(['not-submitted', 'unconfirmed', 'acknowledged'])('checkpoints only the matching ACP prompt: %s', async mode => {
     const fixture = String.raw`
       const mode = process.argv[1];
@@ -236,6 +288,9 @@ describe('local_agents/backends/_acp process lifecycle', () => {
       });
       expect(events.filter(event => event.type === 'done')).toHaveLength(1);
       const summaries = events.filter(event => event.source === 'acp-diagnostics');
+      // A later cleanup exit cannot describe a protocol result, timeout or cancellation.
+      expect(events.at(-1)).not.toHaveProperty('exitCode');
+      if (expected.status !== 'failed') expect(events.at(-1)).not.toHaveProperty('protocolRecordCount');
       expect(summaries).toHaveLength(1);
       const summary = JSON.parse(summaries[0].message.slice(4));
       expect(summary).toMatchObject({
@@ -304,7 +359,7 @@ describe('local_agents/backends/_acp process lifecycle', () => {
     if (scenario === 'answer') expect(events.at(-1).error).toBe('cli closed without prompt result');
   });
 
-  it.each(['missing-terminal', 'upstream-error'] as const)('preserves failure evidence for %s', async mode => {
+  it.each(['missing-terminal', 'early-exit', 'upstream-error'] as const)('preserves failure evidence for %s', async mode => {
     const events: any[] = [];
     let diagnosticReceived!: () => void;
     const diagnostic = new Promise<void>(resolve => { diagnosticReceived = resolve; });
@@ -314,6 +369,7 @@ describe('local_agents/backends/_acp process lifecycle', () => {
       let promptId;
       require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
         const m = JSON.parse(line);
+        if (mode === 'early-exit') process.exit(7);
         if (m.method === 'initialize') send({ id: m.id, result: { protocolVersion: 1 } });
         if (m.method === 'session/new') send({ id: m.id, result: { sessionId: 'failure-acp' } });
         if (m.method === 'session/prompt') {
@@ -336,12 +392,16 @@ describe('local_agents/backends/_acp process lifecycle', () => {
         if (event.type === 'stderr-line') diagnosticReceived();
       },
     });
+    expect(events.filter(event => event.type === 'done')).toHaveLength(1);
     expect(events.at(-1)).toMatchObject({
       status: 'failed', output: '',
-      error: mode === 'missing-terminal'
-        ? 'cli closed without prompt result'
-        : expect.stringContaining('HTTP 400: synthetic upstream failure'),
+      ...({
+        'early-exit': { error: 'cli exited with code 7', exitCode: 7, protocolRecordCount: 0 },
+        'missing-terminal': { error: 'cli closed without prompt result', exitCode: 0, protocolRecordCount: 2 },
+        'upstream-error': { error: expect.stringContaining('HTTP 400: synthetic upstream failure'), protocolRecordCount: 4 },
+      })[mode],
     });
+    if (mode === 'upstream-error') expect(events.at(-1)).not.toHaveProperty('exitCode');
     expect(events.filter(event => event.type === 'stderr-line').map(event => event.line)).toEqual(
       mode === 'upstream-error' ? ['HTTP 400: synthetic upstream failure'] : [],
     );
@@ -837,6 +897,8 @@ describe('local_agents/backends/_acp process lifecycle', () => {
       cliError: 'parameter_unsupported',
       retrySafe: false,
     });
+    // The notice names the rejected model so the user knows what to change.
+    expect(events.at(-1).error).toContain('provider/model-silent');
   });
 
   it('does not infer a transport failure from successful ACP response text', async () => {

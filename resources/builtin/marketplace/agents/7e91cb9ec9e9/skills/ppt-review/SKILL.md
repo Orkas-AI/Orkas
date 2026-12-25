@@ -81,6 +81,9 @@ suggestions.
 ### Content
 
 - The deck answers the brief and ends with the intended decision, action, or learning outcome.
+- Check the final deck against the user's request. Locate the intended slide or object
+  by its identifying content and verify the related material there in the requested form.
+  Use native readback for details a render cannot show.
 - Each slide has one dominant takeaway and all supporting copy serves it.
 - Claims, values, dates, labels, units, and sources match the evidence boundary.
 - Explicit user-supplied slide titles, labels, and page order match the current
@@ -112,7 +115,7 @@ suggestions.
 
 Classify each finding:
 
-- `BLOCKER`: invalid OpenXML or structure, missing/blank required slide, clipped or unreadable primary content, unresolved placeholder/template text, a material unsupported or false claim, a changed contracted user-supplied string, an unmet requested reference/template requirement, or a deliverable that is not an editable PPTX when one was requested.
+- `BLOCKER`: invalid OpenXML or structure, missing/blank required slide, missing or misplaced required content, clipped or unreadable primary content, unresolved placeholder/template text, a material unsupported or false claim, a changed contracted user-supplied string, an unmet requested reference/template requirement, or a deliverable that is not an editable PPTX when one was requested.
 - `WARNING`: visible but non-blocking density, hierarchy, consistency, image-quality, source-placement, or target-viewer risk.
 - `PASS`: supported by named structural or render evidence.
 

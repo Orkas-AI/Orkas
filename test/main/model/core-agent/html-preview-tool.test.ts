@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import sharp from '../../../helpers/fixture-sharp';
 import { runProgramWithTools } from '../../../helpers/programmatic-tools';
+import { formatParameterError } from '../../../../bin/tool-parameter-errors.cjs';
 
 const UID = 'html-preview-tool-user';
 const CID = 'html-preview-tool-conversation';
@@ -218,6 +219,27 @@ function nextModelImages(result: Awaited<ReturnType<typeof runProgramWithTools>>
       block.type === 'tool_result' ? block.images ?? [] : []) : []);
 }
 
+it('tells the app author which manifest fields to fix before retrying a file preview', async () => {
+  const { tool, workspace, render, context } = await buildTool();
+  const { previewBundle } = await import('../../../../src/main/features/web_apps/preview');
+  const html = '<!doctype html><h1>Pickup list</h1>';
+  const manifest = JSON.stringify({ name: 'Pickup list', version: '1.0', entrypoint: 'index.html' });
+  fs.writeFileSync(path.join(workspace, 'index.html'), html);
+  fs.writeFileSync(path.join(workspace, 'orkas-app.json'), manifest);
+  render.mockImplementationOnce(async entry => {
+    await previewBundle(entry);
+    throw new Error('Invalid bundle unexpectedly reached rendering');
+  });
+
+  const rejected = await tool.execute({ path: 'index.html' }, context);
+  expect(rejected.isError).toBe(true);
+  expect(rejected.content).toMatch(/^E_HTML_PREVIEW_FAILED: E_MANIFEST/);
+  expect(rejected.content).toContain('orkas-app.json');
+  expect(rejected.content).toMatch(/sdkVersion.*capabilities.*required/);
+  expect(fs.readFileSync(path.join(workspace, 'orkas-app.json'), 'utf8')).toBe(manifest);
+  expect(fs.readFileSync(path.join(workspace, 'index.html'), 'utf8')).toBe(html);
+});
+
 describe('programmatic html_preview', () => {
   it.each([
     [{ path: 'index.html' }, [{ name: 'desktop', width: 1440, height: 900 }], 0, { fileViewer: true }],
@@ -306,6 +328,7 @@ describe('programmatic html_preview', () => {
     expect(result.isError, result.content).not.toBe(true);
     expect(created).toHaveBeenCalledOnce();
     expect(result.content).toContain(`"artifact_id":"${created.mock.calls[0][0].id}"`);
+    expect(result.content).toContain('"artifact_revision":1');
     expect(result.content).not.toContain(root);
     expect(render).toHaveBeenCalledOnce();
     expect(render.mock.calls[0][3]).toMatchObject({ bridgeJavaScript: expect.any(String) });
@@ -410,7 +433,7 @@ describe('html_preview tool', () => {
     const preview = createLocalTools({ userId: UID, cid: CID }).find(tool => tool.name === 'html_preview')!;
     const result = await preview.execute({ artifact_id: artifactId, target: 'responsive', screenshots: true }, context);
     expect(result.isError).toBeUndefined();
-    expect(JSON.parse(result.content)).toMatchObject({ ok: true, artifact_id: artifactId });
+    expect(JSON.parse(result.content)).toMatchObject({ ok: true, artifact_id: artifactId, artifact_revision: 1 });
     expect(JSON.parse(result.content)).not.toHaveProperty('entryPath');
     const artifacts = await import('../../../../src/main/features/chat_artifacts');
     const entry = artifacts.resolveArtifactFilePath(UID, CID, artifactId, 'index.html');
@@ -428,7 +451,67 @@ describe('html_preview tool', () => {
     }, context);
     expect(explicit.isError).toBe(true);
     expect(explicit.content).toContain('E_BAD_INPUT');
+    expect(explicit.content).toMatch(/artifact_id.*omit.*steps.*capture_after_steps/i);
+    const fields = preview.inputSchema.properties as any;
+    expect(fields.steps.description).toMatch(/orkas-app.json/);
+    expect(fields.download_check.description).toMatch(/orkas-app.json/);
     expect(render).not.toHaveBeenCalled();
+  });
+
+  it('explains how to recover from steps with interactions disabled on a local page', async () => {
+    const { tool, render, workspace, context } = await buildTool();
+    fs.writeFileSync(path.join(workspace, 'index.html'), '<button>Preview</button>');
+    const visual = await tool.execute({
+      path: 'index.html', interactions: false, steps: [{ action: 'click', selector: 'button' }],
+    }, context);
+    expect(visual.isError).toBe(true);
+    expect(visual.content).toMatch(/interactions:false.*omit/i);
+    expect(visual.content).not.toContain('artifact_id');
+    expect(render).not.toHaveBeenCalled();
+  });
+
+  it('rejects mixed-revision evidence and reads the committed correction on a fresh preview', async () => {
+    const { tool, render, context } = await buildTool();
+    const artifacts = await import('../../../../src/main/features/chat_artifacts');
+    const created = await artifacts.createArtifact(UID, CID, '', {
+      files: [{ path: 'index.html', content: '<button>Cancel</button>' }],
+    });
+    if (!created.ok) throw new Error('fixture creation failed');
+    const input = { artifact_id: created.artifactId };
+    const original = render.getMockImplementation()!;
+    render.mockImplementationOnce(async (...args) => {
+      const captured = await original(...args);
+      const updated = await artifacts.createArtifact(UID, CID, '', {
+        artifactId: created.artifactId, files: [{ path: 'index.html', content: '<button>Close</button>' }],
+      });
+      expect(updated).toMatchObject({ ok: true, revision: 2 });
+      return captured;
+    });
+    const stale = await tool.execute({ ...input, screenshots: true }, context);
+    expect(stale.isError).toBe(true);
+    expect(stale.content).toContain('E_HTML_PREVIEW_CHANGED');
+    expect(stale.content).not.toContain(root);
+    expect(stale.images).toBeUndefined();
+    expect(render).toHaveBeenCalledOnce();
+    const current = await tool.execute(input, context);
+    expect(JSON.parse(current.content)).toMatchObject({ ...input, artifact_revision: 2, ok: true });
+    expect(current.images).toBeUndefined();
+  });
+
+  it('keeps an older app previewable without guessing its unrecorded revision', async () => {
+    const { tool, context } = await buildTool();
+    const artifacts = await import('../../../../src/main/features/chat_artifacts');
+    const created = await artifacts.createArtifact(UID, CID, '', {
+      files: [{ path: 'index.html', content: '<button>Legacy</button>' }],
+    });
+    if (!created.ok) throw new Error('fixture creation failed');
+    const dir = artifacts.resolveArtifactDir(UID, CID, created.artifactId);
+    if (!dir.ok) throw new Error('fixture resolution failed');
+    const meta = path.join(dir.dirPath, '__orkas-meta.json');
+    fs.writeFileSync(meta, JSON.stringify({ title: 'Legacy' }));
+    const result = await tool.execute({ artifact_id: created.artifactId }, context);
+    expect(JSON.parse(result.content)).toMatchObject({ ok: true, artifact_id: created.artifactId, artifact_revision: null });
+    expect(JSON.parse(fs.readFileSync(meta, 'utf8'))).toEqual({ title: 'Legacy' });
   });
 
   it.each(['', ' \t ', null])('previews the same app with an empty local path placeholder (%j)', async alternate => {
@@ -534,6 +617,26 @@ describe('html_preview tool', () => {
     expect(render).not.toHaveBeenCalled();
   });
 
+  it('withholds the previous account’s evidence if the account changes during rendering', async () => {
+    const { context, render, tool } = await buildTool();
+    const artifacts = await import('../../../../src/main/features/chat_artifacts');
+    const users = await import('../../../../src/main/features/users');
+    const created = await artifacts.createArtifact(UID, CID, '', {
+      files: [{ path: 'index.html', content: '<button>Private app</button>' }],
+    });
+    if (!created.ok) throw new Error('fixture creation failed');
+    const original = render.getMockImplementation()!;
+    render.mockImplementationOnce(async (...args) => {
+      users.activateUser('different-account');
+      return original(...args);
+    });
+    const result = await tool.execute({ artifact_id: created.artifactId, screenshots: true }, context);
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain('E_HTML_PREVIEW_CHANGED');
+    expect(result.content).not.toContain(created.artifactId);
+    expect(result.images).toBeUndefined();
+  });
+
   it('returns app screenshots with layout findings without exposing its storage path', async () => {
     const { context, render, tool } = await buildTool({ ok: false, blockers: ['mobile: horizontal overflow is 28px'] });
     const artifacts = await import('../../../../src/main/features/chat_artifacts');
@@ -545,7 +648,7 @@ describe('html_preview tool', () => {
     expect(result.isError).toBeUndefined();
     expect(result.images).toHaveLength(1);
     expect(JSON.parse(result.content)).toMatchObject({
-      artifact_id: created.artifactId, blockers: ['mobile: horizontal overflow is 28px'],
+      artifact_id: created.artifactId, artifact_revision: 1, blockers: ['mobile: horizontal overflow is 28px'],
       visual_evidence: { attached: true, viewports: ['desktop'] },
     });
     expect(result.content).not.toContain(root);
@@ -563,6 +666,7 @@ describe('html_preview tool', () => {
 
     expect(result.isError).toBeUndefined();
     expect(result.images).toBeUndefined();
+    expect(JSON.parse(result.content)).not.toHaveProperty('artifact_revision');
     expect(JSON.parse(result.content)).toMatchObject({
       ok: true,
       viewports: [{ name: 'desktop' }],
@@ -668,6 +772,64 @@ describe('html_preview tool', () => {
     expect(render).toHaveBeenCalledWith(path.join(workspace, 'index.html'), [
       { name: 'desktop', width: 1440, height: 900 },
     ], {}, { fileViewer: true, steps });
+  });
+
+  it('identifies the unsupported field and action before running any preview step', async () => {
+    const { render, tool, workspace, context } = await buildTool();
+    fs.writeFileSync(path.join(workspace, 'index.html'), '<!doctype html><button>Go</button><output>Ready</output>');
+    const result = await tool.execute({ path: 'index.html', steps: [
+      { action: 'click', selector: 'button' },
+      { action: 'read_text', selector: 'output', contains: 'Ready' },
+    ] }, context);
+
+    const receipt = JSON.parse(formatParameterError(result.content, result.isError));
+    expect(result.isError).toBe(true);
+    expect(receipt).toMatchObject({
+      code: 'E_BAD_INPUT',
+      message: 'steps[1].contains is not supported for action read_text.',
+      issues: [{ field: 'steps[1].contains', reason: 'unsupported_field',
+        expected: expect.stringMatching(/expected.*exact/i) }],
+    });
+    expect(render).not.toHaveBeenCalled();
+  });
+
+  it('lists supported attributes at the rejected step and accepts a supported read on correction', async () => {
+    const { render, tool, workspace, context } = await buildTool();
+    fs.writeFileSync(path.join(workspace, 'index.html'), '<!doctype html><button aria-pressed="true">Go</button>');
+    const fields = (tool.inputSchema.properties as any).steps.items.properties;
+    expect(fields.contains.description).toMatch(/only read_inline_download/i);
+    expect(fields.expected.description).toMatch(/exact.*omit/i);
+    const read = (attribute: string) => tool.execute({ path: 'index.html', steps: [
+      { action: 'click', selector: 'button' },
+      { action: 'read_attribute', selector: 'button', attribute },
+    ] }, context);
+    const rejected = await read('aria-invalid');
+    expect(rejected.isError).toBe(true);
+    expect(render).not.toHaveBeenCalled();
+    const receipt = JSON.parse(formatParameterError(rejected.content, rejected.isError));
+    expect(receipt).toMatchObject({ code: 'E_BAD_INPUT', issues: [{ field: 'steps[1].attribute' }] });
+    expect(receipt.issues[0].expected).toContain('aria-pressed');
+    for (const name of fields.attribute.enum) expect(receipt.issues[0].expected).toContain(name);
+    expect(rejected.content).not.toContain('aria-invalid');
+    expect((await read('aria-pressed')).isError).toBeFalsy();
+    expect(render).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports an unrecognized step field without reflecting submitted keys or values', async () => {
+    const { render, tool, workspace, context } = await buildTool();
+    fs.writeFileSync(path.join(workspace, 'index.html'), '<!doctype html><button>Go</button>');
+    const result = await tool.execute({ path: 'index.html', steps: [
+      { action: 'click', selector: 'button', 'user-provided-key': 'user-provided-value' },
+    ] }, context);
+
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(formatParameterError(result.content, result.isError))).toMatchObject({
+      code: 'E_BAD_INPUT',
+      message: 'steps[0]: unexpected field for action click.',
+      issues: [{ field: 'steps[0]', expected: expect.stringContaining('selector') }],
+    });
+    expect(result.content).not.toContain('user-provided');
+    expect(render).not.toHaveBeenCalled();
   });
 
   it('forwards opt-in actual download assertions in ordinary preview', async () => {

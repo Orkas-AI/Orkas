@@ -168,7 +168,8 @@ it.each(formats.flatMap(format => modes.map(mode => ({ format, mode }))))(
     } finally {
       if (priorRoot === undefined) delete process.env.ORKAS_WORKSPACE_ROOT;
       else process.env.ORKAS_WORKSPACE_ROOT = priorRoot;
-      fs.rmSync(root, { recursive: true, force: true });
+      // File readers and the Windows indexer can release handles after the read resolves.
+      await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     }
   },
 );

@@ -18,11 +18,13 @@ function inputError(message: string, fields: string[], reason = 'invalid_argumen
 }
 
 /** Handler interface implemented by the features layer. */
+type WriteReceipt = {
+  ok: boolean; error?: string;
+  usage: { current: number; limit: number };
+};
+
 export interface MetacognitionToolHandler {
-  write(content: string): {
-    ok: boolean; error?: string;
-    usage: { current: number; limit: number };
-  };
+  write(content: string, signal?: AbortSignal): WriteReceipt | Promise<WriteReceipt>;
 }
 
 export const METACOGNITION_DESCRIPTION =
@@ -52,7 +54,7 @@ export function createMetacognitionTool(
       required: ['content'],
     },
 
-    async execute(input: Record<string, unknown>, _ctx: ToolContext): Promise<ToolResult> {
+    async execute(input: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
       const retired = RETIRED_FIELDS.filter((key) => Object.hasOwn(input, key));
       if (retired.length) {
         return inputError(
@@ -66,7 +68,7 @@ export function createMetacognitionTool(
       }
       const content = typeof input.content === 'string' ? input.content : '';
       if (!content.trim()) return inputError('"content" is required', ['content'], 'required');
-      const result = handler.write(content);
+      const result = await (ctx.signal ? handler.write(content, ctx.signal) : handler.write(content));
       return {
         content: JSON.stringify({ ok: result.ok, ...(result.error ? { error: result.error } : {}), usage: result.usage }),
         isError: !result.ok,

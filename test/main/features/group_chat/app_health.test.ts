@@ -56,6 +56,9 @@ const kbMock = vi.hoisted(() => ({
 }));
 vi.mock('../../../../src/main/features/kb_vector', () => kbMock);
 
+const inspectMode = vi.hoisted(() => vi.fn());
+vi.mock('../../../../src/main/features/permissions', () => ({ inspectLocalExecMode: inspectMode }));
+
 const cliMock = vi.hoisted(() => ({
   detectAll: vi.fn(async () => [
     { type: 'codex', path: '/private/bin/codex', version: '1.2.3', available: true },
@@ -86,6 +89,22 @@ const tasksProbe = () => ({
 });
 
 describe('group_chat app_health probes', () => {
+  it('isolates permission probe failures and returns only the current Orkas mode on explicit requests', async () => {
+    const tasks = vi.fn(tasksProbe);
+    inspectMode.mockImplementationOnce(() => { throw new Error('private details'); });
+    const failed = await collectAppHealth('u1', ['permissions'], tasks);
+    expect(failed.permissions).toMatchObject({ diagnostic_status: 'failed', state: 'unknown' });
+    expect(JSON.stringify(failed)).not.toContain('private details');
+    for (const [stored, mode] of [['workspace_approval', 'cautious'], ['all_files_approval', 'standard'], ['all_files_auto', 'trusted']]) {
+      inspectMode.mockReturnValueOnce(stored);
+      expect(await collectAppHealth('u1', ['permissions'], tasks)).toEqual({
+        permissions: { diagnostic_status: 'succeeded', mode },
+      });
+    }
+    expect(inspectMode).toHaveBeenCalledWith('u1');
+    expect(tasks).not.toHaveBeenCalled();
+  });
+
   it('collects a full sanitized snapshot across every domain', async () => {
     const snapshot = await collectAppHealth('u1', APP_HEALTH_DOMAINS, tasksProbe);
     expect(Object.keys(snapshot).sort()).toEqual(['connectors', 'kb', 'model', 'tasks']);

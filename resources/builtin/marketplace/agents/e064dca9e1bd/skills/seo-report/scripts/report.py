@@ -310,6 +310,7 @@ def build_action_plan(audit_obj: dict, crawl_obj: dict | None = None,
     d = _data_of(audit_obj)
     meta = d.get("meta", {})
     health = d.get("health_score", 0)
+    technical = d.get("technical_health_score")
     summary = d.get("summary", {})
     findings = d.get("findings", [])
     url = meta.get("url") or meta.get("final_url") or ""
@@ -327,8 +328,10 @@ def build_action_plan(audit_obj: dict, crawl_obj: dict | None = None,
         "- Evidence: {}".format(
             "local file parsed under this URL; the live page was not requested"
             if source == "file" else "live fetch"),
-        "- Health score: {}/100{}".format(
-            health, " (covers assessed checks only)" if not_assessed else ""),
+        "- Health score: {}/100{}{}".format(
+            health, " from every check in this report" if technical is not None else "",
+            " (covers assessed checks only)" if not_assessed else ""),
+        *(["- Technical checks alone (seo-tech-audit): {}/100".format(technical)] if technical is not None else []),
         "- Findings: {} critical · {} high · {} medium · {} low".format(
             summary.get("critical", 0), summary.get("high", 0),
             summary.get("medium", 0), summary.get("low", 0)),
@@ -426,6 +429,12 @@ def build_action_plan(audit_obj: dict, crawl_obj: dict | None = None,
         lines.append("")
         lines.append("- GEO score: {}/100".format(d.get("geo_score", "?")))
         lines.append("- Entity resolution: {}".format(d.get("entity_status", "?")))
+        # A GEO check whose input was unknown is named, not ranked.
+        geo_gaps = [e for e in d.get("geo_not_assessed") or [] if isinstance(e, dict)]
+        if geo_gaps:
+            lines.append("- Not assessed: {}".format("; ".join(
+                "{} ({}) — {}".format(e.get("check", ""), e.get("dimension", ""), e.get("reason", ""))
+                for e in geo_gaps)))
         lines.append("")
         for i, r in enumerate(geo_recs or [], 1):
             lines.append("### G{}. {}".format(i, r["title"]))
@@ -575,6 +584,10 @@ def merge_audits(primary: dict, adds: list) -> dict:
     dim_scores = {d: (None if d in blind else max(0, 100 - p)) for d, p in dim_pen.items()}
     merged = {
         "health_score": max(0, min(100, 100 - total_pen)),
+        # The primary (seo-tech-audit) score stays beside the merged one, so a
+        # report that shows both can say which is which.
+        **({"technical_health_score": pdata["health_score"]}
+           if isinstance(pdata.get("health_score"), (int, float)) else {}),
         "assessed_dimensions": sorted(d for d in dim_scores if dim_scores[d] is not None),
         "not_assessed": not_assessed,
         "dimension_scores": dim_scores,
@@ -636,6 +649,7 @@ def main(argv):
         target["geo_dimensions"] = g.get("geo_dimensions")
         target["geo_recommendations"] = g.get("geo_recommendations")
         target["entity_status"] = g.get("entity_status")
+        target["geo_not_assessed"] = g.get("not_assessed") or []
     crawl_obj = _load(args.crawl) if args.crawl else None
     opportunities_obj = _load_or_skip(args.opportunities, "opportunities")
     geo_probe_obj = _load_or_skip(args.geo_probe, "geo-probe")
@@ -652,6 +666,8 @@ def main(argv):
     d = _data_of(audit_obj)
     result = {"ok": True, "dashboard": dashboard, "action_plan_md": plan,
               "health_score": d.get("health_score"), "summary": d.get("summary")}
+    if d.get("technical_health_score") is not None:
+        result["technical_health_score"] = d["technical_health_score"]
     page_evidence = build_page_evidence(crawl_obj)
     if page_evidence is not None:
         result['page_evidence'] = page_evidence

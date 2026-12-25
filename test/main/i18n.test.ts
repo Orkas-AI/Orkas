@@ -12,6 +12,17 @@ beforeEach(() => {
   setCurrentLang('en');
 });
 
+it('localizes the partial application list notice without fallback in every registered language', () => {
+  const key = 'apps.list_partial';
+  const english = getRendererBootTables('en').en?.[key];
+  expect(english).toBe('Some apps could not be loaded.');
+  for (const { code } of LOCALES) {
+    const message = getRendererBootTables(code)[code]?.[key];
+    expect(message, code).toEqual(expect.stringMatching(/\S/));
+    if (code !== 'en') expect(message, code).not.toBe(english);
+  }
+});
+
 describe('i18n › detectSystemLang', () => {
   it.each([
     ['zh-TW', 'zh-tw'], ['zh_HK', 'zh-tw'], ['zh-MO', 'zh-tw'],
@@ -274,5 +285,18 @@ describe('stopped summary notices', () => {
       if (key.includes('tool_limit')) expect(actual).toContain('37');
       if (lang !== 'en') expect(actual).not.toBe(t(key, { limit: 37 }, 'en'));
     }
+  });
+
+  it('names the upstream model service and the way out for each CLI failure class', () => {
+    const vars = { name: 'Codex', message: 'API Error: 503' };
+    expect(t('cli_agent.upstream_unavailable_detail', vars, 'en'))
+      .toMatch(/upstream model service[\s\S]*different model/);
+    expect(t('cli_agent.upstream_unavailable_detail', vars, 'zh')).toContain('上游模型服务');
+    expect(t('cli_agent.quota_exhausted_detail', vars, 'en')).toContain('quota or balance');
+    expect(t('cli_agent.auth_failed_detail', vars, 'en')).toContain('authentication');
+    expect(t('cli_agent.content_refused_detail', vars, 'en')).toContain('new session');
+    // resume_hint takes no vars and reads as a standalone continuation offer.
+    expect(t('cli_agent.resume_hint', undefined, 'en')).toContain('where it left off');
+    expect(t('cli_agent.resume_hint', undefined, 'zh')).toContain('接着做');
   });
 });

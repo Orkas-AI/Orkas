@@ -58,7 +58,7 @@ export const invokeHandlers = {
   // A local HTML page from its preview; the main window owns the task browser,
   // so a preview window asks it through `previewWindows.requestOwner`.
   'webAssist.openLocalPage': async (
-    payload: { path?: unknown; conversationId?: unknown },
+    payload: { path?: unknown; artifactId?: unknown; conversationId?: unknown },
     ctx: WebAssistIpcContext,
   ) => (isPreviewContents(ctx.sender)
     ? { ok: false, code: 'window_unavailable', error: 'Open local pages from the main window.' }

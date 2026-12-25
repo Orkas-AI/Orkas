@@ -11,8 +11,9 @@ const INLINE_URL_CHARS = 64 * 1024;
 export const HTML_PREVIEW_STEP_ATTRIBUTES = [
   'href', 'aria-checked', 'aria-expanded', 'aria-selected', 'aria-disabled', 'aria-pressed', 'aria-current',
 ] as const;
-const actions = ['fill', 'select', 'click', 'read_text', 'read_value', 'read_attribute', 'read_inline_download'] as const;
-export type HtmlPreviewStepAction = typeof actions[number];
+export const HTML_PREVIEW_STEP_ACTIONS = ['fill', 'select', 'click', 'read_text', 'read_value', 'read_attribute', 'read_inline_download'] as const;
+const actionSpecificFields = new Set(['value', 'expected', 'attribute', 'contains']);
+export type HtmlPreviewStepAction = typeof HTML_PREVIEW_STEP_ACTIONS[number];
 export type HtmlPreviewStep =
   | { action: 'fill' | 'select'; selector: string; value: string }
   | { action: 'click'; selector: string }
@@ -45,31 +46,54 @@ export interface HtmlPreviewStepEvidence {
   reason?: string;
 }
 
-export function parseHtmlPreviewSteps(raw: unknown): HtmlPreviewStep[] | string {
+interface StepError {
+  field: string;
+  reason: string;
+  message: string;
+  expected: string;
+}
+
+export function parseHtmlPreviewSteps(raw: unknown): HtmlPreviewStep[] | StepError {
   if (!Array.isArray(raw) || raw.length < 1 || raw.length > HTML_PREVIEW_STEP_LIMIT)
-    return 'steps must contain 1 to 12 actions';
+    return { field: 'steps', reason: 'invalid_arguments', message: 'steps must contain 1 to 12 actions',
+      expected: `Supply 1 to ${HTML_PREVIEW_STEP_LIMIT} actions.` };
   const steps: HtmlPreviewStep[] = [];
   for (const [index, item] of raw.entries()) {
-    const error = (message: string) => `steps[${index}]: ${message}`;
-    if (!item || typeof item !== 'object' || Array.isArray(item)) return error('expected an action object');
+    const stepPath = `steps[${index}]`;
+    const error = (field: string, expected: string): StepError => ({
+      field: field ? `${stepPath}.${field}` : stepPath, reason: 'invalid_value',
+      message: `${stepPath}: ${expected}`, expected,
+    });
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return error('', 'expected an action object');
     const { action, selector, value, expected, attribute, contains } = item;
-    if (!actions.includes(action)) return error('unsupported action');
+    if (!HTML_PREVIEW_STEP_ACTIONS.includes(action)) return error('action', `action must be one of ${HTML_PREVIEW_STEP_ACTIONS.join(', ')}`);
     if (typeof selector !== 'string' || !selector.trim() || selector.length > HTML_PREVIEW_STEP_SELECTOR_LIMIT)
-      return error('selector must be a non-empty CSS selector up to 256 characters');
+      return error('selector', 'selector must be a non-empty CSS selector up to 256 characters');
     const input = action === 'fill' || action === 'select';
     const read = ['read_text', 'read_value', 'read_attribute', 'read_inline_download'].includes(action);
     const keys = new Set(['action', 'selector', ...(input ? ['value'] : read ? ['expected'] : []),
       ...(action === 'read_attribute' ? ['attribute'] : []),
       ...(action === 'read_inline_download' ? ['contains'] : [])]);
-    if (Object.keys(item).some(key => !keys.has(key))) return error('unexpected field for this action');
-    if (input && (typeof value !== 'string' || value.length > VALUE_LIMIT)) return error('value must be a string up to 1000 characters');
+    const unexpectedField = Object.keys(item).find(key => !keys.has(key));
+    if (unexpectedField !== undefined) {
+      // Only declared field names are safe to return. Keep unknown keys and all values private.
+      const known = actionSpecificFields.has(unexpectedField);
+      const field = known ? `${stepPath}.${unexpectedField}` : stepPath;
+      return {
+        field, reason: 'unsupported_field',
+        message: known ? `${field} is not supported for action ${action}.` : `${stepPath}: unexpected field for action ${action}.`,
+        expected: `Allowed fields for ${action}: ${[...keys].join(', ')}.`
+          + (read && action !== 'read_inline_download' ? ' Use expected for an exact match or omit it to read the result.' : ''),
+      };
+    }
+    if (input && (typeof value !== 'string' || value.length > VALUE_LIMIT)) return error('value', 'value must be a string up to 1000 characters');
     if (read && expected !== undefined && (typeof expected !== 'string' || expected.length > VALUE_LIMIT))
-      return error('expected must be a string up to 1000 characters');
+      return error('expected', 'expected must be a string up to 1000 characters');
     if (action === 'read_attribute' && !HTML_PREVIEW_STEP_ATTRIBUTES.includes(attribute))
-      return error('attribute must be an allowed link or ARIA state attribute');
+      return error('attribute', `attribute must be one of ${HTML_PREVIEW_STEP_ATTRIBUTES.join(', ')}`);
     if (action === 'read_inline_download' && contains !== undefined
       && (typeof contains !== 'string' || !contains.length || contains.length > VALUE_LIMIT || expected !== undefined))
-      return error('contains must be a non-empty string up to 1000 characters and cannot be combined with expected');
+      return error('contains', 'contains must be a non-empty string up to 1000 characters and cannot be combined with expected');
     const expectation = expected === undefined ? {} : { expected };
     if (input) steps.push({ action, selector, value });
     else if (action === 'read_attribute') steps.push({ action, selector, attribute, ...expectation });

@@ -189,6 +189,14 @@ describe('external CLI Agent detail layout', () => {
     expect(settings).toContain('_mergeAgentIntoCache(saved.agent)');
     expect(settings).not.toContain('_agentsCache = null');
   });
+  it('explains how to find newer CLI models in the model settings', () => {
+    const source = fs.readFileSync(path.join(rendererRoot, 'modules/agents.js'), 'utf8');
+    const zh = JSON.parse(fs.readFileSync(path.join(rendererRoot, 'locales/zh.json'), 'utf8'));
+    const en = JSON.parse(fs.readFileSync(path.join(rendererRoot, 'locales/en.json'), 'utf8'));
+    expect(zh['agents.cli_model_update_hint']).toBe('如果模型列表中没有最新模型，请点击上方的「{action}」。');
+    expect(en['agents.cli_model_update_hint']).toBe('If the latest models are missing from the list, click “{action}” above.');
+    expect(source).toContain("setAttribute('aria-describedby', 'agents-detail-cli-model-update-hint')");
+  });
   it.each([['success', false], ['success', true], ['up_to_date', false], ['up_to_date', true]] as const)('retains %s upgrade feedback across overlapping detail refreshes (older first: %s)', async (state, olderFirst) => {
     const source = fs.readFileSync(path.join(rendererRoot, 'modules/agents.js'), 'utf8');
     const ast = ts.createSourceFile('agents.js', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
@@ -250,7 +258,8 @@ describe('external CLI Agent detail layout', () => {
     }
     expect(slot.querySelector('.local-cli-upgrade-control')).toBe(feedback);
     expect(slot.querySelector('.local-cli-upgrade-control')?.dataset.state).toBe(state);
-    expect(slot.querySelector('.agents-detail-runtime-select')?.options[0].label).toContain('2.1.113');
+    expect(slot.querySelector('.agents-detail-runtime-select')?.options.map(option => option.label))
+      .toEqual(['Claude Code (2.1.113)', 'Kimi Code (99.0.0)']);
   });
 
 

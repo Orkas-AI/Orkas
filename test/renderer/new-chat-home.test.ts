@@ -99,7 +99,7 @@ describe('new chat home surface', () => {
 
     const composer = html.match(/<div\b[^>]*id="chat-input"[^>]*>/)?.[0];
     expect(composer).toContain('data-i18n-placeholder="chat.input_placeholder"');
-    expect(composer).toContain('placeholder="Type @ to choose agents, skills, connectors, Library files. Agents support parallel execution: @A @B analyze data; sequential execution: @A analyze data @B write a report."');
+    expect(composer).toContain('placeholder="Type @ to choose agents, skills, connectors, or Library items. You can select more than one."');
     expect(html).toContain('data-i18n-title="chat.recipient_picker_title_with_library"');
     expect(html).toContain('data-i18n-aria-label="chat.chip_remove_title"');
     expect(html).toContain('data-ui-icon="x"');

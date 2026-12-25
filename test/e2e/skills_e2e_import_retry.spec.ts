@@ -3,6 +3,8 @@ import path from 'node:path';
 import { expect, test } from './fixtures/orkas';
 
 test('retries folder-import metadata after relaunch and keeps the installed Skill files intact', async ({ modelOrkas: app }) => {
+  // This case boots Electron twice. Keep the normal per-assertion deadlines.
+  test.setTimeout(120_000);
   await app.selectLocalResponsesModel();
   const id = 'import-retry-e2e';
   const entry = Buffer.from([

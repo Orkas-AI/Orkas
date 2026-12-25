@@ -12,6 +12,18 @@ export interface SearchFileHit {
   totalChars?: number;
 }
 
+/** Keep logical Skill addresses intact and shorten only descendants of the working directory. */
+export function fileToolReadPath(
+  file: string,
+  workingDir?: string,
+  paths: Pick<typeof path, 'relative' | 'isAbsolute' | 'sep'> = path,
+): string {
+  if (!workingDir || file.startsWith('@skill/')) return file;
+  const relative = paths.relative(workingDir, file);
+  if (relative === '..' || relative.startsWith(`..${paths.sep}`) || paths.isAbsolute(relative)) return file;
+  return relative.startsWith('@skill/') ? './' + relative : relative || '.';
+}
+
 /** Factor out directory prefixes without regrouping or dropping sorted hits.
  * JSON escaping preserves filenames that contain delimiters or newlines. */
 export function formatSearchFileResults(
@@ -31,12 +43,7 @@ export function formatSearchFileResults(
     // Logical Skill addresses always use '/', including on Windows hosts.
     const skillPath = hit.root.startsWith('@skill/');
     const paths = skillPath ? path.posix : filesystemPaths;
-    let readPath = hit.path;
-    if (!skillPath && workingDir) {
-      const relative = filesystemPaths.relative(workingDir, hit.path);
-      if (relative !== '..' && !relative.startsWith(`..${filesystemPaths.sep}`)
-          && !filesystemPaths.isAbsolute(relative)) readPath = relative || '.';
-    }
+    const readPath = fileToolReadPath(hit.path, workingDir, filesystemPaths);
     return JSON.stringify({
       root,
       path: paths.relative(hit.root, hit.path),

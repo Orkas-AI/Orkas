@@ -73,6 +73,9 @@ for (const language of ['zh', 'en']) {
       await expect(agentTrigger).toBeFocused();
       await expect(drawer.locator('.todo-detail-footer [data-action="todo-run"]')).toHaveCSS('color', 'rgb(255, 255, 255)');
       await expect(drawer.locator('.todo-detail-description h2').first()).toHaveText('Scope');
+      await expect(drawer.locator('#todo-detail-title')).toHaveCSS('font-size', '20px');
+      await expect(drawer.locator('.todo-detail-description p').first()).toHaveCSS('font-size', '16px');
+      await expect(drawer.locator('.todo-detail-description h2').first()).toHaveCSS('font-size', '16px');
       await expect(drawer.locator('.todo-detail-description strong').first()).toHaveText('complete evidence');
       expect(await page.evaluate(() => (window as any).__todoUnsafe || false)).toBe(false);
       expect(await drawer.locator('script, [onerror]')).toHaveCount(0);
@@ -99,7 +102,10 @@ for (const language of ['zh', 'en']) {
       await expect(drawer.locator('.project-todo-assignee')).toHaveClass(/is-assigned/);
       await expectCompactAssignees(drawer);
       const due = drawer.locator('.todo-detail-meta .project-todo-due');
-      await expect(due).toHaveCSS('font-size', '12px');
+      // Metadata uses the design token for small body text (12 to 12.5px).
+      const dueFontSize = await due.evaluate(element => Number.parseFloat(getComputedStyle(element).fontSize));
+      expect(dueFontSize).toBeGreaterThanOrEqual(12);
+      expect(dueFontSize).toBeLessThanOrEqual(12.5);
       await expect(drawer.locator('.todo-detail-meta [data-action="todo-status"]')).toHaveCSS('font-size', '12px');
       await expect(drawer.locator('.todo-detail-records > .muted')).toHaveCSS('font-size', '13px');
       const dateGeometry = await due.evaluate(element => {
@@ -120,6 +126,11 @@ for (const language of ['zh', 'en']) {
       await drawer.locator('#todo-detail-title').hover();
       await page.screenshot({ path: testInfo.outputPath(`todo-detail-assigned-${language}-${size.width}.png`) });
       await expect(drawer.locator('.todo-detail-description a')).toHaveText(longUrl);
+      await page.setViewportSize({ width: 480, height: 640 });
+      const link = drawer.locator('.todo-detail-description a');
+      expect(await link.evaluate(e => e.getClientRects().length)).toBeGreaterThan(1);
+      expect(await drawer.locator('.todo-detail-scroll').evaluate(e => e.scrollWidth <= e.clientWidth + 1)).toBe(true);
+      await page.setViewportSize(size);
       expect(await drawer.locator('.todo-detail-scroll').evaluate(e => e.scrollWidth <= e.clientWidth + 1)).toBe(true);
       await drawer.locator(`[data-detail-action="${forward === 'next' ? 'previous' : 'next'}"]`).click();
       await expect(drawer.locator('#todo-detail-title')).toHaveText('Release review');

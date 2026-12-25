@@ -143,7 +143,7 @@ describe('trusted region source boundary with real PDF and disk (not UI/model)',
     await s.updateAcceptance(active, 'chat-a', batch.id, { status: 'accepted', messageId: batch.id });
     await s.claimBatchItem(active, 'chat-a', batch.id, first.items[0].id, 'attempt-one');
     await s.settleBatchItem(active, 'chat-a', batch.id, first.items[0].id, 'attempt-one', { status: 'failed', errorCode: 'provider_error' });
-    await s.retryBatchItem(active, 'chat-a', batch.id, first.items[0].id);
+    await s.retryBatchItem(active, 'chat-a', batch.id, first.items[0].id, 'attempt-one');
     await fs.writeFile(file, Buffer.concat([original, Buffer.from('\n%new-version')]));
     const replacement = await a.openRegionSource(active, 'chat-a', file);
     expect(replacement.contentHash).not.toBe(source.contentHash);

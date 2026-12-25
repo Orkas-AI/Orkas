@@ -23,7 +23,15 @@ import {
   type FrameSampleEvidence,
   type Issue,
 } from './video_studio_qa';
-import { extractCssImports, extractCssUrls, extractHtmlResourceRefs, parseHtmlStructure, type HtmlResourceRef } from './video_studio_html_check';
+import {
+  extractCssImports,
+  extractCssUrls,
+  extractHtmlResourceRefs,
+  extractModuleScriptRefs,
+  parseHtmlStructure,
+  scriptAssetLiterals,
+  type HtmlResourceRef,
+} from './video_studio_html_check';
 import {
   PHRASE_SILENCE_FILTER, packTranscriptPhrases, parseSilenceLog, pausesHoldSpeech, phraseViewForResult, placeWordsInSpeech, speechSpans,
   type PhraseSpan, type PhraseWord,
@@ -49,9 +57,11 @@ export type VideoStudioOp =
   | 'product.capture'
   | 'speech.capabilities'
   | 'speech.transcribe'
+  | 'speech.review'
   | 'video.check'
   | 'video.sheet'
   | 'video.render'
+  | 'video.review'
   | 'video.ship';
 
 export type RenderQuality = 'draft' | 'standard' | 'high';
@@ -299,16 +309,16 @@ function isFileSync(absPath: string): boolean {
 }
 
 function builtinVendorCandidates(file: string): string[] {
-  const agentRel = path.join(
-    'marketplace',
-    'agents',
-    VIDEO_STUDIO_AGENT_ID,
-    'skills',
-    'video-studio',
-    'assets',
-    'vendor',
-    file,
-  );
+  return builtinSkillAssetCandidates(path.join('vendor', file));
+}
+
+/** Shared layout inside the built-in resource tree. Only assets may use the
+ * development search paths below. Executable code needs the packaged root. */
+export const BUNDLED_VIDEO_SKILL = path.join('marketplace', 'agents', VIDEO_STUDIO_AGENT_ID, 'skills', 'video-studio');
+
+/** Where the bundled VideoStudio Skill's `assets/<rel>` may be, packaged app first. */
+export function builtinSkillAssetCandidates(rel: string): string[] {
+  const agentRel = path.join(BUNDLED_VIDEO_SKILL, 'assets', rel);
   const sourceRel = path.join('resources', 'builtin', agentRel);
   const roots = [
     process.env.ORKAS_PC_DIR,
@@ -367,6 +377,120 @@ async function validateKnownBundledVendor(ref: string, targetAbsPath: string): P
     fixHint: 'Delete the incompatible local vendor file so VideoStudio can prepare the built-in GSAP vendor, or replace it with a compatible full GSAP build.',
     source: 'orkas-native-vendor-assets',
   };
+}
+
+/** The three.js release VideoStudio ships with its skill, copied whole into a video the
+ *  first time its page maps it. The copy is the video's: a later app keeps rendering it
+ *  with the release it was made with. */
+const THREE_VENDOR_REF = 'assets/vendor/three';
+const VENDOR_RECORD = 'orkas-vendor.json';
+const THREE_IMPORTMAP_HINT = 'three.js is provided: put <script type="importmap">{"imports":{"three":"./assets/vendor/three/three.module.min.js","three/addons/":"./assets/vendor/three/addons/"}}</script> before the module scripts and import from "three" and "three/addons/...".';
+
+type VendorRecord = { version?: unknown; files?: unknown };
+
+function isThreeVendorRef(ref: string): boolean {
+  const rel = normalizedLocalRefPath(ref);
+  return rel === THREE_VENDOR_REF || rel.startsWith(`${THREE_VENDOR_REF}/`);
+}
+
+async function readVendorRecord(dirAbs: string): Promise<VendorRecord | null> {
+  try {
+    const value = JSON.parse(await fs.readFile(path.join(dirAbs, VENDOR_RECORD), 'utf8'));
+    return value && typeof value === 'object' ? value as VendorRecord : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The record's files, when every one is a plain relative path with a sha256. */
+function vendorRecordFiles(record: VendorRecord | null): Array<[string, string]> | null {
+  const files = record?.files;
+  if (!files || typeof files !== 'object' || Array.isArray(files)) return null;
+  const entries = Object.entries(files as Record<string, unknown>);
+  const valid = entries.every(([file, digest]) => typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest)
+    && !!file && !path.isAbsolute(file) && !file.split(/[\\/]/).some((part) => part === '..' || part === ''));
+  return valid && entries.length ? entries as Array<[string, string]> : null;
+}
+
+function bundledThreeKitDir(): string | null {
+  return builtinVendorCandidates('three').find((dir) => isFileSync(path.join(dir, VENDOR_RECORD))) ?? null;
+}
+
+async function copyVerifiedVendorFile(sourceAbs: string, targetAbs: string, digest: string): Promise<boolean> {
+  const bytes = await fs.readFile(sourceAbs).catch(() => null);
+  if (!bytes || crypto.createHash('sha256').update(bytes).digest('hex') !== digest) return false;
+  await fs.mkdir(path.dirname(targetAbs), { recursive: true });
+  await fs.writeFile(targetAbs, bytes);
+  return true;
+}
+
+function threeVendorIssue(code: string, message: string): Issue {
+  return {
+    code,
+    severity: 'error',
+    selector: 'script[type="importmap"]',
+    message,
+    fixHint: 'Update VideoStudio, or make the scene without three.js.',
+    source: 'orkas-native-vendor-assets',
+  };
+}
+
+/** Give the video the bundled release on first use, or put back missing files of that
+ *  same release. A video holding another release keeps it untouched. */
+async function prepareThreeVendor(compositionDirAbs: string): Promise<Issue | null> {
+  const target = path.join(compositionDirAbs, 'assets', 'vendor', 'three');
+  const existing = await fs.stat(target).catch(() => null);
+  const source = bundledThreeKitDir();
+  if (!source) return existing ? null : threeVendorIssue('VENDOR_SOURCE_MISSING', 'The bundled three.js kit is missing from this installation.');
+  const bundled = await readVendorRecord(source);
+  const files = vendorRecordFiles(bundled);
+  const corrupt = () => threeVendorIssue('VENDOR_SOURCE_INVALID', 'The bundled three.js kit does not match its record.');
+  if (!files) return corrupt();
+  if (existing) {
+    const pinned = await readVendorRecord(target);
+    if (!existing.isDirectory() || !pinned || pinned.version !== bundled?.version) return null;
+    for (const [file, digest] of files) {
+      if (await fs.stat(path.join(target, file)).catch(() => null)) continue;
+      if (!(await copyVerifiedVendorFile(path.join(source, file), path.join(target, file), digest))) return corrupt();
+    }
+    return null;
+  }
+  // Stage beside the target and move it in whole, so a render never sees half a release.
+  const staging = path.join(path.dirname(target), `.three-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+  try {
+    for (const [file, digest] of files) {
+      if (!(await copyVerifiedVendorFile(path.join(source, file), path.join(staging, file), digest))) return corrupt();
+    }
+    await fs.copyFile(path.join(source, VENDOR_RECORD), path.join(staging, VENDOR_RECORD));
+    await fs.rename(staging, target).catch(async (err) => {
+      // Another check of the same video got there first.
+      if (!(await fs.stat(target).catch(() => null))) throw err;
+    });
+  } finally {
+    await fs.rm(staging, { recursive: true, force: true }).catch(() => { /* staging already moved or gone */ });
+  }
+  return null;
+}
+
+/** Whether a page maps the three.js release VideoStudio provides. */
+export function pageUsesBundledThree(html: string): boolean {
+  const structure = parseHtmlStructure(html);
+  return [...extractHtmlResourceRefs(structure), ...extractModuleScriptRefs(structure).refs]
+    .some((item) => !isRemoteRef(item.ref) && isThreeVendorRef(item.ref));
+}
+
+/** Why a file under assets/vendor/three is missing, and the way back to a full release. */
+async function threeVendorMissingHint(compositionDirAbs: string, ref: string): Promise<string> {
+  const rel = normalizedLocalRefPath(ref).slice(THREE_VENDOR_REF.length + 1);
+  const source = bundledThreeKitDir();
+  const bundled = source ? await readVendorRecord(source) : null;
+  const pinned = await readVendorRecord(path.join(compositionDirAbs, 'assets', 'vendor', 'three'));
+  const bundledVersion = typeof bundled?.version === 'string' ? bundled.version : 'release';
+  if (pinned && pinned.version === bundled?.version) {
+    return `VideoStudio's three.js ${bundledVersion} kit has no ${rel || 'such file'}; use the addons listed in references/three.md.`;
+  }
+  const kept = typeof pinned?.version === 'string' ? `three.js ${pinned.version}` : 'a three.js copy VideoStudio did not make';
+  return `This video keeps ${kept} in assets/vendor/three, which has no ${rel || 'such file'}. Delete assets/vendor/three to move the video to the bundled three.js ${bundledVersion}, then check its 3D scenes again.`;
 }
 
 /** Explicit request first, then draft's deliberate speed shortcut, then what
@@ -657,16 +781,40 @@ export async function loadCompositionMeta(compositionDirAbs: string): Promise<{ 
       cssQueue.push(imported);
     }
   }
+  const modules = extractModuleScriptRefs(structure);
+  for (const message of modules.importmapErrors) {
+    issues.push({ code: 'IMPORTMAP_INVALID', severity: 'error', selector: 'script[type="importmap"]', message, fixHint: THREE_IMPORTMAP_HINT });
+  }
+  for (const spec of modules.unresolved) {
+    issues.push({
+      code: 'MODULE_SPECIFIER_UNRESOLVED',
+      severity: 'error',
+      selector: 'script[type="module"]',
+      message: `No import map entry resolves "${spec}", so the browser refuses the module.`,
+      fixHint: spec === 'three' || spec.startsWith('three/')
+        ? THREE_IMPORTMAP_HINT
+        : 'Map it in a <script type="importmap"> before the module scripts, or import a file in the video folder by a relative path.',
+    });
+  }
+  refs.push(...modules.refs.map((item) => ({ ...item, baseDirAbs: compositionDirAbs })));
+  if (refs.some((item) => !isRemoteRef(item.ref) && isThreeVendorRef(item.ref))) {
+    const prepared = await prepareThreeVendor(compositionDirAbs);
+    if (prepared) issues.push(prepared);
+  }
+
   const audioTracks: AudioTrack[] = [];
   for (const item of refs) {
     if (isIgnorableRef(item.ref)) continue;
     if (isRemoteRef(item.ref)) {
+      const three = /three/i.test(item.ref) || item.attr === 'importmap' || item.attr === 'import';
       issues.push({
         code: 'REMOTE_RESOURCE_BLOCKED',
         severity: 'error',
         selector: `[${item.attr}="${item.ref}"]`,
         message: `Remote runtime resource is not allowed during video render: ${item.ref}`,
-        fixHint: 'Copy runtime assets into the composition directory and reference them relatively.',
+        fixHint: three && /three/i.test(item.ref)
+          ? THREE_IMPORTMAP_HINT
+          : 'Copy runtime assets into the composition directory and reference them relatively.',
       });
       continue;
     }
@@ -713,12 +861,15 @@ export async function loadCompositionMeta(compositionDirAbs: string): Promise<{ 
         continue;
       }
     }
-    if (!exists || !exists.isFile()) {
+    // An import map entry ending in "/" maps a folder of modules.
+    const wantsFolder = item.attr === 'importmap' && /\/$/.test(item.ref.split(/[?#]/)[0]);
+    if (!exists || !(wantsFolder ? exists.isDirectory() : exists.isFile())) {
       issues.push({
         code: 'LOCAL_RESOURCE_MISSING',
         severity: 'error',
         selector: `[${item.attr}="${item.ref}"]`,
         message: `Local resource does not exist: ${item.ref}`,
+        ...(isThreeVendorRef(item.ref) ? { fixHint: await threeVendorMissingHint(compositionDirAbs, item.ref) } : {}),
       });
     }
   }
@@ -908,7 +1059,7 @@ export async function withVideoStudioTimeout<T>(
  * frame sheets, audio-only track reuse) is deliberately not gated. */
 let compositionRenderSlotTail: Promise<void> = Promise.resolve();
 const RENDER_SLOT_WAIT_PROGRESS_INTERVAL_MS = 30_000;
-const softwarePresentation = new WeakMap<ElectronBrowserWindow, 'onscreen' | 'offscreen'>();
+const framePresentation = new WeakMap<ElectronBrowserWindow, 'onscreen' | 'offscreen'>();
 
 export async function acquireCompositionRenderSlot(input: {
   signal?: AbortSignal;
@@ -1001,8 +1152,12 @@ export async function withCompositionWindow<T>(
       offscreen: useOffscreenPainting,
     }),
   });
-  if (!useOffscreenPainting) softwarePresentation.set(win, 'onscreen');
-  if (process.platform === 'darwin' && softwareRendering) softwarePresentation.set(win, 'offscreen');
+  // Windows and Linux GPU captures can show the previous picture after both RAFs.
+  // Reuse the offscreen paint acknowledgement for hardware-composited frames.
+  if (!useOffscreenPainting) framePresentation.set(win, 'onscreen');
+  else if ((process.platform === 'darwin' && softwareRendering)
+    || (process.platform === 'linux' && (observedGpuMode === 'hardware' || app.commandLine.hasSwitch('use-angle')))
+    || (process.platform === 'win32' && observedGpuMode === 'hardware')) framePresentation.set(win, 'offscreen');
   try {
     // Electron centers new Windows/Linux windows within the display work
     // area, which can shrink even a useContentSize window (1920x1080 became
@@ -1094,8 +1249,8 @@ new Promise((resolve) => requestAnimationFrame(() => {
   });
 }
 
-export function usesSoftwareCompositionPresentation(win: ElectronBrowserWindow): boolean {
-  return softwarePresentation.has(win);
+export function waitsForCompositionPresentation(win: ElectronBrowserWindow): boolean {
+  return framePresentation.has(win);
 }
 
 /** Read only the tiny marker patch. Subscription images use physical pixels. */
@@ -1119,7 +1274,7 @@ function compositionMarkerVisible(image: ElectronNativeImage, width: number, hei
   });
 }
 
-/** Software compositors can present after the page's RAF callbacks. Wait for
+/** A compositor can present after the page's RAF callbacks. Wait for
  * a paint of the target marker, then for the paint that removes it. */
 export async function capturePresentedCompositionFrame(input: {
   win: ElectronBrowserWindow;
@@ -1140,13 +1295,13 @@ export async function capturePresentedCompositionFrame(input: {
   const colors = Array.from({ length: colorCount }, (_, i) => (markerBits & (1 << i)) !== 0);
   const stops = colors.map((magenta, i) => `${magenta ? 'magenta' : 'lime'} ${i * cellWidth}px ${(i + 1) * cellWidth}px`);
   const background = colorCount > 1 ? `linear-gradient(to right, ${stops.join(', ')})` : (colors[0] ? 'magenta' : 'lime');
-  const offscreen = softwarePresentation.get(win) === 'offscreen';
+  const offscreen = framePresentation.get(win) === 'offscreen';
   let receive: ((image: ElectronNativeImage) => void) | undefined;
   const onPaint = (_event: unknown, dirty: Rectangle, image: ElectronNativeImage) => {
     if (!receive || image.isEmpty()) return;
     const size = image.getSize();
-    // A paint of an unrelated patch cannot acknowledge removal. Offscreen
-    // software sends a full backing bitmap together with its damage rectangle.
+    // A paint of an unrelated patch cannot acknowledge removal. An offscreen
+    // paint sends the backing bitmap together with its damage rectangle.
     if (size.width < width || size.height < height || dirty.x !== 0 || dirty.y !== 0
       || dirty.width < Math.ceil(colorCount * cellWidth * size.width / width)
       || dirty.height < Math.ceil(markerHeight * size.height / height)) return;
@@ -1413,8 +1568,10 @@ export function buildInspectScript(meta: CompositionMeta, tSec: number, expected
     const rect = el.getBoundingClientRect();
     if (!rect || rect.width <= 1 || rect.height <= 1) continue;
     // What screen-demo.js draws inside a screenshot (typed text, a zoomed screen it
-    // clips) is part of that screen, like the screenshot's own words.
-    const screen = el.closest && el.closest('[data-orkas-screen]');
+    // clips) is part of that screen, like the screenshot's own words. So is an app
+    // window built in the page at the app's own sizes: its words are read where the
+    // scene's timeline moves in on them, not at the size the whole window shows.
+    const screen = el.closest && el.closest('[data-orkas-screen], [data-orkas-interface]');
     if (screen && screen !== el) continue;
     const text = directText(el);
     const rectEvidence = {
@@ -1519,22 +1676,32 @@ const SEGMENT_VISUAL_SIGNATURE_EXCLUDED_AUDIO_RE = /\.(?:mp3|wav|m4a|ogg|aac|fla
  * attributable HTML surface. The fragment bytes themselves are already part
  * of the segment key; this projection closes the separate same-path/content-
  * changed hole without making an unrelated scene inherit the whole
- * composition signature. */
+ * composition signature. `visited` receives the absolute path of every file it covers. */
 export async function videoStudioReferencedVisualAssetSignature(
   compositionDirAbs: string,
   htmlFragment: string,
   allowedRootsAbs?: readonly string[],
+  visited = new Set<string>(),
 ): Promise<string> {
-  const queue: Array<{ ref: string; baseDirAbs: string }> = extractHtmlResourceRefs(parseHtmlStructure(htmlFragment))
-    .map((item) => ({ ref: item.ref, baseDirAbs: compositionDirAbs }));
-  const visited = new Set<string>();
+  // Paths in scripts (a model, a texture, a module, the three.js release an import map
+  // names) count too, when they name a file. Code can build a path the page never states,
+  // so one that names nothing is not an error.
+  const queue: Array<{ ref: string; baseDirAbs: string; fromScript: boolean }> = [
+    ...extractHtmlResourceRefs(parseHtmlStructure(htmlFragment))
+      .map((item) => ({ ref: item.ref, baseDirAbs: compositionDirAbs, fromScript: false })),
+    ...scriptAssetLiterals(htmlFragment).map((ref) => ({ ref, baseDirAbs: compositionDirAbs, fromScript: true })),
+  ];
   const assets: Array<[string, string]> = [];
 
   for (let index = 0; index < queue.length; index += 1) {
     const item = queue[index];
     const abs = safeResolveLocalRefFromBase(compositionDirAbs, item.baseDirAbs, item.ref);
     if (!abs || visited.has(abs) || SEGMENT_VISUAL_SIGNATURE_EXCLUDED_AUDIO_RE.test(abs)) continue;
-    if (allowedRootsAbs && !isPathAllowed(abs, allowedRootsAbs)) throw new Error('Visual resource is outside the readable scope.');
+    if (allowedRootsAbs && !isPathAllowed(abs, allowedRootsAbs)) {
+      if (item.fromScript) continue;
+      throw new Error('Visual resource is outside the readable scope.');
+    }
+    if (item.fromScript && !(await fs.stat(abs).catch(() => null))?.isFile()) continue;
     visited.add(abs);
     if (!(await fs.stat(abs)).isFile()) throw new Error('Visual resource must be a regular file.');
     const rel = path.relative(compositionDirAbs, abs).replace(/\\/g, '/');
@@ -1546,7 +1713,7 @@ export async function videoStudioReferencedVisualAssetSignature(
     assets.push([rel, crypto.createHash('sha256').update(bytes).digest('hex')]);
     const css = bytes.toString('utf8');
     for (const ref of new Set([...extractCssImports(css), ...extractCssUrls(css)])) {
-      queue.push({ ref, baseDirAbs: path.dirname(abs) });
+      queue.push({ ref, baseDirAbs: path.dirname(abs), fromScript: item.fromScript });
     }
   }
 
@@ -1752,23 +1919,42 @@ export async function inspectVideoReference(input: {
     let moving: ReturnType<typeof referenceMovingShots> = [];
     let audio: { present: boolean; bpm: number | null; beat: 'clear' | 'moderate' | 'unclear' | 'none' } | undefined;
     if (supplied === undefined) {
-      // One downscaled decode prints every frame's scene score: scores above
-      // 0.3 are cuts, small scores inside a shot are its own motion.
-      const scene = await runProcess(bins.ffmpeg, ['-hide_banner', '-nostats', '-loglevel', 'error', ...safeInput, '-t', '600', '-an',
-        '-vf', "scale=320:-2,select='gte(scene,0)',metadata=print:key=lavfi.scene_score:file=-", '-f', 'null', '-'],
+      // Keep the raw change as well as the scene score. A flash can score
+      // near zero on its return frame, even though both changes are large.
+      const scan = (filter: string) => runProcess(bins.ffmpeg!, ['-hide_banner', '-nostats', '-loglevel', 'error', ...safeInput, '-t', '600', '-an',
+        '-vf', 'scale=320:-2,' + filter, '-f', 'null', '-'],
       { signal, timeoutMs: 20_000, maxOutputBytes: 4 * 1024 * 1024 });
+      let scene = await scan('scdet,metadata=print:key=lavfi.scd.mafd:file=-');
+      if (scene.code !== 0 && !signal.aborted && scene.stderr.includes("No such filter: 'scdet'")) {
+        scene = await scan("select='gte(scene,0)',metadata=print:key=lavfi.scene_score:file=-");
+      }
       if (signal.aborted) return fail('E_REFERENCE_CANCELLED', 'Reference inspection was cancelled or timed out.');
-      const frameScores: Array<{ t: number; score: number }> = [];
+      const frameScores: Array<{ t: number; score: number; change: number }> = [];
       if (scene.code === 0) {
         let t = Number.NaN;
+        let previous = 0;
         for (const line of scene.stdout.split('\n')) {
           const time = /pts_time:([0-9.]+)/.exec(line);
           if (time) { t = Number(time[1]); continue; }
-          const score = /scene_score=([0-9.]+)/.exec(line);
-          if (score && Number.isFinite(t)) frameScores.push({ t, score: Number(score[1]) });
+          const value = /lavfi\.(scd\.mafd|scene_score)=([0-9.]+)/.exec(line);
+          if (!value || !Number.isFinite(t)) continue;
+          // scdet gives mean absolute difference as a percentage of the
+          // sample range. Recover select's scene score for the motion scan.
+          const change = value[1] === 'scd.mafd' ? Number(value[2]) * 256 / 100 : 0;
+          const score = value[1] === 'scene_score' ? Number(value[2])
+            : Math.min(1, change / 100, Math.abs(change - previous) / 100);
+          frameScores.push({ t, score, change });
+          previous = change;
         }
       }
-      const cuts = frameScores.filter(f => f.score > 0.3 && f.t > 0).map(f => Math.round(f.t * 1000) / 1000);
+      const cuts = frameScores.filter(({ t, score, change }, i, frames) => {
+        if (t <= 0) return false;
+        if (score > 0.3) return true;
+        // Only recover a weaker cut when it stands out on both sides.
+        // Ignore the ends where we cannot distinguish it from a transient.
+        if (score < 0.18 || !change || i < 3 || i + 2 >= frames.length) return false;
+        return change > 2 * Math.max(frames[i - 2].change, frames[i - 1].change, frames[i + 1].change, frames[i + 2].change);
+      }).map(f => Math.round(f.t * 1000) / 1000);
       moving = referenceMovingShots(duration, cuts, frameScores);
       const bounds = [0, ...cuts, duration];
       const lengths = bounds.slice(1).map((t, i) => t - bounds[i]).sort((a, b) => a - b);
@@ -2267,6 +2453,7 @@ export async function normalizeAudioInPlace(
   mediaAbsPath: string,
   signal?: AbortSignal,
   measured?: LoudnessReport | null,
+  timelineDurationSec?: number,
 ): Promise<Record<string, unknown>> {
   const ext = path.extname(mediaAbsPath) || '.mp4';
   if (ext.toLowerCase() !== '.mp4') {
@@ -2274,17 +2461,23 @@ export async function normalizeAudioInPlace(
   }
   const tmp = path.join(path.dirname(mediaAbsPath), `${path.basename(mediaAbsPath, ext)}.norm-${Date.now()}${ext}`);
   const secondPass = loudnormSecondPassOptions(measured);
+  const loudnorm = `loudnorm=I=${LOUDNESS_TARGET_I}:TP=${LOUDNESS_TARGET_TP}:LRA=${LOUDNESS_TARGET_LRA}${secondPass ? `:${secondPass}` : ''}`;
+  // The timeline mix starts at zero and already contains all delays. Dynamic loudnorm
+  // can jump ahead by 100 ms near EOF. Rebuild the clock from the samples before
+  // trimming AAC padding so the last sounds stay in sync and are not cut off.
+  const timing = timelineDurationSec === undefined ? ''
+    : `,asetpts=N/SR/TB,atrim=duration=${timelineDurationSec.toFixed(6)}`;
+  // Pin the layout after resampling: a mix whose layout is unset ("1 channels") left the
+  // asetpts link without a negotiable layout and the whole normalization failed.
   const r = await runProcess(ffmpeg, [
     '-y',
     '-hide_banner',
     '-loglevel', 'error',
     '-i', mediaAbsPath,
-    '-af', `loudnorm=I=${LOUDNESS_TARGET_I}:TP=${LOUDNESS_TARGET_TP}:LRA=${LOUDNESS_TARGET_LRA}${secondPass ? `:${secondPass}` : ''}`,
+    '-af', `${loudnorm},aresample=48000,aformat=channel_layouts=mono|stereo|5.1|7.1${timing}`,
     '-c:v', 'copy',
     '-c:a', 'aac',
     '-b:a', '192k',
-    // loudnorm works at 192 kHz, and without an output rate the AAC file came out at 96 kHz.
-    '-ar', '48000',
     tmp,
   ], { signal, timeoutMs: RENDER_TIMEOUT_MS });
   if (r.aborted) return { skipped: true, reason: 'normalization aborted' };
@@ -2473,8 +2666,14 @@ function tokenWords(tokens: unknown[], segment: { from: number; to: number } | n
   });
 
   const words: Array<{ text: string; startSec: number; endSec: number }> = [];
-  const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+  // Chinese and Japanese characters are words of their own; Korean, like
+  // Latin text, separates words with spaces, which the recognizer marks with a
+  // leading space on the token that starts each word.
+  const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
   const punctuation = /^[\p{P}\p{S}]+$/u;
+  // A spaced opening bracket, opening quote or currency sign belongs to the
+  // word after it ("$19", "(laughs)"), not to the word before.
+  const opening = /^(?:[\p{Ps}\p{Pi}\p{Sc}#@]|")/u;
   // whisper.cpp gives some words a point instead of a span: 5 of 62 words in a Chinese
   // talking-head recording and 7 of 170 in a podcast (2026-11-14), each at or before the
   // next word's start with a gap after the previous word. Such a word was spoken between
@@ -2493,7 +2692,8 @@ function tokenWords(tokens: unknown[], segment: { from: number; to: number } | n
   for (const token of timed) {
     const previous = words[words.length - 1];
     const startsNewWord = /^\s/u.test(token.rawText) || cjk.test(token.text) || !previous;
-    if (previous && punctuation.test(token.text)) {
+    const opens = /^\s/u.test(token.rawText) && opening.test(token.text);
+    if (previous && punctuation.test(token.text) && !opens) {
       previous.text += token.text;
       previous.endSec = Math.max(previous.endSec, token.endMs / 1000);
     } else if (previous && !startsNewWord) {

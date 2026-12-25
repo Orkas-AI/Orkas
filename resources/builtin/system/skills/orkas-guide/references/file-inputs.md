@@ -31,8 +31,7 @@ is not listed below or the account/build differs.
 ## Supported input boundary
 
 Task attachments accept text and code files, PDF, modern Word/Excel/PowerPoint,
-legacy Excel (.xls), common images, video, and audio. ZIP attachments are only for importing Skills; they cannot be read as ordinary documents. To import a Skill ZIP, attach it in
-**Commander** and explicitly ask Orkas to import that Skill. Library accepts
+legacy Excel (.xls), common images, video, audio, 3D models, and ZIP. Library accepts
 text and code files, PDF, modern Word/Excel/PowerPoint, legacy Excel (.xls),
 and common images. Project Library also accepts common video files.
 
@@ -48,12 +47,14 @@ When a reply is already running, a completed task attachment can remain on the
 new message while that message waits in the task's send queue. An attachment
 that is still uploading must finish before the message can be sent or queued.
 
-ZIP is only for Skill import, and Library or Project Library does not
-accept it. Other archive formats are not accepted through these entry points.
-For ordinary source material, ask the user to extract the archive on their
-device and add the relevant supported files. Use the dedicated setup flow for
-an Agent, connector, or other package instead of treating its archive as task
-context.
+In a desktop task, attach a 3D model (.blend, .glb, .gltf, .obj, .fbx, .stl, .ply, .usd, .usda, .usdc or .usdz) up to **200 MiB**. For a model with textures or separate .bin or .mtl files, keep its folder structure in a model ZIP up to **200 MiB**. Models and large model ZIPs are handled by exact local path. Use a local importer that supports the format. For a desktop VideoStudio shot the Blender preparation tool installs or reuses its local scene kit. If a model bundle is rejected, try a single GLB with embedded textures or a smaller unencrypted ZIP.
+
+Ordinary ZIP attachments have an **8 MiB** limit. Orkas can list and read supported files inside a ZIP without installing packages or running scripts.
+To create an Agent, ask **Commander** to use the instructions or configuration in the ZIP.
+If the archive is encrypted, damaged, too large or unsupported, attach the relevant files separately.
+
+To import a Skill ZIP, attach it in **Commander** and explicitly ask Orkas to import that Skill. Library or Project Library does not accept ZIPs.
+Other archive formats are not accepted through these entry points.
 
 ## Choose the working folder
 

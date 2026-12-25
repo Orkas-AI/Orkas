@@ -402,13 +402,21 @@ test('task browser blocks requests when proxy setup fails instead of using a rea
   }
 });
 
-test('idle task pages release native contents and lazily restore cookies, storage and identity', async ({ orkas }) => {
+test('idle task pages release their renderer and reload in place with cookies, storage and identity', async ({ orkas }) => {
   let loads = 0;
+  // The child frame is cross-site ([::1] vs 127.0.0.1): its parent cannot read it.
+  const frameServer = createServer((_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', 'text/html');
+    res.end('<input id="note" aria-label="Note">');
+  });
+  await new Promise<void>(resolve => frameServer.listen(0, '::1', resolve));
+  const frameUrl = `http://[::1]:${(frameServer.address() as { port: number }).port}/frame`;
   const server = createServer((req, res) => {
     if (req.url?.startsWith('/work')) loads++;
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'text/html');
-    res.end('<title>Idle workspace</title><h1>Resume work</h1><input id="draft" aria-label="Draft">');
+    res.end(`<title>Idle workspace</title><h1>Resume work</h1><input id="draft" aria-label="Draft"><iframe src="${frameUrl}"></iframe>`);
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
@@ -432,11 +440,22 @@ test('idle task pages release native contents and lazily restore cookies, storag
       return { ...web.listModelWebAssistTabs('account-e2e', args.cid), nativeCount: owner.contentView.children.filter(v => v instanceof WebContentsView).length };
     }, input);
     await expect.poll(async () => (await inventory()).tabs[0]?.loading).toBe(false);
-    const nativeId = await orkas.electronApp!.evaluate(async ({ BrowserWindow, WebContentsView }, args) => {
+    /** The task page's native state, read without touching its renderer. */
+    const native = () => orkas.electronApp!.evaluate(({ app, BrowserWindow, WebContentsView }) => {
       const view = BrowserWindow.getAllWindows()[0].contentView.children.find(v => v instanceof WebContentsView) as InstanceType<typeof WebContentsView>;
-      await view.webContents.executeJavaScript("localStorage.setItem('fixture', 'retained'); document.cookie = 'fixture=retained; SameSite=Lax';");
-      return view.webContents.id;
-    }, input);
+      const pids = app.getAppMetrics().map(metric => metric.pid);
+      return { id: view.webContents.id, pid: view.webContents.getOSProcessId(), crashed: view.webContents.isCrashed(), pids };
+    });
+    /** Run a script in the top document, or in the cross-site child frame. */
+    const run = (code: string, frame = false) => orkas.electronApp!.evaluate(async ({ BrowserWindow, WebContentsView }, args) => {
+      const view = BrowserWindow.getAllWindows()[0].contentView.children.find(v => v instanceof WebContentsView) as InstanceType<typeof WebContentsView>;
+      const target = args.frame ? view.webContents.mainFrame.framesInSubtree.find(f => f.origin.includes('[::1]'))! : view.webContents.mainFrame;
+      return target.executeJavaScript(args.code);
+    }, { code, frame });
+    await expect.poll(() => run("location.host + ':' + !!document.querySelector('#note')", true).catch(() => '')).toMatch(/^\[::1\]:\d+:true$/);
+    await run("localStorage.setItem('fixture', 'retained'); sessionStorage.setItem('tab', 'kept'); document.cookie = 'fixture=retained; SameSite=Lax';");
+    const loaded = await native();
+    expect(loaded.pids).toContain(loaded.pid);
     const observe = () => orkas.electronApp!.evaluate(async (_electron, args) => {
       return (process as any).mainModule.require(args.modulePath).observeModelWebAssist('account-e2e', args.cid, args.tabId);
     }, { ...input, tabId: opened.active_tab_id });
@@ -444,20 +463,26 @@ test('idle task pages release native contents and lazily restore cookies, storag
     expect(before.ok).toBe(true);
     // Switching to Attachments must not cause state events to wake the browser.
     await orkas.page!.evaluate(() => (window as any).ConversationInfo.openAndSetTab('attachments'));
+    // Each pass is far enough ahead to be past a kept page's recheck interval.
+    let clock = 0;
     const reclaim = () => orkas.electronApp!.evaluate(async ({ BrowserWindow }, args) => {
       const web = (process as any).mainModule.require(args.modulePath);
       const owner = BrowserWindow.getAllWindows()[0];
       web.layoutWebAssist(owner.webContents, { visible: false });
-      await web.reclaimIdleWebAssistPages(Date.now() + 600_000, owner.id);
-    }, input);
+      await web.reclaimIdleWebAssistPages(Date.now() + args.ahead, owner.id);
+    }, { ...input, ahead: (clock += 900_000) });
+
+    // Tab-scoped storage no longer keeps a page: it survives in the WebContents.
+    await settleTaskBrowserPages(orkas);
     await reclaim();
-    await expect.poll(async () => (await inventory()).nativeCount).toBe(0);
-    expect((await inventory()).tabs).toMatchObject([{ tab_id: opened.active_tab_id, suspended: true }]);
-    await inventory();
+    await expect.poll(async () => (await native()).crashed).toBe(true);
+    const released = await native();
+    expect(released.id).toBe(loaded.id);
+    expect(released.pids).not.toContain(loaded.pid);
+    expect((await inventory())).toMatchObject({ nativeCount: 1, tabs: [{ tab_id: opened.active_tab_id, suspended: true }] });
     expect(loads).toBe(1);
-    const destroyed = await orkas.electronApp!.evaluate(({ webContents }, id) => !webContents.fromId(id), nativeId);
-    expect(destroyed).toBe(true);
-    // Actual model access recreates contents while leaving the user's chosen panel alone.
+
+    // Actual model access reloads in place while leaving the user's chosen panel alone.
     await observe();
     await expect.poll(async () => (await inventory()).tabs[0]?.loading).toBe(false);
     const after = await observe();
@@ -471,41 +496,45 @@ test('idle task pages release native contents and lazily restore cookies, storag
     expect(after.text).toContain('Resume work');
     expect(after.page_id).not.toBe(before.page_id);
     expect(loads).toBe(2);
-    const restored = await orkas.electronApp!.evaluate(async ({ BrowserWindow, WebContentsView }) => {
-      const view = BrowserWindow.getAllWindows()[0].contentView.children.find(v => v instanceof WebContentsView) as InstanceType<typeof WebContentsView>;
-      return { id: view.webContents.id, url: view.webContents.getURL(), values: await view.webContents.executeJavaScript("({ local: localStorage.getItem('fixture'), cookie: document.cookie })") };
-    });
-    expect(restored.id).not.toBe(nativeId);
-    expect(restored.url).toBe(url);
-    expect(restored.values).toEqual({ local: 'retained', cookie: 'fixture=retained' });
-    // Script-driven form editing must also protect unsaved work, without keyboard events.
-    await orkas.electronApp!.evaluate(async ({ BrowserWindow, WebContentsView }) => {
-      const view = BrowserWindow.getAllWindows()[0].contentView.children.find(v => v instanceof WebContentsView) as InstanceType<typeof WebContentsView>;
-      await view.webContents.executeJavaScript("document.querySelector('#draft').value = 'private unsaved draft'");
-    });
+    const restored = await native();
+    expect(restored).toMatchObject({ id: loaded.id, crashed: false });
+    expect(await run('location.href')).toBe(url);
+    expect(await run("({ local: localStorage.getItem('fixture'), session: sessionStorage.getItem('tab'), cookie: document.cookie })"))
+      .toEqual({ local: 'retained', session: 'kept', cookie: 'fixture=retained' });
+
+    // Script-driven form editing must protect unsaved work, without keyboard events,
+    // in the top document and in a cross-site frame the parent cannot read.
+    await expect.poll(() => run('!!document.querySelector("#note")', true).catch(() => false)).toBe(true);
+    for (const frame of [false, true]) {
+      const field = frame ? '#note' : '#draft';
+      await run(`document.querySelector('${field}').value = 'private unsaved draft'`, frame);
+      await reclaim();
+      expect(await native()).toMatchObject({ id: loaded.id, crashed: false });
+      expect(loads).toBe(2);
+      await run(`document.querySelector('${field}').value = ''`, frame);
+    }
+    // A component can update its draft without firing host input events.
+    await run(`{
+      const outer = document.body.appendChild(document.createElement('div')).attachShadow({ mode: 'open' });
+      const inner = outer.appendChild(document.createElement('div')).attachShadow({ mode: 'open' });
+      window.note = inner.appendChild(document.createElement('textarea'));
+      window.note.value = 'unsaved';
+    }`);
     await reclaim();
-    expect((await inventory()).nativeCount).toBe(1);
-    expect(loads).toBe(2);
-    await orkas.electronApp!.evaluate(async ({ BrowserWindow, WebContentsView }) => {
-      const view = BrowserWindow.getAllWindows()[0].contentView.children.find(v => v instanceof WebContentsView) as InstanceType<typeof WebContentsView>;
-      await view.webContents.executeJavaScript("document.querySelector('#draft').value = ''");
-    });
-    // Tab-scoped storage cannot be copied into recovery records; retain it instead.
-    await orkas.electronApp!.evaluate(async ({ BrowserWindow, WebContentsView }) => {
-      const view = BrowserWindow.getAllWindows()[0].contentView.children.find(v => v instanceof WebContentsView) as InstanceType<typeof WebContentsView>;
-      await view.webContents.executeJavaScript("sessionStorage.setItem('transient', 'fixture')");
-    });
+    expect(await native()).toMatchObject({ id: loaded.id, crashed: false });
+    expect(await run('window.note.value')).toBe('unsaved');
+    await run("window.note.value = ''");
+    await settleTaskBrowserPages(orkas);
     await reclaim();
-    expect((await inventory()).nativeCount).toBe(1);
-    await orkas.electronApp!.evaluate(async ({ BrowserWindow, WebContentsView }) => {
-      const view = BrowserWindow.getAllWindows()[0].contentView.children.find(v => v instanceof WebContentsView) as InstanceType<typeof WebContentsView>;
-      await view.webContents.executeJavaScript('sessionStorage.clear()');
-    });
-    await reclaim();
-    await expect.poll(async () => (await inventory()).nativeCount).toBe(0);
+    await expect.poll(async () => (await native()).crashed).toBe(true);
     await orkas.page!.evaluate(() => (window as any).ConversationInfo.openAndSetTab('browser'));
-    await expect.poll(async () => (await inventory()).nativeCount).toBe(1);
+    await expect.poll(async () => (await native()).crashed).toBe(false);
     await expect.poll(() => loads).toBe(3);
+    // Keep both fixture servers alive through the final cross-site navigation.
+    await expect.poll(() => run('!!document.querySelector("#note")', true).catch(() => false)).toBe(true);
+    await settleTaskBrowserPages(orkas);
+    expect((await native()).id).toBe(loaded.id);
+    expect((await inventory()).nativeCount).toBe(1);
     await expect(orkas.page!.locator('.web-assist-tab.is-suspended')).toHaveCount(0);
     await expect.poll(async () => (await inventory()).tabs[0]?.loading).toBe(false);
 
@@ -527,7 +556,7 @@ test('idle task pages release native contents and lazily restore cookies, storag
       const owner = BrowserWindow.getAllWindows()[0];
       await web.reclaimIdleWebAssistPages(Date.now() + 600_000, owner.id);
     }, input);
-    await expect.poll(async () => (await inventory()).nativeCount).toBe(0);
+    await expect.poll(async () => (await native()).crashed).toBe(true);
     expect((await inventory()).tabs).toMatchObject([{ tab_id: opened.active_tab_id, suspended: true }]);
     expect(loads).toBe(3);
     await orkas.electronApp!.evaluate(({ BrowserWindow }, args) => {
@@ -535,14 +564,167 @@ test('idle task pages release native contents and lazily restore cookies, storag
       const owner = BrowserWindow.getAllWindows()[0];
       web.layoutWebAssist(owner.webContents, { x: 0, y: 0, width: 400, height: 400 });
     }, input);
-    expect((await inventory()).nativeCount).toBe(0);
+    expect(await native()).toMatchObject({ id: loaded.id, crashed: true });
 
     await ownerWindow.evaluate(win => win.showInactive());
     await expect.poll(() => orkas.page!.evaluate<boolean>('_conversationWindowActive')).toBe(true);
     await expect.poll(() => loads).toBe(4);
     await expect.poll(async () => (await inventory()).tabs[0]?.loading).toBe(false);
+    expect(await native()).toMatchObject({ id: loaded.id, crashed: false });
+    expect(await run("sessionStorage.getItem('tab')")).toBe('kept');
     expect((await inventory()).tabs).toMatchObject([{ tab_id: opened.active_tab_id }]);
     await expect(orkas.page!.locator('.web-assist-tab.is-suspended')).toHaveCount(0);
+  } finally {
+    for (const listening of [server, frameServer]) {
+      listening.closeAllConnections();
+      await new Promise<void>(resolve => listening.close(() => resolve()));
+    }
+  }
+});
+
+test('restoring a paused page blocks autoplay in the page and its cross-site frame until real input', async ({ orkas }) => {
+  // One second of silent PCM. Check playback itself, never rely on audible output.
+  const wav = Buffer.alloc(16044);
+  wav.write('RIFF'); wav.writeUInt32LE(wav.length - 8, 4); wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(16000, 28);
+  wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write('data', 36); wav.writeUInt32LE(16000, 40);
+  const content = `<audio autoplay loop src="data:audio/wav;base64,${wav.toString('base64')}"></audio>
+    <script>
+      const audio = document.querySelector('audio');
+      const context = new AudioContext();
+      window.playNow = () => { context.resume().catch(() => {}); audio.play().catch(() => {}); };
+      addEventListener('keydown', window.playNow);
+      window.playNow();
+    </script>`;
+  const child = createServer((_req, res) => { res.setHeader('Content-Type', 'text/html'); res.end(content); });
+  await new Promise<void>(resolve => child.listen(0, '::1', resolve));
+  const childUrl = `http://[::1]:${(child.address() as { port: number }).port}/`;
+  let loads = 0;
+  const server = createServer((req, res) => {
+    if (req.url === '/') loads++;
+    res.setHeader('Content-Type', 'text/html');
+    res.setHeader('Cache-Control', 'no-store');
+    res.end(content + `<iframe allow="autoplay" src="${childUrl}"></iframe>`);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/`;
+    const create = async (title: string) => (await orkas.invoke<any>('conversations.create', { title })).conversation.conversation_id as string;
+    const a = await create('Other task'), b = await create('Media task');
+    const show = (id: string) => orkas.page!.evaluate(cid => (window as any).setView('conversation', cid), id);
+    const panel = (name: string) => orkas.page!.evaluate(tab => (window as any).ConversationInfo.openAndSetTab(tab), name);
+    await orkas.page!.evaluate(() => (window as any).loadConversations());
+    await show(b);
+    expect(await orkas.invoke('webAssist.open', { conversationId: b, url })).toMatchObject({ ok: true });
+    await panel('browser');
+    const inspect = (action = '') => orkas.electronApp!.evaluate(async ({ BrowserWindow, WebContentsView }, arg) => {
+      const v = BrowserWindow.getAllWindows()[0].contentView.children.find(v => v instanceof WebContentsView
+        && v.webContents.getURL() === arg.url) as InstanceType<typeof WebContentsView>;
+      if (!v || v.webContents.isCrashed() || v.webContents.isLoading()) return null;
+      const wc = v.webContents;
+      if (arg.action === 'play') {
+        wc.focus();
+        wc.sendInputEvent({ type: 'keyDown', keyCode: 'Space' });
+        wc.sendInputEvent({ type: 'keyUp', keyCode: 'Space' });
+      }
+      const frames = wc.mainFrame.framesInSubtree;
+      const media = await Promise.all(frames.map(frame => frame.executeJavaScript(
+        (arg.action === 'pause' ? 'audio.pause(); context.close();' : '') +
+        (arg.action === 'fake' ? 'dispatchEvent(new KeyboardEvent("keydown"));' : '') +
+        '({paused: audio.paused, time: audio.currentTime, ready: audio.readyState, state: context.state})') as Promise<{ paused: boolean; time: number; ready: number; state: string }>));
+      return { muted: wc.isAudioMuted(), media };
+    }, { url, action });
+    await expect.poll(async () => (await inspect())?.media[0]?.time).toBeGreaterThan(0);
+    expect((await inspect())?.media).toHaveLength(2);
+    await inspect('pause');
+    await panel('files');
+    await settleTaskBrowserPages(orkas);
+    await orkas.electronApp!.evaluate(async ({ BrowserWindow }, modulePath) => {
+      const web = (process as any).mainModule.require(modulePath);
+      await web.reclaimIdleWebAssistPages(Date.now() + 900_000, BrowserWindow.getAllWindows()[0].id);
+    }, path.resolve(__dirname, '../../src/main/features/web_assist.ts'));
+    const suspended = async () => (await orkas.invoke<any>('webAssist.state')).state.tabs.find((t: any) => t.conversation_id === b)?.suspended;
+    await expect.poll(suspended).toBe(true);
+    await show(a); await panel('browser'); await show(b);
+    // Wait for task selection and layout without executing in the reclaimed page.
+    await orkas.page!.evaluate(() => new Promise<void>(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    expect.soft(await suspended()).toBe(true);
+    expect.soft(loads).toBe(1);
+    await panel('browser');
+    await expect.poll(() => loads).toBe(2);
+    await expect.poll(async () => (await inspect())?.media.filter(m => m.ready >= 2).length).toBe(2);
+    await inspect('fake');
+    await settleTaskBrowserPages(orkas);
+    const blocked = await inspect();
+    expect.soft(blocked?.muted).toBe(true);
+    expect(blocked?.media).toMatchObject(Array(2).fill({ paused: true, state: 'suspended' }));
+    expect(blocked?.media.every(m => m.time < 0.1)).toBe(true);
+    await inspect('play');
+    await expect.poll(async () => (await inspect())?.media[0].time).toBeGreaterThan(0.1);
+    expect(await inspect()).toMatchObject({ muted: false, media: [{ paused: false, state: 'running' }, { paused: true }] });
+    await settleTaskBrowserPages(orkas);
+  } finally {
+    await orkas.invoke('webAssist.close', {});
+    for (const s of [server, child]) {
+      s.closeAllConnections();
+      await new Promise<void>(resolve => s.close(() => resolve()));
+    }
+  }
+});
+
+test('idle task pages release untouched native controls together but preserve changed selections and sliders', async ({ orkas }) => {
+  const documents = [
+    '<select><option>A</option><option>B</option></select>',
+    '<select><optgroup disabled><option>A</option></optgroup><option>B</option></select>',
+    '<input type="range" min="10" max="20" step="2">',
+    '<input type="color">',
+    '<select><option>A</option><option>B</option></select><script>document.querySelector("select").selectedIndex=1</script>',
+    '<input type="range"><script>document.querySelector("input").value=35</script>',
+  ];
+  const server = createServer((req, res) => {
+    res.setHeader('Content-Type', 'text/html');
+    res.end(documents[Number(req.url?.slice(1))] || '');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const created = await orkas.invoke<any>('conversations.create', { title: 'Native defaults' });
+    const input = {
+      cid: created.conversation.conversation_id, count: documents.length,
+      origin: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+      modulePath: path.resolve(__dirname, '../../src/main/features/web_assist.ts'),
+    };
+    const electron = orkas.electronApp!;
+    const initial = await electron.evaluate(async ({ BrowserWindow, WebContentsView }, args) => {
+      const web = (process as any).mainModule.require(args.modulePath);
+      const owner = BrowserWindow.getAllWindows()[0];
+      web.bindWebAssistConversation('account-e2e', args.cid, owner.webContents);
+      for (let i = 0; i < args.count; i++) {
+        const opened = await web.openModelWebAssist('account-e2e', args.cid, { url: args.origin + '/' + i });
+        if (!opened.ok) throw new Error('Fixture tab failed to open');
+      }
+      web.layoutWebAssist(owner.webContents, { visible: false });
+      const pages = owner.contentView.children.filter(v => v instanceof WebContentsView) as InstanceType<typeof WebContentsView>[];
+      return Promise.all(pages.map(async ({ webContents: wc }) => ({
+        id: wc.id, value: await wc.executeJavaScript('document.querySelector("select,input").value'), pid: wc.getOSProcessId(),
+      })));
+    }, input);
+    expect(initial.map(row => row.value)).toEqual(['A', 'B', '16', '#000000', 'B', '35']);
+    await settleTaskBrowserPages(orkas);
+    const remaining = () => electron.evaluate(({ app }, pages) => {
+      const pids = new Set(app.getAppMetrics().map(m => m.pid));
+      return pages.map(row => pids.has(row.pid));
+    }, initial);
+    expect(await remaining()).toEqual(documents.map(() => true));
+    await electron.evaluate(async ({ BrowserWindow }, args) => {
+      const web = (process as any).mainModule.require(args.modulePath);
+      await web.reclaimIdleWebAssistPages(Date.now() + 900_000, BrowserWindow.getAllWindows()[0].id);
+    }, input);
+    await expect.poll(remaining).toEqual([false, false, false, false, true, true]);
+    const values = await electron.evaluate(({ webContents }, pages) => Promise.all(pages.map(row =>
+      webContents.fromId(row.id)!.executeJavaScript('document.querySelector("select,input").value'))), initial.slice(4));
+    expect(values).toEqual(['B', '35']);
   } finally {
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -2287,6 +2469,8 @@ test('points at a page element or the whole page and puts it in the chat input w
     await page.locator('.web-assist-shell [data-act="add-to-chat"]').click();
     await expect(chips).toHaveText(['page-annotation-1.png', 'page-screenshot.png']);
     await expect.poll(composer).toBe(`【网页标注 1】订单管理（${host}/orders）中的按钮“发货” \`button\`：\n【网页】订单管理（${host}/orders）`);
+    // Let the last captured frame reach the compositor before destroying its surface.
+    await settleTaskBrowserPages(orkas);
   } finally {
     await settleTaskBrowserPages(orkas).catch(() => {});
     await orkas.invoke('webAssist.close', {});
@@ -2409,7 +2593,19 @@ test('remembers visited pages for suggestions and Settings, and clears browsing 
     // Settings > General > Browser.
     await page.evaluate(() => (window as any).setView('settings'));
     await page.locator('.settings-tab[data-settings-tab="general"]').click();
-    await expect(page.locator('#settings-browser-section')).toBeVisible();
+    const browserSheet = page.locator('#settings-browser-section .settings-sheet');
+    await expect(browserSheet.locator('.settings-row-title')).toHaveText([
+      'Open links in', 'Browsing history', 'Site permissions', 'Clear browsing data',
+    ]);
+    const links = browserSheet.getByRole('combobox', { name: 'Open links in' });
+    await expect(links).toHaveText('Orkas browser');
+    await expect(browserSheet.locator('.settings-row-desc').first()).toHaveText(/chat.*Shift.*default browser/i);
+    await browserSheet.scrollIntoViewIfNeeded();
+    await browserSheet.screenshot({ path: testInfo.outputPath('browser-settings.png') });
+    await links.press('Enter');
+    await expect(page.getByRole('option', { name: 'Default browser' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(links).toHaveAttribute('aria-expanded', 'false');
     await page.locator('#settings-browser-history').click();
     const dialog = page.locator('.settings-browser-dialog');
     await expect(dialog.locator('.settings-browser-item-title')).toHaveText(['Orders board', 'Shipping docs', 'Orders board']);

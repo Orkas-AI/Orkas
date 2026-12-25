@@ -15,6 +15,92 @@ async function waitForTaskSettlement(app: OrkasTestApp, cid: string): Promise<vo
 type AttachmentPath = { ok: boolean; path: string };
 type AttachmentList = { items: Array<{ name: string }> };
 
+for (const scenario of ['selects another file', 'dismisses the menu'] as const) {
+  test(`keeps a delayed file menu tied to its click when the user ${scenario}`, async ({ orkas }) => {
+    const page = orkas.page!;
+    const { conversation } = await orkas.invoke<{ conversation: { conversation_id: string } }>('conversations.create', {
+      title: 'Choose a delivery attachment',
+    });
+    const cid = conversation.conversation_id;
+    const { root } = await orkas.invoke<{ root: string }>('conversations.files.list', { cid });
+    const firstName = 'internal-notes.txt';
+    const secondName = 'client-report.txt';
+    const firstPath = path.join(root, firstName);
+    const secondPath = path.join(root, secondName);
+    const intended = 'Final client report.';
+    mkdirSync(root, { recursive: true });
+    writeFileSync(firstPath, 'Internal scratch notes.');
+    writeFileSync(secondPath, intended);
+
+    await orkas.electronApp!.evaluate(({ ipcMain }, input) => {
+      const req = (process as any).mainModule.require.bind((process as any).mainModule);
+      const uid = req(input.main + '/features/users.ts').getActiveUserId();
+      const transcript = req(input.main + '/util/project-layout.ts').conversationMessageReadFile(uid, input.cid);
+      req('node:fs').writeFileSync(transcript, JSON.stringify({
+        id: 'delivery-reply', from: 'commander', to: ['user'], text: 'Both files are ready.',
+        ts: new Date().toISOString(), produced: [input.firstPath, input.secondPath],
+      }) + '\n');
+      const handler = (ipcMain as any)._invokeHandlers.get('orkas.invoke');
+      ipcMain.removeHandler('orkas.invoke');
+      ipcMain.handle('orkas.invoke', async (event, request) => {
+        const result = await handler(event, request);
+        if (request.channel === 'savedApps.inspectBundleFromPath' && request.payload?.path === input.firstPath) {
+          await new Promise<void>(resolve => { (globalThis as any).finishFileMenuInspection = resolve; });
+        }
+        return result;
+      });
+    }, { cid, firstPath, secondPath, main: path.resolve(__dirname, '../../src/main') });
+
+    await page.evaluate(async (cid) => {
+      const win = window as any;
+      const files = win.ConversationInfo;
+      const open = files.openFileMenu;
+      win.fileMenuSettled = [];
+      files.openFileMenu = async (...args: any[]) => {
+        await open(...args);
+        win.fileMenuSettled.push(args[2]);
+      };
+      await win.setLang('en');
+      await win.loadConversations();
+      win.setView('conversation', cid);
+    }, cid);
+
+    const menu = page.locator('#conversation-info-file-menu');
+    const row = (name: string) => page.locator('.chat-msg-produced-item').filter({ hasText: name });
+    const openMenu = async (name: string) => {
+      await row(name).hover();
+      await row(name).locator('.chat-msg-produced-menu-btn').click();
+    };
+    await openMenu(firstName);
+    await expect.poll(() => orkas.electronApp!.evaluate(() => typeof (globalThis as any).finishFileMenuInspection))
+      .toBe('function');
+    if (scenario === 'selects another file') {
+      await openMenu(secondName);
+      await expect(menu).toBeVisible();
+      await expect(menu).toHaveAttribute('data-file-name', secondName);
+    } else {
+      await page.keyboard.press('Escape');
+    }
+    await orkas.electronApp!.evaluate(() => (globalThis as any).finishFileMenuInspection());
+    await expect.poll(() => page.evaluate(() => (window as any).fileMenuSettled)).toContain(firstName);
+
+    if (scenario === 'dismisses the menu') {
+      await expect(menu).toBeHidden();
+      expect(await orkas.invoke<AttachmentList>('conversations.attachments.list', { cid })).toMatchObject({ items: [] });
+      return;
+    }
+
+    await menu.locator('[data-action="add-to-chat"]').click();
+    await expect(page.locator('#chat-attachments .chat-attach-label')).toHaveCount(1);
+    await expect(page.locator('#chat-attachments .is-uploading')).toHaveCount(0);
+    const { items } = await orkas.invoke<AttachmentList>('conversations.attachments.list', { cid });
+    expect(items).toHaveLength(1);
+    const attachment = await orkas.invoke<AttachmentPath>('attachments.absPath', { cid, name: items[0].name });
+    expect(attachment.ok).toBe(true);
+    expect(readFileSync(attachment.path, 'utf8')).toBe(intended);
+  });
+}
+
 test('a replacement task file survives an older delete confirmation', async ({ orkas }, info) => {
   const page = orkas.page!;
   const created = await orkas.invoke<{ conversation: { conversation_id: string } }>('conversations.create', {
@@ -180,6 +266,75 @@ test('keeps a confirmed attachment during a temporary inventory read failure', a
   unlinkSync(attached.path);
   await page.evaluate(async cid => (window as any).ConversationInfo.refreshAttachments(cid), cid);
   await expect(row).toHaveCount(0);
+});
+
+test('keeps the last selected attachment in the native preview after an older file check finishes', async ({ orkas }, info) => {
+  const page = orkas.page!;
+  const { conversation: { conversation_id: cid } } = await orkas.invoke<{ conversation: { conversation_id: string } }>(
+    'conversations.create', { title: 'Compare two attachments' },
+  );
+  const first = { name: 'draft-notes.txt', text: 'Draft numbers for internal review.' };
+  const latest = { name: 'approved-notes.txt', text: 'Approved numbers for the client.' };
+  for (const file of [first, latest]) {
+    const uploaded = await orkas.invoke<{ ok: boolean }>('conversations.attachments.upload', {
+      cid, name: file.name, data: Buffer.from(file.text).toString('base64'),
+    });
+    expect(uploaded.ok).toBe(true);
+  }
+  const source = await orkas.invoke<AttachmentPath>('attachments.absPath', { cid, name: first.name });
+  expect(source.ok).toBe(true);
+  await orkas.electronApp!.evaluate(({ ipcMain }, target) => {
+    const handler = (ipcMain as any)._invokeHandlers.get('orkas.invoke');
+    ipcMain.removeHandler('orkas.invoke');
+    ipcMain.handle('orkas.invoke', async (event, request) => {
+      const response = await handler(event, request);
+      if (request.channel === 'workspace.statPath' && request.payload?.path === target) {
+        ipcMain.removeHandler('orkas.invoke');
+        ipcMain.handle('orkas.invoke', handler);
+        await new Promise<void>(resolve => { (globalThis as any).releaseFirstAttachmentCheck = resolve; });
+      }
+      return response;
+    });
+  }, source.path);
+  await page.evaluate(async cid => {
+    const win = window as any;
+    const open = win.openChatFileViewer;
+    win.attachmentPreviewResults = [];
+    win.openChatFileViewer = async (...args: any[]) => {
+      const result = await open(...args);
+      win.attachmentPreviewResults.push({ name: args[1], opened: !!result?.ok });
+      return result;
+    };
+    await win.setLang('en');
+    await win.loadConversations();
+    await win.setView('conversation', cid);
+  }, cid);
+  const panel = page.locator('#conversation-info-panel');
+  if (await panel.isHidden()) await page.locator('#conversation-info-toggle').click();
+  await panel.locator('[data-info-tab="attachments"]').click();
+  const clickFile = (name: string) => panel.getByRole('button', { name, exact: true }).click();
+  await clickFile(first.name);
+  await expect.poll(() => orkas.electronApp!.evaluate(() => typeof (globalThis as any).releaseFirstAttachmentCheck))
+    .toBe('function');
+  const preview = await orkas.openPreview(() => clickFile(latest.name));
+  const body = preview.locator('.chat-file-viewer-body');
+  await expect(preview).toHaveTitle(latest.name);
+  await expect(body).toContainText(latest.text);
+
+  await orkas.electronApp!.evaluate(() => (globalThis as any).releaseFirstAttachmentCheck());
+  const firstResult = () => page.evaluate(name => (window as any).attachmentPreviewResults.find((result: any) => result.name === name), first.name);
+  await expect.poll(firstResult).toBeDefined();
+  // On a regression the older open is accepted asynchronously. Wait for its
+  // resulting paint so the content assertion sees the replacement.
+  if ((await firstResult()).opened) await expect(preview).toHaveTitle(first.name);
+  await expect(body).toContainText(latest.text);
+  await expect(preview).toHaveTitle(latest.name);
+  await preview.screenshot({ path: info.outputPath('last-attachment-preview.png') });
+
+  await clickFile(first.name);
+  await expect(body).toContainText(first.text);
+  await expect(preview).toHaveTitle(first.name);
+  await orkas.closePreview(preview);
 });
 
 test('shows a regenerated report without reviving the deleted file from an old scan', async ({ modelOrkas: app }) => {

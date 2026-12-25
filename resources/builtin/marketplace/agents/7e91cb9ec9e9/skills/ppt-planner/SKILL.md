@@ -152,7 +152,7 @@ content_budget: "title, body word count, item count, and source-note allowance"
 continuity: "link from previous and to next slide"
 ```
 
-Every content slide needs one semantic visual focus. A visual focus explains, compares, proves, or sequences the takeaway; it is not decoration. Use an editable native chart for supplied or approved quantitative comparison or trend data, with the relevant labels, unit, and source visible. Do not prescribe SmartArt, animations, master edits, or speaker notes.
+Every content slide needs one semantic visual focus. A visual focus explains, compares, proves, or sequences the takeaway; it is not decoration. Use an editable native chart for supplied or approved quantitative comparison or trend data, with the relevant labels, unit, and source visible. Do not prescribe SmartArt, animations, or master edits. Record requested speaker notes on the corresponding card, separate from the slide body.
 
 ## 6. Adaptive design lock
 

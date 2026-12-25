@@ -1,0 +1,266 @@
+{
+  "subjects": [
+    {
+      "id": "obj1",
+      "kind": "product",
+      "look": "A single cold tangerine orange aluminium can with one pale yellow graphic of an orange slice, bare silver top and pull tab. A straight clear tumbler holding three large clear ice cubes to its left.",
+      "asset": "frame-01"
+    }
+  ],
+  "language": "en",
+  "model": "generic",
+  "output": "video",
+  "scope": "sequence",
+  "production": {
+    "video": "off"
+  },
+  "title": "The Citrus Pour",
+  "fps": 30,
+  "aspect": "9:16",
+  "look": "main",
+  "looks": [
+    {
+      "id": "main",
+      "name": "Sunlit citrus",
+      "light": "Low golden light through pale soda. Distinct condensation and dark green shadows behind the yellow peel.",
+      "palette": [
+        "#FF7428",
+        "#FFF4CE",
+        "#153E33",
+        "#F8BC3C"
+      ]
+    }
+  ],
+  "creative": {
+    "goal": "Let the crack of the tab and the rush of bubbles sell the pour before the final invitation.",
+    "audience": "A shopper scrolling through short product films on a phone.",
+    "concept": "The Citrus Pour · a short drink demonstration for the fictional Sunpeel label.",
+    "story": "Turn the can, open the tab, follow the stream, fill the glass, revisit the bubbles and settle on the pair.",
+    "art": "Tangerine, deep green and cream. A bold English name above the action leaves room below for mobile controls. Keep the emblem facing forward.",
+    "voice": "Let the sound of ice, a metal tab and fizz tell the story. English lettering only.",
+    "music": "Light instrumental accents either side of the pour. Let the hiss come through on its own.",
+    "materials": "The English title and the invitation can be changed. One generated take has been divided into clean shots with a separate fizzy sound mix and music.",
+    "edit": "Cut on the falling stream, keeping its landing point in the glass. Revisit 1.5 seconds of bubbling liquid at half speed with an explicit replay label. Return to the full glass.",
+    "notes": "Sunpeel is a fictional name. The close-up is a half-speed replay made from a 24 fps source, interpolated for 30 fps delivery. Use approved pack artwork when adapting it."
+  },
+  "shots": [
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s01",
+      "frames": 60,
+      "purpose": "Meet the can",
+      "start": "The glass of ice stands to the left of the cold can.",
+      "action": "An adult hand turns the can slightly toward the camera.",
+      "end": "The citrus emblem faces forward.",
+      "scene": "The glass of ice stands to the left of the cold can. An adult hand turns the can slightly toward the camera. The citrus emblem faces forward.",
+      "camera": "Table height, three-quarter view.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "Let one clear clink of ice through.",
+      "line": "",
+      "screen": "Sunpeel",
+      "need": "edit",
+      "accept": "Show the can and the empty space in the iced glass.",
+      "retries": 0,
+      "carry": "none",
+      "still": "frame-01",
+      "source": "open"
+    },
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s02",
+      "frames": 60,
+      "purpose": "Pop the tab",
+      "start": "The pull tab rests on the silver lid.",
+      "action": "A finger lifts the tab and the seal opens.",
+      "end": "Condensation beads on the open can.",
+      "scene": "The pull tab rests on the silver lid. A finger lifts the tab and the seal opens. Condensation beads on the open can.",
+      "camera": "Tighter view on the top of the can.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "Bring up the metal pop and short hiss.",
+      "line": "",
+      "screen": "",
+      "need": "edit",
+      "accept": "See a single tab open.",
+      "retries": 0,
+      "carry": "none",
+      "join": "cut",
+      "bridge": "Follow the fingers to the tab.",
+      "still": "frame-02",
+      "source": "open",
+      "trim": 60
+    },
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s03",
+      "frames": 90,
+      "purpose": "Pour over ice",
+      "start": "The can rises above the rim.",
+      "action": "Tilt the can over the glass and cut closer when the stream touches the first cube.",
+      "end": "Golden soda swirls around the lower ice cubes.",
+      "scene": "The can rises above the rim. Tilt the can over the glass and cut closer when the stream touches the first cube. Golden soda swirls around the lower ice cubes.",
+      "camera": "Move from a full view of the lifted can to a tight shot of the stream reaching the ice.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "Carry the hiss four frames into the pour.",
+      "line": "",
+      "screen": "",
+      "need": "graphics",
+      "accept": "The first stream must land inside the glass.",
+      "retries": 0,
+      "carry": "none",
+      "join": "sound",
+      "bridge": "Keep the hiss audible over the tilt.",
+      "still": "frame-03",
+      "framing": {
+        "asset": "frame-s03",
+        "frame": 29,
+        "scene": "videos/main/index.html"
+      }
+    },
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s04",
+      "frames": 120,
+      "purpose": "Fill the glass",
+      "start": "Fizzy golden soda runs between the cubes.",
+      "action": "Move closer to the glass as the liquid level climbs.",
+      "end": "The narrowing stream leaves a line of bubbles just below the lip.",
+      "scene": "Fizzy golden soda runs between the cubes. Move closer to the glass as the liquid level climbs. The narrowing stream leaves a line of bubbles just below the lip.",
+      "camera": "Close crop looking straight through the glass.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "Clear pour and fizz. Keep music below them.",
+      "line": "",
+      "screen": "",
+      "need": "edit",
+      "accept": "The liquid level rises and the soda stays inside the glass.",
+      "retries": 0,
+      "carry": "none",
+      "join": "action",
+      "bridge": "Cut on the stream, matching its direction.",
+      "still": "frame-04",
+      "source": "fill"
+    },
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s05",
+      "frames": 90,
+      "purpose": "Replay the bubbles",
+      "start": "Bubbles cling to the inner wall.",
+      "action": "Review 1.5 seconds of bubbles over three seconds, with the replay label visible.",
+      "end": "The bubbles reach the surface.",
+      "scene": "Bubbles cling to the inner wall. Review 1.5 seconds of bubbles over three seconds, with the replay label visible. The bubbles reach the surface.",
+      "camera": "Crop to the glass and backlit bubbles.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "A soft tail of fizz.",
+      "line": "",
+      "screen": "Half-speed replay",
+      "need": "edit",
+      "accept": "Check that the replay label remains readable.",
+      "retries": 0,
+      "carry": "none",
+      "join": "cut",
+      "bridge": "Go from the full glass to an earlier moment in the pour.",
+      "still": "frame-05",
+      "source": "bubbles"
+    },
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s06",
+      "frames": 120,
+      "purpose": "Offer a glass",
+      "start": "The last drops reach the ice.",
+      "action": "The can comes back to rest to the right of the filled glass. Reveal the invitation above the pair.",
+      "end": "Can and drink hold together below the invitation.",
+      "scene": "The last drops reach the ice. The can comes back to rest to the right of the filled glass. Reveal the invitation above the pair. Can and drink hold together below the invitation.",
+      "camera": "Ease out to a steady view of both objects.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "Land on the can touching down. Let the music resolve.",
+      "line": "",
+      "screen": "Sunpeel",
+      "need": "edit",
+      "accept": "Keep the name and invitation clear of the drink.",
+      "retries": 0,
+      "carry": "none",
+      "join": "cut",
+      "bridge": "Return to the same glass at normal speed.",
+      "still": "frame-06",
+      "source": "serve"
+    }
+  ],
+  "mode": "smart",
+  "next": "produce",
+  "handoff": true,
+  "project": "ad815699-7ed5-47c2-984b-a4b69f1ceb42",
+  "sources": {
+    "open": {
+      "asset": "open",
+      "origin": "edited",
+      "sha256": "f63d522fd59ae54957551c38bd32a43511963a26b747b8bf9405972bdeb55cb6"
+    },
+    "fill": {
+      "asset": "fill",
+      "origin": "edited",
+      "sha256": "4968cc55bcc12d931e1436043632eadebd665527ecb2602467fdd3abe611a2c0"
+    },
+    "bubbles": {
+      "asset": "bubbles",
+      "origin": "edited",
+      "sha256": "c4ee3412e77edb7806aa243ab3a4a09f4d3abec073e93cee3d076240dc56e613"
+    },
+    "serve": {
+      "asset": "serve",
+      "origin": "edited",
+      "sha256": "aa5030053b89b80a7b0be05eabdf41aa1672a8c77199991f6d12ce32eb96e968"
+    }
+  },
+  "affected": [
+    "s01",
+    "s02",
+    "s03",
+    "s04",
+    "s05",
+    "s06"
+  ],
+  "check_locked": [],
+  "tasks": {
+    "s01": "visual",
+    "s02": "visual",
+    "s03": "visual",
+    "s04": "visual",
+    "s05": "visual",
+    "s06": "visual"
+  },
+  "samples": {},
+  "hashes": {
+    "frame-01": "e32c1b07cbcfc1fe3e6342d4e26342b0aa4515118bf99d3efbde6ae2c0e5600e",
+    "frame-02": "9fabd88a3c01ada8cf70ad6493b989abdf59cfde0ee3e185f0ef46517698a32c",
+    "frame-03": "2ee44f09d0e174129d90c9032421a42b8184c305bf149ac9fa1ce8370fca9783",
+    "frame-04": "0b51f712c9a2b5387859df6ea1fa99cb8324b6623c3f270c1e98baed60ef36fd",
+    "frame-05": "39d2a755ccc39308eb1f188d43c98bf8d71c1e413c63dba582f1e8b73275b251",
+    "frame-06": "8ae50a6a7a4906e43a003f6e665dcd589a8077cfda5bff1d99fed146cd52ac4d",
+    "frame-s03": "e019745df42f3c9eedf1646ebf6bb5a40eec79ac30cc193ae85fcea35fc9a60d"
+  },
+  "sceneHashes": {
+    "videos/main/index.html": "967a000c7e708285b9cf51c78d6e896371e317ca005fbc68069cc0f25cf30d10"
+  },
+  "number": 2,
+  "approvedAt": "2026-12-20T17:29:14.790Z",
+  "revision": "94ac850c0961d4f7fd257b476bd5db10f93a19a0ccdd48ea82ae1a533058d1a4"
+}

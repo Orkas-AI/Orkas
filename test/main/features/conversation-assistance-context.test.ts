@@ -362,6 +362,35 @@ describe('conversation entry assistance', () => {
       .not.toContain("## This project's open work");
   });
 
+  it('limits report notes and read stamps to the automation and its own final actor in a busy chat', async () => {
+    const chats = await import('../../../src/main/features/chats');
+    const auto = await import('../../../src/main/features/auto_tasks');
+    const { resolveConversationAssistanceForTurn } = await import('../../../src/main/features/conversation_assistance_context');
+    const { createAgentTaskBudget, withAgentTaskBudget } = await import('../../../src/main/util/agent-execution-budget');
+    const created = await auto.createTask('u1', { content: 'Weekly orders', schedule: { type: 'daily', hour: 9, minute: 0 } });
+    if (!created.ok) throw new Error(created.error);
+    const { task } = created;
+    const { conversation_id: cid } = await chats.createConversation('u1', { title: 'Orders', originAutoTaskId: task.id });
+    const note = auto.handoffNotePath('u1', task);
+    fs.mkdirSync(path.dirname(note), { recursive: true });
+    fs.writeFileSync(note, 'Report baseline 412 orders');
+    const run = createAgentTaskBudget('u1', cid);
+    const question = createAgentTaskBudget('u1', cid);
+    await withAgentTaskBudget(run, () => auto.recordRunStart('u1', task.id, cid, new Date().toISOString()));
+    const read = (agentId?: string) => resolveConversationAssistanceForTurn('u1', cid, { agentId });
+    expect((await read()).guidance).not.toContain('## This automation run');
+    for (const actor of [undefined, 'writer']) {
+      const other = await withAgentTaskBudget(question, () => read(actor));
+      expect(other.guidance).not.toContain('## This automation run');
+      expect(other.readSeeds).toBeUndefined();
+      const report = await withAgentTaskBudget(run, () => read(actor));
+      expect(report.guidance).toContain('Report baseline 412 orders');
+      expect(report.readSeeds?.[0].path).toBe(note);
+    }
+    await auto.recordRunTerminal('u1', task.id, cid, 'completed', new Date().toISOString());
+    expect((await withAgentTaskBudget(run, () => read())).guidance).not.toContain('## This automation run');
+  });
+
   it('tells an automation run which run it is, how the run before it ended and what its handoff note holds', async () => {
     const chats = await import('../../../src/main/features/chats');
     const autoTasks = await import('../../../src/main/features/auto_tasks');

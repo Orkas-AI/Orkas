@@ -49,6 +49,14 @@ describe('generation artifact provenance', () => {
     const size = await sharp(path.join(root, 'delivery.jpg')).metadata();
     expect(size).toMatchObject({ width: 128, height: 64, format: 'jpeg' });
   });
+  it('replays default true-color and legacy palette PNG conversions from the same provider', async () => {
+    await processAsset({ output_path: 'default.png' });
+    await processAsset({ output_path: 'legacy.png', quality: 92 });
+    expect((await sharp(path.join(root, 'default.png')).metadata()).isPalette).toBe(false);
+    expect((await sharp(path.join(root, 'legacy.png')).metadata()).isPalette).toBe(true);
+    expect(await verify('default.png')).toBe(true);
+    expect(await verify('legacy.png')).toBe(true);
+  });
   it('does not inherit exemption for crop, stretch, masking or overlay', async () => {
     await sharp({ create: { width: 30, height: 20, channels: 4, background: '#0055ff' } }).png().toFile(path.join(root, 'mark.png'));
     for (const [name, request] of Object.entries({

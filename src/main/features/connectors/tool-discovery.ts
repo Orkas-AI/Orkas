@@ -6,6 +6,7 @@ import { scorePostings, type PostingRow } from '../search/bm25';
 import type { resolveVisibleConnectors } from './tools-adapter';
 import { findCatalogEntry } from './catalog';
 import type { ToolSchema } from './types';
+import { isPublicConnectorDiagnosticCode } from './types';
 const { emptySearchGuidance } = require('../../../../bin/connector-discovery-contract.cjs');
 
 export const MAX_INLINE_DISCOVERY_BYTES = 30_000;
@@ -34,6 +35,8 @@ export interface DiscoveryResult {
     coverage: 'all_visible_actions_in_scope';
   };
   guidance?: string;
+  action_catalog?: keyof typeof EMPTY_ACTION_CATALOG_MESSAGES;
+  last_connector_failure?: { code: string | null };
   tools?: DiscoveredTool[];
   connectors?: { id: string; name: string; tool_count: number }[];
 }
@@ -121,6 +124,32 @@ function fitsFull(rows: { id: string; tool: ToolSchema }[], framingBytes = 256):
   return true;
 }
 
+const EMPTY_ACTION_CATALOG_MESSAGES = {
+  disabled: 'Connector settings disable all actions.',
+  not_loaded: 'The action catalog has not been loaded.',
+  no_visible_actions: 'The connector currently has no visible actions.',
+  unknown: 'The connector has no visible actions and catalog availability is unknown.',
+} as const;
+
+function describeEmptyActionCatalog(instance: Visible[number]['instance']) {
+  const action_catalog: keyof typeof EMPTY_ACTION_CATALOG_MESSAGES =
+    Array.isArray(instance.enabled_subtools) && instance.enabled_subtools.length === 0 ? 'disabled'
+    : instance.tools_cached_at > 0 || instance.tools_cache?.length ? 'no_visible_actions'
+    : instance.tools_cached_at === 0 ? 'not_loaded' : 'unknown';
+  const status = instance.status;
+  // A degraded snapshot records an earlier failure, separate from this local search.
+  // The phase and provider text are not part of the accepted snapshot contract.
+  const lastFailure = status?.kind === 'degraded' ? status : undefined;
+  const recordedCode = lastFailure?.diagnostic_code;
+  const code = isPublicConnectorDiagnosticCode(recordedCode)
+    ? recordedCode : null;
+  return {
+    action_catalog,
+    guidance: EMPTY_ACTION_CATALOG_MESSAGES[action_catalog],
+    ...(lastFailure ? { last_connector_failure: { code } } : {}),
+  };
+}
+
 /** One cache per runtime lifetime, retaining only tokens/postings, never schemas
  * or credentials. Every call supplies a fresh authoritative visibility snapshot. */
 export function createConnectorToolDiscovery() {
@@ -137,13 +166,15 @@ export function createConnectorToolDiscovery() {
         connectors: page.map(({ instance, tools }) => ({ id: instance.id, name: instance.display_name, tool_count: tools.length })) };
     }
     const rows = selected.flatMap(({ instance, tools }) => tools.map(tool => ({ id: instance.id, connectorName: instance.display_name, tool })));
+    const emptyCatalog = params.connector_id && rows.length === 0 ? describeEmptyActionCatalog(selected[0].instance) : undefined;
     if (params.tool_name) {
       const row = rows.find(row => row.tool.name === params.tool_name);
-      if (!row) throw new ConnectorDiscoveryError('E_TOOL_NOT_AVAILABLE', 'action is not available; search or list current actions to choose an exact name');
+      if (!row) throw new ConnectorDiscoveryError('E_TOOL_NOT_AVAILABLE', emptyCatalog?.guidance
+        ?? 'action is not available; search or list current actions to choose an exact name');
       return { mode: 'schema', total: 1, offset: 0, next_offset: null, schemas_included: true, tools: [action(row.id, row.tool, true)] };
     }
     let ranked = rows;
-    if (params.query) {
+    if (params.query && rows.length) {
       const texts = rows.map(row => searchText(row.id, row.connectorName, row.tool));
       const hash = createHash('sha256');
       for (const text of texts) hash.update(String(Buffer.byteLength(text))).update(':').update(text);
@@ -174,9 +205,9 @@ export function createConnectorToolDiscovery() {
         ...(params.connector_id ? { connector_id: params.connector_id } : {}),
         searched_connectors: selected.length, searched_tools: rows.length,
         coverage: 'all_visible_actions_in_scope' as const },
-      ...(ranked.length === 0 ? { guidance: emptySearchGuidance as string } : {}),
     } : {};
-    const framingBytes = 256 + Buffer.byteLength(JSON.stringify(searchEnvelope, null, 2));
+    const emptyFields = emptyCatalog ?? (params.query && ranked.length === 0 ? { guidance: emptySearchGuidance as string } : {});
+    const framingBytes = 256 + Buffer.byteLength(JSON.stringify({ ...searchEnvelope, ...emptyFields }, null, 2));
     const full = allFull || !!params.query && fitsFull(page, framingBytes);
     if (!full) {
       let bytes = framingBytes;
@@ -189,6 +220,6 @@ export function createConnectorToolDiscovery() {
     }
     return { mode: params.query ? 'search' : allFull ? 'full' : 'compact', total: ranked.length,
       offset, next_offset: offset + page.length < ranked.length ? offset + page.length : null,
-      schemas_included: full, ...searchEnvelope, tools: page.map(row => action(row.id, row.tool, full)) };
+      schemas_included: full, ...searchEnvelope, ...emptyFields, tools: page.map(row => action(row.id, row.tool, full)) };
   };
 }

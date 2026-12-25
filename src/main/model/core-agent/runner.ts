@@ -1,5 +1,9 @@
+import type { CurrentUserMessage } from '../client';
+import { canCapture, createScreenCaptureTool } from './screen-capture-tool';
+import { dispatchPlanCompletionText } from '../../features/group_chat/dispatch_planner';
 import type { ScopedTaskBudget } from '../../util/conversation-cost-meter';
-import { providerUserCacheKey } from './provider-cache-scope';
+import { randomUUID } from 'node:crypto';
+import { oneShotCacheProtocol, providerUserCacheKey, withChatCacheKey } from './provider-cache-scope';
 import { modelKeyFailureMessage } from './user-visible-errors';
 /**
  * Runner factory — assembles a fresh `AgentRunner` per chat request.
@@ -31,6 +35,7 @@ import * as path from 'node:path';
 
 import {
   pickChatEntryGroup,
+  isCurrentChatApiKey,
   hasConfiguredModel,
   getConfiguredModelCooldown,
   getConfiguredModelOAuthExpiredMessage,
@@ -74,7 +79,10 @@ import * as conversationTaskBoard from '../../features/group_chat/task_board';
 import * as metacognition from '../../features/metacognition';
 import { appendAgentSkill, listAgentSummaries } from '../../features/agents';
 const log = createLogger('model/runner');
-const REFLECTION_TOOL_NAMES = new Set(['metacognition', 'skill_manage', 'cross_session_memory']);
+import { createExperienceWriter, EXPERIENCE_COMPRESSION_PROMPT } from '../../features/reflection-compression';
+import { PROVIDER_EMPTY_NORMAL_CODE } from './rotating-provider';
+
+const REFLECTION_TOOL_NAMES = new Set(['metacognition', 'skill_manage', 'cross_session_memory', 'chat_history']);
 // The durable Plan implementation remains in core-agent for persisted-session
 // compatibility and controlled evaluation, but Orkas does not currently expose
 // it as a model action. Internal model planning and the evidence-backed
@@ -89,10 +97,12 @@ import { createLibraryTool } from './kb-tools';
 import { createChatHistoryTool } from './chat-history-tools';
 import { createImageGenTool } from './image-gen-tool';
 import { createVideoGenTool } from './video-gen-tool';
+import { VIDEO_STUDIO_TOOL_CONTRACT } from '../../features/video_studio_protocol';
 import { createResearchVerifyTool } from './research-verify-tool';
 import { createGenerateSpeechTool } from './generate-speech-tool';
 import {
   AGENT_DEPENDENCY_TOOL_GROUP_IDS,
+  VIDEO_STUDIO_AGENT_ID,
   getToolCatalogEntry,
   getLoadableToolGroupsSystemPromptBlock,
   isToolVisibleToAgent,
@@ -108,7 +118,11 @@ import {
   agentEvolvedSkillsDir,
   agentPrivateSkillsDir,
   sessionAnalysisInputsDir,
+  userAgentsDir,
   userMarketplaceAgentSkillsDir,
+  userMarketplaceAgentsDir,
+  userMarketplaceSkillsDir,
+  userSkillsDir,
 } from '../../paths';
 import { artifactDirForConversation, conversationLayout, chatAttachmentDirForConversation } from '../../util/project-layout';
 import {
@@ -135,8 +149,8 @@ import {
 } from './external-providers';
 import { customModelWindowRecovery, primeCustomModelWindows } from './custom-model-window';
 import { withTaskBudget } from './task-budget-provider';
-import { createRotatingProvider, type RequestUsageObserver, type RotatingCandidate } from './rotating-provider';
-import { clearCooldown, getCooldown } from './profile-cooldown';
+import { createRotatingProvider, type CreateRotatingProviderConfig, type RequestUsageObserver, type RotatingCandidate } from './rotating-provider';
+import { clearCooldownEntry, getCooldown } from './profile-cooldown';
 import {
   isExternalApiProvider,
   resolveConfiguredPiModel,
@@ -285,6 +299,7 @@ export interface BuildRunnerParams {
    * it from canonical completed dialogue. */
   resumeActiveTurn?: boolean;
   retryLocalCooldown?: boolean;
+  agentModel?: import('../../features/auth').AgentModelTurn;
   /** Conversation id. Used by file-tools to scope read_file / search_file
    *  / process_file_full calls whose path targets the attachment dir of the
    *  current conv. */
@@ -306,11 +321,13 @@ export interface BuildRunnerParams {
   automaticTodoTarget?: import('../../features/project_task_record').AutomaticTodoTarget;
   /** Host-side post-success hook for a user-confirmed custom Connector. */
   onCustomConnectorAdded?: (connectorId: string) => void;
+  /** Host presentation after durable project creation; never auto-navigates. */
+  onProjectCreated?: (projectId: string) => void;
   /** Current real user text, used by tools that must bind an approval action
    * to explicit user intent rather than merely to the existence of a turn. */
   userMessage?: string;
   /** Host-owned approval source, refreshed only after a real user steer is durably applied. */
-  currentUserMessage?: { text: string };
+  currentUserMessage?: CurrentUserMessage;
   /** Image-understanding calls must never fall back to a text-only request. */
   requireImageInput?: boolean;
   /** Current-turn attachment kinds. Tool exposure uses this metadata without
@@ -359,6 +376,9 @@ export interface BuildRunnerParams {
    *  (add/replace/read/search) over "about the user" and these private
    *  projects of the batch. Absent for every other session. */
   reflectionMemoryProjectIds?: readonly string[];
+  reflectionWindows?: readonly import('../../features/reflection-transcript').ReflectionWindow[];
+  onReflectionUnavailable?: () => void;
+  pauseForCompression?: () => () => void;
   /** User-explicit skill refs selected in the composer. These are rendered
    *  even when they live in open/global skill roots that are normally lazy. */
   forceOpenSkillRefs?: readonly SkillSelectionInput[];
@@ -536,24 +556,31 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
   // loading core-agent / scanning skills / opening a session file. Gives
   // a clear user message instead of the Anthropic SDK's "Could not
   // resolve authentication method".
-  const group = await pickChatEntryGroup({ retryLocalCooldown: params.retryLocalCooldown });
+  let skippedAhead: CreateRotatingProviderConfig['skippedAhead'];
+  const group = await pickChatEntryGroup({
+    agentModel: params.agentModel,
+    retryLocalCooldown: params.retryLocalCooldown,
+    onSkippedAhead: (entry) => { skippedAhead ??= { providerId: entry.provider, modelId: entry.model, reason: entry.reason }; },
+  });
   const primary: ChatEntryChoice | undefined = group[0];
+  if (primary?.cooldownProbe) skippedAhead = undefined;
   if (!primary && (params.requireImageInput || !process.env.ANTHROPIC_API_KEY)) {
     const contextWindowMessage = getConfiguredModelContextWindowMessage();
     if (contextWindowMessage) throw new Error(contextWindowMessage);
     const oauthExpiredMessage = getConfiguredModelOAuthExpiredMessage();
-    if (oauthExpiredMessage) throw new Error(oauthExpiredMessage);
+    if (oauthExpiredMessage) throw Object.assign(new Error(oauthExpiredMessage), { code: 'provider_auth' });
     const cooldown = getConfiguredModelCooldown();
     if (cooldown) {
       // Keep the classified cause across the preflight boundary; localized
       // recovery text alone cannot supply diagnostics with a stable reason.
-      const message = cooldown.kind === 'balance' || cooldown.providerWait
+      const message = cooldown.kind === 'balance' || cooldown.kind === 'unavailable' || cooldown.providerWait
         ? t('errors.model_temporarily_unavailable')
         : modelKeyFailureMessage(cooldown.kind) || t('errors.model_temporarily_unavailable');
       const retryAt = cooldown.providerWait ? new Date(cooldown.cooledUntil) : undefined;
       throw Object.assign(
         new Error(retryAt && Number.isFinite(retryAt.valueOf()) ? `${message} (${retryAt.toLocaleTimeString()})` : message),
-        { code: `provider_${cooldown.kind}` },
+        { code: cooldown.kind === 'unavailable' && cooldown.httpStatus
+          ? `provider_http_${cooldown.httpStatus}` : `provider_${cooldown.kind}` },
       );
     }
     if (hasConfiguredModel().configured) {
@@ -705,6 +732,9 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
   // Commander and named Agents can mutate their current project's context.
   // Anonymous workers retain their existing read-only project boundary.
   const isCommander = sessionKind === 'gconv';
+  const reviewOwner = (isCommander || isReflectionSession)
+    ? await import('../../features/users') : undefined;
+  const ownerActive = () => !!reviewOwner?.hasActiveUser() && reviewOwner.getActiveUserId() === uid;
   const isGroupAgent = sessionKind === 'gmember';
   const agentDisplayNameById = new Map<string, string>();
   if (uid) {
@@ -785,6 +815,7 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
       userId: uid,
       cid: params.cid,
       projectId: params.projectId || null,
+      onCreated: params.onProjectCreated,
     }));
   }
 
@@ -841,18 +872,40 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
     && metacognition.isFeatureEnabledForUser(uid)
   ) {
     const metaHandler: MetacognitionToolHandler = {
-      write: (content) => metacognition.writeExperienceForUser(uid, agentId, content),
+      write: createExperienceWriter(uid, agentId, async (draft, signal) => {
+        // The same one-shot cache scope as dispatch planning, with no
+        // transcript, tool definitions, task identity or generation retries.
+        if (!primary) throw new Error('No configured compression model');
+        const provider = await buildRotatingProvider(mod, primary.provider, [primary],
+          undefined, undefined, undefined, undefined, uid, ONE_SHOT_OPTIONS);
+        const reply = await provider.complete({
+          model: primary.model, systemPrompt: EXPERIENCE_COMPRESSION_PROMPT,
+          messages: [{ role: 'user', content: [{ type: 'text', text: draft }] }],
+          tools: [], reasoning: 'off', signal,
+          requestMetadata: { outputLimitSource: 'provider_default' },
+        }).catch((error: unknown) => {
+          if ((error as { code?: string } | null)?.code === PROVIDER_EMPTY_NORMAL_CODE) return undefined;
+          throw error;
+        });
+        if (!reply) return {};
+        const complete = reply.stopReason === 'end_turn' && !reply.content.some(block => block.type === 'tool_use');
+        return { text: complete ? mod.selectFinalAssistantText(reply.content) : undefined };
+      }, params.pauseForCompression),
     };
     const { createMetacognitionTool } = await import('../../../core-agent/src/tools/metacognition-tool');
     injectedTools.push(createMetacognitionTool(metaHandler, metacognition.EXPERIENCE_CHAR_LIMIT));
 
-    // Commander's reflection also sorts lessons into memory: "about the user"
-    // and the private projects of this batch, adding and updating only. A
-    // shared project is not written until entries carry authorship (recall
-    // plan W16); the host checks again at write time.
-    if (isReflectionSession && !agentId && params.reflectionMemoryProjectIds) {
+    // Only Commander's review may edit memory, and only in its live local projects.
+    if (isReflectionSession && params.reflectionMemoryProjectIds) {
+      const windows = params.reflectionWindows ?? [];
+      const owner = agentId || metacognition.DEFAULT_AGENT_ID;
+      if (params.reflectionWindows) {
+        injectedTools.push(createChatHistoryTool({ userId: uid,
+          reflection: { agentId: owner, windows, unavailable: params.onReflectionUnavailable } }));
+      }
       const allowed = new Set(params.reflectionMemoryProjectIds);
       const scopeFor = (tier: 'project' | 'user', projectId?: string): MemoryScope | null => {
+        if (!ownerActive()) return null;
         if (tier === 'user') return 'user';
         return projectId && allowed.has(projectId) ? { project: projectId } : null;
       };
@@ -862,11 +915,11 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
       const reflectionMemory: MemoryToolHandler = {
         add: async (tier, content, signal, projectId) => {
           const scope = scopeFor(tier, projectId);
-          return scope ? toolWriteReceipt(await addMemoryEntry(uid, scope, content, { ...reflectionWrite, signal })) : refused;
+          return !agentId && scope ? toolWriteReceipt(await addMemoryEntry(uid, scope, content, { ...reflectionWrite, signal })) : refused;
         },
         replace: async (tier, selector, content, signal, projectId) => {
           const scope = scopeFor(tier, projectId);
-          return scope ? toolWriteReceipt(await replaceMemoryEntry(uid, scope, selector, content, { ...reflectionWrite, signal })) : refused;
+          return !agentId && scope ? toolWriteReceipt(await replaceMemoryEntry(uid, scope, selector, content, { ...reflectionWrite, signal })) : refused;
         },
         read: (tier, id, projectId) => {
           const scope = scopeFor(tier, projectId);
@@ -877,11 +930,40 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
           return scope ? toolSearchReceipt(uid, scope, query) : refused;
         },
         remove: () => unavailable,
-        batch: () => unavailable,
-        list: () => unavailable,
+        batch: async (tier, revision, operations, signal, projectId) => {
+          const scope = scopeFor(tier, projectId);
+          return !agentId && scope
+            ? toolWriteReceipt(await batchMemoryEntries(uid, scope, revision, operations, { ...reflectionWrite, signal }))
+            : refused;
+        },
+        list: (tier, projectId) => {
+          const scope = scopeFor(tier, projectId);
+          return !agentId && scope ? toolListReceipt(uid, scope) : refused;
+        },
       };
       const { createCrossSessionMemoryTool } = await import('../../../core-agent/src/tools/memory-tool');
-      injectedTools.push(createCrossSessionMemoryTool(reflectionMemory, { reflectionProjectIds: [...allowed] }));
+      const memory = createCrossSessionMemoryTool(reflectionMemory, {
+        reflectionProjectIds: [...allowed], globalTiersReadOnly: !!agentId, projectTierReadOnly: !!agentId,
+      });
+      injectedTools.push({ ...memory, async execute(input, ctx) {
+        const denied = { isError: true, content: 'Memory unavailable for this review.' };
+        if (!ownerActive() || !metacognition.isFeatureEnabledForUser(uid) || ctx.signal?.aborted) return denied;
+        if (typeof input.project_id === 'string' && allowed.has(input.project_id)) {
+          const window = windows.find(w => w.projectId === input.project_id);
+          try {
+            const { reflectionWindowVisible } = await import('../../features/reflection-transcript');
+            if (!window || !await reflectionWindowVisible(uid, owner, window)) {
+              params.onReflectionUnavailable?.();
+              return denied;
+            }
+          } catch { params.onReflectionUnavailable?.(); return denied; }
+        }
+        try { return await memory.execute(input, ctx); }
+        catch {
+          params.onReflectionUnavailable?.();
+          return { isError: true, content: 'Memory temporarily unavailable.' };
+        }
+      } });
     }
   }
 
@@ -892,7 +974,7 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
   const runtimeSkillReadRoots = Array.from(new Set(
     Array.from(skillRuntimeBindings.values(), (binding) => path.resolve(binding.root)),
   ));
-  const agentPrivateSkillReadRoots = uid && agentId
+  const agentPrivateSkillReadRoots = uid && agentId && agentId.toLowerCase() !== metacognition.DEFAULT_AGENT_ID
     ? [
       userMarketplaceAgentSkillsDir(uid, agentId),
       agentPrivateSkillsDir(uid, agentId),
@@ -970,6 +1052,10 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
         ...(fileReadOnlyExtraRoots.length || toolResultsDir
           ? { readOnlyExtraRoots: [...fileReadOnlyExtraRoots, ...(toolResultsDir ? [toolResultsDir] : [])] }
           : {}),
+        ...(isCommander ? { explicitSearchRoots: new Set([
+          userAgentsDir(uid), userMarketplaceAgentsDir(uid), userSkillsDir(uid), userMarketplaceSkillsDir(uid),
+          ...agentPrivateSkillReadRoots, ...runtimeSkillReadRoots, toolResultsDir,
+        ].map(root => path.resolve(root))) } : {}),
         ...(params.runtimeReadOnlyRoots ? { runtimeReadOnlyRoots: params.runtimeReadOnlyRoots } : {}),
         // Keep the shared map identity even when it starts empty: trusted
         // rich-steer selection may bind an additional Skill later this run.
@@ -1032,9 +1118,12 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
   // local-tools (writing image bytes is the same blast radius as write_file).
   // Skipped when uid is unknown — generators need the
   // workspace + attachment scope to validate paths.
+  const requireCanvas = VIDEO_STUDIO_TOOL_CONTRACT >= 4 && agentId === VIDEO_STUDIO_AGENT_ID && !!params.cid
+    && !(await import('../../paths')).appConversationOwner(params.cid);
   const imageGenTools: AgentTool[] = uid
     ? [createImageGenTool({
         userId: uid,
+        ...(requireCanvas ? { requireCanvas: true } : {}),
         ...(params.cid ? { cid: params.cid } : {}),
         ...(params.conversationTitle ? { conversationTitle: params.conversationTitle } : {}),
         ...(params.conversationTitleUpdatedAt ? { conversationTitleUpdatedAt: params.conversationTitleUpdatedAt } : {}),
@@ -1049,6 +1138,7 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
   const videoGenTools: AgentTool[] = uid
     ? [createVideoGenTool({
         userId: uid,
+        ...(requireCanvas ? { requireCanvas: true } : {}),
         ...(params.cid ? { cid: params.cid } : {}),
         ...(params.conversationTitle ? { conversationTitle: params.conversationTitle } : {}),
         ...(params.conversationTitleUpdatedAt ? { conversationTitleUpdatedAt: params.conversationTitleUpdatedAt } : {}),
@@ -1063,6 +1153,7 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
   const speechGenTools: AgentTool[] = uid
     ? [createGenerateSpeechTool({
         userId: uid,
+        ...(requireCanvas ? { requireCanvas: true } : {}),
         ...(params.cid ? { cid: params.cid } : {}),
         ...(params.conversationTitle ? { conversationTitle: params.conversationTitle } : {}),
         ...(params.conversationTitleUpdatedAt ? { conversationTitleUpdatedAt: params.conversationTitleUpdatedAt } : {}),
@@ -1078,10 +1169,44 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
   // Owner-only native Studio runtimes are large implementation modules. Do
   // not import or construct them for Commander or unrelated Agents merely to
   // discard them at the owner gate below.
+  let studioReviewer = primary;
   const videoStudioTools: AgentTool[] = [];
   if (uid && isToolVisibleToAgent('video_studio', agentId)) {
     const studioOpts = {
       userId: uid,
+      // Use only the candidate that wrote this tool call. A review has no Agent
+      // session, conversation history, planning notes, tools or fallback model.
+      reviewStudio: async (packet: import('./video-studio-tool').StudioReview, signal: AbortSignal, systemPrompt: string) => {
+        const { getActiveUserId } = await import('../../features/users');
+        const choice = studioReviewer;
+        if (!choice || signal.aborted || getActiveUserId() !== uid) throw new Error('review unavailable');
+        const { sources, ...subject } = packet;
+        const images = sources.filter(s => s.image).length;
+        if (images) {
+          const model = isExternalApiProvider(choice.provider)
+            ? buildExternalProviderModel(choice.provider, choice.model, choice.customConfig)
+            : resolveConfiguredPiModel(mod, choice.provider, choice.model)?.model;
+          if (images > modelInputImageLimit(choice.provider, choice.model, model)) throw new Error('review image limit');
+        }
+        const reviewer = await buildRotatingProvider(mod, choice.provider, [choice], undefined, undefined, undefined,
+          undefined, uid, ONE_SHOT_OPTIONS, undefined, params.cid, images > 0, undefined, params.onRequestUsage);
+        const content: Message['content'] = [];
+        if ('brief' in subject) content.push({ type: 'text', text: JSON.stringify(subject) });
+        for (const [index, source] of sources.entries()) {
+          content.push({ type: 'text', text: 'brief' in subject ? source.text
+            : JSON.stringify({ source: index + 1, text: source.text, framesFollow: !!source.image }) });
+          if (source.image) content.push({ type: 'image', ...source.image });
+        }
+        if ('script' in subject) content.push({ type: 'text', text: JSON.stringify(subject) });
+        if (signal.aborted || getActiveUserId() !== uid) throw new Error('review cancelled');
+        const response = await reviewer.complete({
+          model: choice.model, systemPrompt, messages: [{ role: 'user', content }], tools: [], maxTokens: 4096,
+          signal,
+        });
+        if (signal.aborted || getActiveUserId() !== uid || response.stopReason !== 'end_turn'
+          || response.content.some(part => part.type === 'tool_use')) throw new Error('review incomplete');
+        return mod.selectFinalAssistantText(response.content) ?? '';
+      },
       ...(params.cid ? { cid: params.cid } : {}),
       ...(params.turnId ? { turnId: params.turnId } : {}),
       ...(params.userMessage ? { userMessage: params.userMessage } : {}),
@@ -1234,6 +1359,14 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
     }))
     : undefined;
 
+  const captureOpts = {
+    userId: uid, cid: params.cid, kind: sessionKind, agentId,
+    turnSignal: params.persistenceSignal, onFileWritten: params.onFileWritten,
+    onRecordingObserved: params.onShellFileObserved,
+  };
+  const captureTool = canCapture(captureOpts) ? createScreenCaptureTool(captureOpts) : undefined;
+  if (captureTool) injectedTools.push(captureTool);
+
   // Merge injected tools with extra tools from caller
   const allTools = [
     ...(publicMetadataWebFetch ? [publicMetadataWebFetch] : []),
@@ -1267,10 +1400,15 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
     ? createProgrammaticToolPolicy({ ...(uid ? { userId: uid } : {}) })
     : undefined;
   const visibleTools = allTools.filter((tool) => (
-    isToolVisibleToAgent(tool.name, agentId)
+    (tool.name !== 'screen_capture' || tool === captureTool)
+    && isToolVisibleToAgent(tool.name, agentId)
     && (isModelToolName(tool.name) || programmaticToolPolicy?.isEligible(tool.name))
   ));
-  const evolutionToolNames = agentId && earlyUid ? ['skill_manage'] : [];
+  const commanderSkills = !agentId && (isCommander || (isReflectionSession
+    && params.reflectionMemoryProjectIds !== undefined && !!uid && metacognition.isFeatureEnabledForUser(uid)));
+  const skillOwner = commanderSkills ? metacognition.DEFAULT_AGENT_ID
+    : agentId.toLowerCase() === metacognition.DEFAULT_AGENT_ID ? '' : agentId;
+  const evolutionToolNames = skillOwner && earlyUid ? ['skill_manage'] : [];
   const isNamedAgentRuntime = sessionKind === 'gmember';
   const dynamicToolLoading = isCommander || isNamedAgentRuntime;
   const dynamicLoadPolicy = isNamedAgentRuntime
@@ -1285,7 +1423,7 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
     ...(programmaticToolPolicy ? ['run_program'] : []),
   ]));
   // Reflection is a fixed utility surface. Its independent prompt never uses
-  // ordinary Host Skills or general task tools: named Agents may update their
+  // ordinary Host Skills or general task tools. Both actors may update their
   // learned Skill store, while every reflection may update metacognition.
   // Restrict the controller's available set itself so host-managed groups and
   // the global legacy rollback cannot accidentally widen this actor.
@@ -1366,6 +1504,9 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
     : { kind: undefined, guidance: '' };
   const toolSurface = createToolSurfaceController({
     availableToolNames: surfaceAvailableToolNames,
+    ...(isNamedAgentRuntime && !connectorBlock && connectorSurface.promptBlock
+      ? { contextByGroup: { connectors: connectorSurface.promptBlock } }
+      : {}),
     dynamicLoadableToolNames: isReflectionSession
       ? surfaceAvailableToolNames
       : dynamicLoadableToolNames,
@@ -1378,6 +1519,7 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
       ? surfaceAvailableToolNames
       : [
           'read_files',
+          ...(isCommander ? ['write_file'] : []),
           'tool_result',
           ...(conversationAssistance.kind === 'app_creation' ? ['create_artifact'] : []),
           ...(programmaticToolPolicy ? ['run_program'] : []),
@@ -1416,11 +1558,7 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
     }
   }
   if (toolSurface.mode === 'scoped' && toolSurface.dynamicLoading) {
-    visibleTools.push(createToolLoadTool(toolSurface, {
-      ...(isNamedAgentRuntime && !connectorBlock && connectorSurface.promptBlock
-        ? { contextByGroup: { connectors: connectorSurface.promptBlock } }
-        : {}),
-    }));
+    visibleTools.push(createToolLoadTool(toolSurface));
   }
   const runtimeGrantableToolNames = new Set(
     params.richSteerEnabled ? toolNamesForGroups(['connectors']) : [],
@@ -1585,18 +1723,8 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
   ]
     .filter((b) => b && b.trim())
     .join('\n\n');
-  // Evolution (the self-evolving skill store) is per-agent: when an
-  // agentId is present we write into that agent's private directory
-  // `<uid>/cloud/agents/<aid>/skills/`. The core default conversation
-  // (no agentId) has evolution disabled — the commander shouldn't be
-  // auto-producing skills; user-authored skills go through the
-  // System A path in the user UI.
-  // When the evolution stanza is not passed, core-agent defaults to
-  // enabled=true + skillsDir="skills" relative to cwd, which would
-  // dump into `PC/skills/` (see the fix point in
-  // docs/plans/agent-as-directory.md).
-  const evolutionConfig = (agentId && earlyUid)
-    ? { enabled: true, skillsDir: agentEvolvedSkillsDir(earlyUid, agentId) }
+  const evolutionConfig = (skillOwner && earlyUid)
+    ? { enabled: true, skillsDir: agentEvolvedSkillsDir(earlyUid, skillOwner) }
     : { enabled: false };
 
   // Fill the model catalog with each model's REAL context window (+ max output
@@ -1666,6 +1794,8 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
     // when there's only one candidate, the wrapper is cheap (just one
     // pass-through) and keeps the code path uniform.
     const onCandidateChosen = (info: { profileId: string; providerId: string; modelId: string }) => {
+      if (videoStudioTools.length) studioReviewer = group.find(choice => choice.profileId === info.profileId
+        && choice.provider === info.providerId && choice.model === info.modelId);
       params.onCandidateChosen?.(info);
     };
     const rotating = await buildRotatingProvider(
@@ -1677,7 +1807,7 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
       params.onCandidatesObserved,
       params.providerFirstEventTimeoutMs,
       uid || undefined,
-      undefined,
+      isReflectionSession ? { reflectionSessionId: randomUUID() } : undefined,
       {
         conversationId: params.cid,
         turnId: params.turnId,
@@ -1686,6 +1816,7 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
       params.requireImageInput,
       params.onRequestFailure,
       params.onRequestUsage,
+      skippedAhead,
     );
     // Inject the rotating provider into BOTH the factory slot AND the
     // pre-built instance cache. ProviderRegistry.get() short-circuits on
@@ -1764,7 +1895,13 @@ export async function buildRunner(params: BuildRunnerParams): Promise<{
         } : {}),
       },
     } : {}),
-    ...(params.skillList !== undefined ? { skillAllowlist: params.skillList } : {}),
+    ...(commanderSkills && earlyUid ? {
+      skillStore: new mod.SkillStore(config.evolution.skillsDir, config.evolution, {
+        access: isCommander ? 'read' : 'maintain',
+        active: () => ownerActive() && uid === earlyUid && (isCommander || metacognition.isFeatureEnabledForUser(earlyUid)),
+        disabled: () => readDisabledSets(earlyUid).skills,
+      }),
+    } : params.skillList !== undefined ? { skillAllowlist: params.skillList } : {}),
     ...(onSkillCreated ? { onSkillCreated } : {}),
     ...(onLearnedSkillAdvertised ? { onLearnedSkillAdvertised } : {}),
   });
@@ -1870,17 +2007,18 @@ async function buildExternalProvider(
   usageContext?: OrkasApiUsageContext,
   userCacheKey?: string,
   contextWindow?: number,
+  oneShotCache = false,
 ): Promise<LLMProvider> {
   const { provider: providerId, apiKey, model: modelId } = choice;
   switch (providerId) {
     case 'orkas-api':
       return await createOrkasApiProvider({ apiKey, modelId, usageContext, userCacheKey });
     case 'moonshot':
-      return await createMoonshotProvider({ apiKey, modelId, userCacheKey });
+      return await createMoonshotProvider({ apiKey, modelId, userCacheKey, oneShotCache });
     case 'deepseek':
       return await createDeepSeekProvider({ apiKey, modelId, userCacheKey, thinkingLevel: choice.thinkingLevel });
     case 'doubao':
-      return await createDoubaoProvider({ apiKey, modelId, userCacheKey });
+      return await createDoubaoProvider({ apiKey, modelId, userCacheKey, oneShotCache });
     case 'custom':
       if (!choice.customConfig) throw new Error('custom model configuration is incomplete');
       return await createCustomOpenAICompatibleProvider({
@@ -1925,14 +2063,19 @@ async function buildRotatingProvider(
   onCandidatesObserved?: (info: { candidateCount: number; availableCandidateCount: number }) => void,
   firstEventTimeoutMs?: number,
   userId?: string,
-  retryLimits?: { networkRetryAttempts: number; normalEmptyRetryAttempts: number },
+  rotationOptions?: Pick<CreateRotatingProviderConfig, 'networkRetryAttempts' | 'normalEmptyRetryAttempts' | 'reflectionSessionId'>
+    & { oneShotCache?: boolean },
   usageContext?: OrkasApiUsageContext,
   cid?: string,
   requireImageInput = false,
   onRequestFailure?: (failure: ProviderRequestFailure) => void,
   onRequestUsage?: RequestUsageObserver,
+  skippedAhead?: CreateRotatingProviderConfig['skippedAhead'],
 ): Promise<LLMProvider> {
   const userCacheKey = providerUserCacheKey(userId);
+  const { oneShotCache, ...retryLimits } = rotationOptions ?? {};
+  // A renewal belongs to this profile within this runner, including its sibling models.
+  const renewedOAuthKeys = new Map<string, string>();
   const candidates: RotatingCandidate[] = group.map((choice) => {
     const candProviderId = choice.provider;
     const candModelId = choice.model;
@@ -1943,6 +2086,7 @@ async function buildRotatingProvider(
     const candidateModel = isExternal
       ? buildExternalProviderModel(candProviderId, candModelId, choice.customConfig)
       : resolvedModel?.model;
+    const cacheProtocol = oneShotCache && userCacheKey ? oneShotCacheProtocol(candidateModel) : undefined;
     const candidateMaxTokens = candidateModel?.maxTokens;
     const customWindow = candProviderId === 'custom' && choice.customConfig
       ? customModelWindowRecovery({ userId, profileId: choice.profileId, modelId: candModelId,
@@ -1954,11 +2098,14 @@ async function buildRotatingProvider(
     const originalImageDetail = candProviderId === 'openai' && candidateModel?.api === 'openai-responses'
       && /^https:\/\/api\.openai\.com\/v1\/?$/.test(candidateModel.baseUrl)
       && /^(gpt-5\.6-(sol|terra|luna)|gpt-6-astra)$/.test(candidateModel.id);
-    let currentApiKey = choice.apiKey;
+    const currentApiKey = () => renewedOAuthKeys.get(choice.profileId) ?? choice.apiKey;
     return {
+      ...(cacheProtocol ? { oneShotRequestId: randomUUID() } : {}),
       profileId: choice.profileId,
       cooldownId: choice.profileId,
       ...(choice.cooldownProbe ? { cooldownProbe: true } : {}),
+      onModelNotFound: choice.onModelNotFound,
+      isCurrentApiKey: choice.apiKeyRevision === undefined ? undefined : () => isCurrentChatApiKey(userId, choice),
       providerId: candProviderId,
       modelId: candModelId,
       ...(choice.thinkingLevel ? { thinkingLevel: choice.thinkingLevel } : {}),
@@ -1976,15 +2123,15 @@ async function buildRotatingProvider(
         ? { maxTokens: Math.trunc(candidateMaxTokens) }
         : {}),
       ...(choice.refreshApiKey ? { refreshCredential: async () => {
-        const refreshed = await choice.refreshApiKey!(currentApiKey);
+        const refreshed = await choice.refreshApiKey!(currentApiKey());
         if (!refreshed) return false;
-        currentApiKey = refreshed;
+        renewedOAuthKeys.set(choice.profileId, refreshed);
         return true;
       } } : {}),
       build: async (observeUsage) => {
         if (isExternal) {
-          return withTaskBudget(await buildExternalProvider({ ...choice, apiKey: currentApiKey }, usageContext, userCacheKey,
-            customWindow?.window ?? candidateModel?.contextWindow), cid, observeUsage);
+          return withTaskBudget(await buildExternalProvider({ ...choice, apiKey: currentApiKey() }, usageContext, userCacheKey,
+            customWindow?.window ?? candidateModel?.contextWindow, cacheProtocol === 'chat'), cid, observeUsage);
         }
         if (resolvedModel?.isConfiguredFallback) {
           log.info('using configured model fallback', {
@@ -1994,10 +2141,12 @@ async function buildRotatingProvider(
             templateModel: resolvedModel.templateModelId,
           });
         }
+        const customModel = cacheProtocol === 'chat' && resolvedModel ? withChatCacheKey(resolvedModel.model)
+          : resolvedModel?.needsCustomModel ? resolvedModel.model : undefined;
         return withTaskBudget(mod.createPiProvider({
           provider: candProviderId,
-          ...(resolvedModel?.needsCustomModel ? { customModel: resolvedModel.model } : { model: candModelId }),
-          apiKey: currentApiKey,
+          ...(customModel ? { customModel } : { model: candModelId }),
+          apiKey: currentApiKey(),
           userCacheKey,
           onPayload: omitReservedOutputLimitForProvider(
             candProviderId,
@@ -2014,6 +2163,7 @@ async function buildRotatingProvider(
     candidates,
     requireImageInput,
     ...retryLimits,
+    ...(skippedAhead ? { skippedAhead } : {}),
     ...(onRequestUsage ? { onRequestUsage } : {}),
     ...(process.env.ORKAS_MODEL_EVAL_PINNED_ROUTE === '1'
       && providerId === 'custom'
@@ -2029,7 +2179,8 @@ async function buildRotatingProvider(
       : {}),
     onSuccess: (profileId, candidate) => {
       const id = candidate.cooldownId || profileId;
-      if (!getCooldown(id)?.providerWait) clearCooldown(id);
+      const cooldown = getCooldown(id);
+      if (cooldown && !cooldown.providerWait && candidate.isCurrentApiKey?.() !== false) clearCooldownEntry(id);
     },
     ...(onCandidateChosen ? { onCandidateChosen } : {}),
     ...(onCandidatesObserved ? { onCandidatesObserved } : {}),
@@ -2037,6 +2188,8 @@ async function buildRotatingProvider(
     ...(Number.isFinite(firstEventTimeoutMs) ? { firstEventTimeoutMs } : {}),
   });
 }
+
+const ONE_SHOT_OPTIONS = { networkRetryAttempts: 0, normalEmptyRetryAttempts: 0, oneShotCache: true } as const;
 
 /** Pure app inference: reuse provider construction, with one configured candidate
  * and no automatic generation retries. No Agent session or prompt assembly. */
@@ -2058,7 +2211,7 @@ export async function generateWebAppText(
   const mod = await ca();
   const primary = group[0];
   const provider = await buildRotatingProvider(mod, primary.provider, group, undefined, undefined, undefined,
-    undefined, uid, { networkRetryAttempts: 0, normalEmptyRetryAttempts: 0 });
+    undefined, uid, ONE_SHOT_OPTIONS);
   check();
   let text = '';
   let stopReason = '';
@@ -2121,8 +2274,8 @@ export async function completeConnectorActivity(uid: string, systemPrompt: strin
   if (result.stopReason !== 'end_turn' || result.content.some(part => part.type === 'tool_use')) {
     throw new Error('activity_model_incomplete');
   }
-  const output = result.content.flatMap(part => part.type === 'text' ? [part.text] : []).join('');
-  if (!output.trim()) throw new Error('activity_model_incomplete');
+  const output = coreAgent.selectFinalAssistantText(result.content);
+  if (!output?.trim()) throw new Error('activity_model_incomplete');
   return output;
 }
 
@@ -2150,7 +2303,7 @@ export async function completeSkillCreationCorrection(input: {
   const primary = group[0];
   const provider = await buildRotatingProvider(mod, primary.provider, group,
     undefined, undefined, undefined, 45_000, input.userId,
-    { networkRetryAttempts: 0, normalEmptyRetryAttempts: 0 }, undefined, input.cid);
+    ONE_SHOT_OPTIONS, undefined, input.cid);
   check();
   const result = await provider.complete({
     model: primary.model,
@@ -2200,7 +2353,7 @@ export async function completeDispatchPlan(input: {
   const primary = group[0];
   const provider = await buildRotatingProvider(mod, primary.provider, group,
     undefined, undefined, undefined, undefined, input.userId,
-    { networkRetryAttempts: 0, normalEmptyRetryAttempts: 0 }, undefined, input.cid);
+    ONE_SHOT_OPTIONS, undefined, input.cid);
   check();
   const result = await provider.complete({
     model: primary.model,
@@ -2211,10 +2364,7 @@ export async function completeDispatchPlan(input: {
     } },
   });
   check();
-  if (result.stopReason !== 'end_turn' || result.content.some(part => part.type !== 'text')) {
-    throw Object.assign(new Error('Dispatch planning incomplete'), { code: 'dispatch_output_incomplete' });
-  }
-  return result.content.map(part => (part as { text: string }).text).join('').trim();
+  return dispatchPlanCompletionText(result);
 }
 
 /** Check if metacognition feature is enabled.

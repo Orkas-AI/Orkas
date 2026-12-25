@@ -43,7 +43,7 @@ for (const language of ['zh', 'en']) {
     await expect(card.locator('.todo-card-meta .project-todo-assign')).toBeVisible();
     await expect(card.locator('.todo-card-actions [data-action="todo-run"]')).toBeVisible();
     const statusControl = card.locator('[data-action="todo-status"]');
-    await expect(top.locator('[data-action="todo-status"]')).toHaveText(language === 'zh' ? '移动' : 'Move');
+    await expect(top.locator('[data-action="todo-status"]')).toHaveText(language === 'zh' ? '状态' : 'Status');
     const placement = await card.evaluate(element => {
       const status = element.querySelector('[data-action="todo-status"]')!.getBoundingClientRect();
       const title = element.querySelector('.project-todo-title')!.getBoundingClientRect();

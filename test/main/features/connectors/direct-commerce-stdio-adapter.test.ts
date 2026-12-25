@@ -153,6 +153,8 @@ describe('direct commerce stdio adapter', () => {
     });
     const dir = path.dirname(env.ORKAS_LOCAL_API_CREDENTIAL_FILE!);
     const started = path.join(dir, 'token-started');
+    const releaseToken = path.join(dir, 'release-token');
+    const tokenAnswered = path.join(dir, 'token-answered');
     const mutation = path.join(dir, 'mutation');
     const preload = path.join(dir, 'fetch-fixture.cjs');
     const scopes = [
@@ -168,9 +170,17 @@ describe('direct commerce stdio adapter', () => {
       "const fs = require('node:fs');",
       'global.fetch = async (url) => {',
       "  if (String(url).endsWith('/admin/oauth/access_token')) {",
+      mode === 'disconnect'
+        ? "    const disconnected = new Promise(resolve => process.stdin.once('end', resolve));"
+        : '',
       `    fs.writeFileSync(${JSON.stringify(started)}, 'started');`,
-      '    await new Promise(resolve => setTimeout(resolve, 350));',
-      `    return { ok: true, status: 200, text: async () => JSON.stringify({ access_token: 'fixture-token', scope: ${JSON.stringify(scopes)} }) };`,
+      mode === 'disconnect'
+        ? '    await disconnected;'
+        : `    while (!fs.existsSync(${JSON.stringify(releaseToken)})) await new Promise(resolve => setTimeout(resolve, 10).unref());`,
+      '    return { ok: true, status: 200, text: async () => {',
+      `      setImmediate(() => fs.writeFileSync(${JSON.stringify(tokenAnswered)}, 'answered'));`,
+      `      return JSON.stringify({ access_token: 'fixture-token', scope: ${JSON.stringify(scopes)} });`,
+      '    } };',
       '  }',
       "  if (!String(url).endsWith('/graphql.json')) throw new Error('unexpected fixture URL');",
       `  fs.writeFileSync(${JSON.stringify(mutation)}, 'write');`,
@@ -190,16 +200,23 @@ describe('direct commerce stdio adapter', () => {
       const pending = client.callTool({ name: 'execute_write', arguments: {
         action: 'products.create', parameters: { input: { title: 'fixture' } },
       } }, undefined, { signal: controller.signal }).catch((error) => error);
-      await vi.waitFor(() => expect(fs.existsSync(started)).toBe(true));
-      if (mode === 'cancel') controller.abort();
-      else if (mode === 'disconnect') await client.close();
+      await vi.waitFor(() => expect(fs.existsSync(started)).toBe(true), { timeout: 5_000 });
+      if (mode === 'cancel') {
+        controller.abort();
+        // The ping follows the cancellation on the same stdio stream.
+        await client.ping();
+      } else if (mode === 'disconnect') {
+        await client.close();
+      }
+      if (mode !== 'disconnect') fs.writeFileSync(releaseToken, 'release');
       const result = await pending;
       if (mode === 'continue') {
         expect(result).not.toBeInstanceOf(Error);
         expect(result.isError).not.toBe(true);
       } else {
-        await new Promise(resolve => setTimeout(resolve, 550));
+        expect(result).toBeInstanceOf(Error);
       }
+      await vi.waitFor(() => expect(fs.existsSync(tokenAnswered)).toBe(true), { timeout: 5_000 });
       expect(fs.existsSync(mutation)).toBe(mode === 'continue');
     } finally {
       await client.close();

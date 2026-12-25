@@ -29,8 +29,20 @@ it('keeps an explicit deliverable bound to the request and rejects a text-only m
  await service.call(scope(),'tasks.start',{...input,deliverable:'video'});
  await expect(service.call(scope(),'tasks.start',{...input,deliverable:'image'})).rejects.toMatchObject({code:'E_CONFLICT'});
  await service.settle(scope(),input.requestId);
- expect(await service.call(scope(),'tasks.get',{requestId:input.requestId})).toMatchObject({status:'failed',error:{code:'E_OUTPUT_MISSING'}});
+ expect(await service.call(scope(),'tasks.get',{requestId:input.requestId})).toMatchObject({status:'failed',text:'Draft result',replyText:'Draft result',error:{code:'E_OUTPUT_MISSING'}});
  expect(deps.send).toHaveBeenCalledOnce();expect(deps.cleanup).toHaveBeenCalledOnce();
+});
+it('reopens a bounded failed receipt without losing the full reply or altering the legacy text',async()=>{
+ const replyText='\u0000'.repeat(40_000),text=replyText;
+ const error={code:'E_TASK',message:'Service unavailable.'};
+ deps.inspect.mockResolvedValue({status:'failed',text,replyText,files:[],error});
+ deps.archive=vi.fn(async(_u:any,_c:any,result:any)=>result);deps.cleanup=vi.fn();
+ await service.call(scope(),'tasks.start',input);
+ await service.settle(scope(),input.requestId);
+ const {AppTaskService}=await import('../../../src/main/features/web_apps/tasks');
+ const reopened=new AppTaskService(deps);
+ expect(await reopened.call(scope(),'tasks.get',{requestId:input.requestId})).toMatchObject({status:'failed',text,replyText,error,saved:true});
+ expect(deps.inspect).toHaveBeenCalledOnce();expect(deps.cleanup).toHaveBeenCalledOnce();
 });
 it('rejects interactive waits only for newly admitted one-shot tasks and waits for cancellation to settle before cleanup',async()=>{
  deps.inspect.mockResolvedValue({status:'waiting_input',text:'Choose a style',files:[]});

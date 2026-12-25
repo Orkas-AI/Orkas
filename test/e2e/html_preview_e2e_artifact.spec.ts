@@ -38,6 +38,7 @@ test('a program creates one visible app then previews its returned ID with two l
         desktop: { width: 1280, height: 720 }, mobile: { width: 360, height: 780 } });
       if (!preview.ok) throw Error(preview.content);
       const evidence = JSON.parse(preview.content);
+      if (evidence.artifact_id !== id || evidence.artifact_revision !== 1) throw Error('Unexpected preview revision');
       if (evidence.viewports[0].width !== 1280 || evidence.viewports[0].height !== 720
         || evidence.viewports[1].width !== 360 || evidence.viewports[1].height !== 780) throw Error('Requested viewport changed');
       if (evidence.interactions.artifactMessagesObserved < 1 || evidence.interactions.stateChangesObserved < 1) throw Error('Bridge interaction not observed');
@@ -177,7 +178,7 @@ test('creates an app and previews its ID with a working host bridge and no works
   expect(result.createdContent).toContain(missingFocus);
   expect(result.preview.isError, result.preview.content).toBeUndefined();
   const evidence = JSON.parse(result.preview.content);
-  expect(evidence).toMatchObject({ ok: true, artifact_id: result.artifactId, blockedResourceCount: 0 });
+  expect(evidence).toMatchObject({ ok: true, artifact_id: result.artifactId, artifact_revision: 1, blockedResourceCount: 0 });
   expect(evidence).not.toHaveProperty('entryPath');
   expect(evidence.interactions.artifactMessagesObserved).toBeGreaterThan(0);
   expect(evidence.interactions.stateChangesObserved).toBeGreaterThan(0);

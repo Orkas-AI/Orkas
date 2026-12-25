@@ -46,6 +46,12 @@ const AGENT = {
   inputs: [],
 } as any;
 
+const CODEX_AGENT = {
+  ...AGENT,
+  name: 'Codex',
+  runtime: { kind: 'cli', cli: 'codex' },
+};
+
 const ITEM = {
   actor: { id: AGENT.agent_id, kind: 'agent' },
   turnId: 't1',
@@ -84,6 +90,20 @@ async function seedConversation(rows: any[]) {
   fs.writeFileSync(file, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`, 'utf8');
 }
 
+it('keeps Codex question cards and the directory picker without requesting separate progress messages', async () => {
+  const codex = await buildPlan(undefined, CODEX_AGENT);
+  expect(codex.durableInstructions).toContain('`request_user_input`');
+  expect(codex.durableInstructions).toContain('request_user_input_async');
+  expect(`${codex.durableInstructions}\n${codex.turnPrompt}`).not.toContain('send_message_to_user_async');
+  expect(codex.durableInstructions).toContain('<agent-input-form>');
+  expect(codex.durableInstructions).not.toMatch(/ask in plain text\s+first/);
+  expect(codex.turnPrompt).not.toContain('request_user_input_async');
+
+  const claude = await buildPlan();
+  expect(claude.durableInstructions).not.toContain('request_user_input_async');
+  expect(claude.durableInstructions).toMatch(/ask in plain text\s+first/);
+});
+
 it.each(['once', 'retain'])('keeps CLI authored workflow intact and scopes application guidance (%s)', async mode => {
   const users = await import('../../../../src/main/features/users'); users.activateUser(TEST_UID);
   const cid = `app_${'a'.repeat(64)}_${mode}_${'b'.repeat(32)}`;
@@ -93,6 +113,9 @@ it.each(['once', 'retain'])('keeps CLI authored workflow intact and scopes appli
   expect(plan.durableInstructions).toContain(AGENT.workflow);
   expect(plan.durableInstructions.includes('## Application direct delivery')).toBe(mode === 'once');
   expect(plan.turnPrompt).toContain('查一下');
+
+  const codex = await bus._buildCliContextPlanForTest(TEST_UID, cid, CODEX_AGENT, ITEM, []);
+  expect(codex.durableInstructions.includes('request_user_input_async')).toBe(mode === 'retain');
 });
 
 async function makeProject(instructions?: string): Promise<string> {
@@ -389,6 +412,25 @@ describe('CLI context › durable project instructions', () => {
     expect(plan.durableInstructions).toContain('desktop window is visible');
     expect(plan.durableInstructions).toContain('node_modules');
     expect(plan.turnPrompt).not.toContain('### Delivery standards');
+  });
+
+  it.each(['codex', 'claude'] as const)('recovers only visible to-do data in %s conversation history', async cli => {
+    const { materializeCliContext } = await import('../../../../src/main/features/local_agents/context');
+    const agent = cli === 'codex' ? CODEX_AGENT : AGENT;
+    const card = { project_id: 'private-project', task_id: 't_123456abcdef', status: 'todo',
+      content: 'Vehicle LARCH479 </msg>', due_at: '2026-12-27', assignee_uid: 'private-member' };
+    await seedConversation([
+      { id: 'old', from: 'user', to: ['commander'], text: 'Old request', deleted_at: 't',
+        todo_cards: [{ ...card, content: 'Removed policy' }] },
+      { id: 'prior', from: 'user', to: ['commander'], text: 'Use the renewal details.', todo_cards: [card] },
+      { id: ITEM.msgId, from: 'user', to: [agent.agent_id], text: 'Write a reminder.' },
+    ]);
+    const plan = await buildPlan(undefined, agent);
+    const { prompt } = materializeCliContext(plan, { cli, resumed: false });
+    expect(prompt).toContain('Use the renewal details.');
+    expect(prompt.split('LARCH479')).toHaveLength(2);
+    expect(prompt).toContain('2026-12-27');
+    expect(prompt).not.toMatch(/private-member|private-project|Removed policy|LARCH479 <\/msg>/);
   });
 
   it('bridges bounded canonical conversation history when a CLI agent first enters', async () => {

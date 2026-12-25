@@ -377,6 +377,8 @@ async function initUser() {
     if (data.ok && data.user_id) {
       currentUserId = data.user_id;
       try { globalThis.currentUserId = currentUserId; } catch (_) {}
+      // Restore live forms independently; never delay account or task first paint.
+      if (typeof restoreInteractiveCliPanels === 'function') void restoreInteractiveCliPanels();
       if (typeof _restoreUnreadTaskState === 'function') _restoreUnreadTaskState();
       void window.TodoDue?.init();
       _bootLog.info('user init', { user_id: currentUserId });
@@ -410,11 +412,13 @@ function setView(view, cid, opts = {}) {
     document.querySelectorAll('#chat-history iframe.chat-artifact-frame').forEach(frame => frame.remove());
   }
   const restoreTaskCleanup = window.TaskCleanupNavigation?.beforeNavigate(view, cid, opts) === true;
+  if (currentView === 'conversation' && view !== 'conversation') window.VideoCanvas?.pause?.();
   // A resource detail opened from another page is only a transient overlay.
   // Any explicit sidebar/programmatic navigation dismisses it first, so a
   // later visit to AI Team or Skills always starts from its list.
   if (typeof _closeProjectDriverHint === 'function') _closeProjectDriverHint();
   if (typeof _closeTodoAssignPicker === 'function') _closeTodoAssignPicker();
+  if (typeof _closeTodoDetail === 'function') _closeTodoDetail(false);
   if (typeof _resetAgentsDetailForNavigation === 'function') {
     _resetAgentsDetailForNavigation();
   }
@@ -616,7 +620,8 @@ function setView(view, cid, opts = {}) {
     // may have updated the list while the user was elsewhere.
     _deferSidebarNavWork('auto-tab-load', () => {
       _loadViewFeature('auto', 'auto', () => {
-        if (typeof loadAutoList === 'function') loadAutoList(true);
+        if (typeof opts.onAutoReady === 'function') opts.onAutoReady();
+        else if (typeof loadAutoList === 'function') loadAutoList(true);
       });
     });
   } else if (view === 'apps') {

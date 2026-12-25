@@ -466,6 +466,23 @@ test('video uses the full window and restores floating actions on pointer, keybo
   await video.focus();
   await expect(actions).toHaveCSS('opacity', '0.5');
   await orkas.closePreview(preview);
+
+  const clip = await orkas.openPreview(() => page.evaluate(file =>
+    (window as any).openChatFileViewer(file, 'Preview shot', { startTime: 0.5, endTime: 1.25 }), file));
+  const clipVideo = clip.locator('video');
+  await expect.poll(() => clipVideo.evaluate((element: HTMLVideoElement) => element.currentTime)).toBeGreaterThanOrEqual(0.49);
+  const controls = clip.locator('.video-canvas-controls');
+  await expect(controls).toBeVisible();
+  await expect(clipVideo).toHaveJSProperty('controls', false);
+  await controls.locator('button').first().click();
+  await expect.poll(() => clipVideo.evaluate((element: HTMLVideoElement) => ({
+    paused: element.paused, withinClip: element.currentTime >= 1.15 && element.currentTime < 1.25,
+  }))).toEqual({ paused: true, withinClip: true });
+  await controls.getByRole('slider').press('Home');
+  await expect.poll(() => clipVideo.evaluate((element: HTMLVideoElement) => element.currentTime)).toBeCloseTo(0.5, 1);
+  await clip.screenshot({ path: info.outputPath('bounded-shot-preview.png') });
+  await orkas.closePreview(clip);
+
 });
 
 test('presentation fills the native window and retains its slide content on resize', async ({ orkas }, info) => {

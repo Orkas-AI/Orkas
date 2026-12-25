@@ -122,6 +122,8 @@ test('reopens legacy media from native and VideoStudio authors after reload', as
       const video = reply.locator('video');
       await expect(video).toHaveCount(1);
       await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.videoWidth)).toBeGreaterThan(0);
+    await video.evaluate((el: HTMLVideoElement) => el.play());
+    await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.ended)).toBe(true);
       await video.evaluate(async (el: HTMLVideoElement) => {
         el.muted = true;
         await el.play();
@@ -1004,6 +1006,109 @@ test('surfaces produced files, outside files, and artifacts for one conversation
   await expect(viewer.locator('.chat-file-viewer-body')).toContainText('Fresh contents after recovery.');
   await expect(referenceOnly.locator('.chat-msg-produced')).toHaveCount(0);
   await orkas.acknowledgeInvokeFailures('workspace.revealPath', 1, diagnostics);
+});
+
+test('folds what a web package loads behind one row and previews only real results', async ({ orkas }, testInfo) => {
+  const page = orkas.page!;
+  const uid = 'account-e2e';
+  const created = await orkas.invoke<{ conversation: { conversation_id: string } }>(
+    'conversations.create',
+    { title: 'Prototype package' },
+  );
+  const cid = created.conversation.conversation_id;
+  const open = async () => {
+    await page.evaluate(async (id) => {
+      await (window as any).loadConversations();
+      (window as any).setView('new-chat');
+      (window as any).setView('conversation', id);
+    }, cid);
+    await expect(page.locator('#panel-conversation')).toHaveClass(/\bactive\b/);
+  };
+  await open();
+  const listing = await orkas.invoke<{ root: string }>('conversations.files.list', { cid });
+
+  const packageDir = path.join(listing.root, 'ui-artifacts', 'studio');
+  mkdirSync(path.join(packageDir, 'assets'), { recursive: true });
+  const write = (name: string, body: string | Buffer) => {
+    const file = path.join(packageDir, name);
+    writeFileSync(file, body);
+    return file;
+  };
+  const files = ['DESIGN.md', 'artifact.json', 'assets/hero.png', 'assets/loop.mp4', 'index.html', 'studio.css'];
+  const bodies: Record<string, string | Buffer> = {
+    'DESIGN.md': '# Design notes\n',
+    'artifact.json': JSON.stringify({ entry: 'index.html', format: 'html', files }),
+    'assets/hero.png': pngBytes(64, 40),
+    // Never decoded: a folded clip must not get a player at all.
+    'assets/loop.mp4': Buffer.from('folded clip placeholder'),
+    'index.html': '<!doctype html><title>Studio</title><link rel="stylesheet" href="studio.css"><h1>Studio prototype</h1>',
+    'studio.css': 'h1 { color: #334155; }\n',
+  };
+  const coverPath = path.join(listing.root, 'cover.png');
+  writeFileSync(coverPath, pngBytes(64, 40));
+
+  appendFileSync(path.join(orkas.workspaceRoot, uid, 'cloud', 'chats', `${cid}.jsonl`), `${JSON.stringify({
+    id: 'm_package_user',
+    ts: new Date(Date.now() - 2000).toISOString(),
+    from: 'user',
+    to: ['commander'],
+    text: 'Build the studio prototype.',
+  })}\n${JSON.stringify({
+    id: 'm_package_reply',
+    ts: new Date(Date.now() - 1000).toISOString(),
+    from: 'commander',
+    to: ['user'],
+    text: 'The prototype and its cover are ready.',
+    produced: [...files.map(name => write(name, bodies[name])), coverPath],
+  })}\n`, 'utf8');
+  await page.evaluate(() => (window as any).setLang('en'));
+  await open();
+
+  const reply = page.locator('#chat-history .chat-message.assistant').last();
+  const footer = reply.locator('.chat-msg-produced');
+  const group = footer.locator('.chat-msg-produced-supporting');
+  const summary = group.locator('summary');
+  await expect(footer.locator(':scope > .chat-msg-produced-item .chat-msg-produced-label'))
+    .toHaveText(['DESIGN.md', 'index.html', 'cover.png']);
+  await expect(summary).toHaveText('Supporting files (4)');
+  await expect(group.locator('.chat-msg-produced-item').first()).toBeHidden();
+  await expect(reply.locator('.chat-msg-produced-media img.chat-md-img')).toHaveCount(1);
+  await expect(reply.locator('.chat-msg-produced-media video')).toHaveCount(0);
+
+  // Folded is not dropped: the keyboard opens the row and each file still opens.
+  await summary.scrollIntoViewIfNeeded();
+  await summary.focus();
+  await page.keyboard.press('Enter');
+  await expect(group.locator('.chat-msg-produced-label'))
+    .toHaveText(['Supporting files (4)', 'artifact.json', 'hero.png', 'loop.mp4', 'studio.css']);
+  const stylesheet = group.locator('.chat-msg-produced-item', { hasText: 'studio.css' });
+  await stylesheet.scrollIntoViewIfNeeded();
+  await expect(stylesheet).toBeVisible();
+  await reply.screenshot({ path: testInfo.outputPath('supporting-files-open-en.png') });
+  const preview = await orkas.openPreview(() => stylesheet.locator('.chat-msg-produced-main').click());
+  await expect(preview.locator('.chat-file-viewer-body')).toContainText('color: #334155');
+  await orkas.closePreview(preview);
+  // Opening a folded image must not promote it to an inline preview either.
+  await expect(reply.locator('.chat-msg-produced-media img.chat-md-img')).toHaveCount(1);
+
+  // The same reply in Chinese at a narrow width, closed again after a redraw.
+  await page.setViewportSize({ width: 800, height: 600 });
+  await page.evaluate(() => (window as any).setLang('zh'));
+  await open();
+  await expect(summary).toHaveText('配套文件 4 个');
+  await expect(group).not.toHaveAttribute('open');
+  await summary.scrollIntoViewIfNeeded();
+  await reply.screenshot({ path: testInfo.outputPath('supporting-files-closed-zh-narrow.png') });
+
+  // Deleting a folded file keeps the count honest.
+  await summary.click();
+  await stylesheet.scrollIntoViewIfNeeded();
+  await stylesheet.hover();
+  await stylesheet.locator('.chat-msg-produced-menu-btn').click();
+  await page.locator('#conversation-info-file-menu [data-action="delete"]').click();
+  await page.locator('.ui-dialog-overlay:visible [data-act="ok"]').click();
+  await expect(summary).toHaveText('配套文件 3 个');
+  await expect(group.locator('.chat-msg-produced-item')).toHaveCount(3);
 });
 
 test('opens code references from the project task selected directory', async ({ orkas }, testInfo) => {

@@ -29,6 +29,7 @@ function _forgetConvLocal(cid) {
     // `queue_<cid>` is the retired pre-board local queue's storage key —
     // removed here so deleted conversations leave no stale rows behind.
     localStorage.removeItem(`queue_${cid}`);
+    if (typeof _chatAttachOrderKey === 'function') localStorage.removeItem(_chatAttachOrderKey(cid));
     localStorage.removeItem(_DRAFT_KEY(cid));
   } catch (_) {}
   if (typeof _forgetCidRecipient === 'function') _forgetCidRecipient(cid);
@@ -79,6 +80,11 @@ function _composerStoredAttachmentItems(cid, items, opts = {}) {
 
 function _composerQuoteFromReference(ref) {
   if (!ref || typeof ref !== 'object') return null;
+  // Forwarded to-dos keep their own quote kind through stop-restore and edits.
+  if (ref.kind === 'todo') {
+    return ref.todo && typeof ref.todo.task_id === 'string' && ref.todo.task_id
+      ? { kind: 'todo', todo: { ...ref.todo } } : null;
+  }
   const sourceCid = String(ref.sourceCid || ref.source_cid || '');
   const msgId = String(ref.msgId || ref.source_msg_id || '');
   if (!sourceCid || !msgId) return null;
@@ -164,17 +170,39 @@ function _writeDraftData(cid, text, references, templatePlaceholders) {
   } catch (_) {}
 }
 
-// Quote/reference chips are part of the destination task's draft. Persist
-// them immediately so cross-task transfer survives navigation or reload even
-// when the destination textarea is still empty.
+// New-task editors share the account-scoped storage key used by their text.
+// Never read legacy unscoped home/project chips into a signed-in account.
+function _quoteDraftStorageId(cid) {
+  const home = typeof DRAFT_CID !== 'undefined' && cid === DRAFT_CID;
+  if (!home && !cid.startsWith('projchat-')) return cid;
+  const account = typeof currentUserId === 'string' ? currentUserId : '';
+  return _newTaskDraftStorageId(home ? 'new-chat-input' : 'project-chat-input',
+    account, home ? 'new-chat' : cid.slice('projchat-'.length));
+}
+
+function _loadDraftQuotes(cid, data) {
+  // Preserve object identity across navigation so a send receipt consumes
+  // only the submitted chips, even if the same source was removed and re-added.
+  if (_quotesByCid.has(cid)) return;
+  if (!data) {
+    const id = _quoteDraftStorageId(cid);
+    data = (id === cid && _queueComposerEditFor(cid)?.draft) || _readDraftData(id);
+  }
+  const references = Array.isArray(data.references) ? data.references.slice(0, 20) : [];
+  if (references.length) _quotesByCid.set(cid, references);
+}
+
 function _persistQuoteDraft(cid) {
   if (!cid) return;
-  _persistQueueComposerEditState(cid);
-  const previous = _readDraftData(cid);
-  const input = cid === currentCid ? document.getElementById('chat-input') : null;
+  const id = _quoteDraftStorageId(cid);
+  if (!id) return;
+  _flushDraftSave(id);
+  const previous = _readDraftData(id);
+  const input = id === cid && cid === currentCid ? document.getElementById('chat-input') : null;
   const text = input ? composerText(input) : (typeof previous.text === 'string' ? previous.text : '');
   const references = typeof _getQuotes === 'function' ? _getQuotes(cid) : [];
-  _writeDraftData(cid, text, references);
+  if (id === cid) _persistQueueComposerEditState(cid, { references });
+  _writeDraftData(id, text, references, previous.templatePlaceholders);
 }
 
 function _saveDraft(cid) {
@@ -183,20 +211,14 @@ function _saveDraft(cid) {
   // Immutable documents are cheap snapshots. Materialize text once at the
   // persistence boundary, including navigation/reload before debounce fires.
   const snapshot = composerSnapshot(input);
-  const references = typeof _getQuotes === 'function' ? _getQuotes(cid).slice() : [];
-  const edit = _queueComposerEditFor(cid);
-  const draft = edit ? {
-    references,
-    attachments: typeof _chatAttachList === 'function' ? _composerSafeAttachmentItems(_chatAttachList(cid)) : [],
-    recipient: typeof getChatRecipient === 'function' ? getChatRecipient('conversation') : null,
-  } : null;
+  const editing = _queueComposerEditFor(cid)?.taskId;
   _draftSaveStamps.set(cid, snapshot.stamp);
   _scheduleDraftSave(cid, () => {
     const text = snapshot.text();
+    const references = typeof _getQuotes === 'function' ? _getQuotes(cid) : [];
     _writeDraftData(cid, text, references);
-    if (edit && _queueComposerEditFor(cid)?.taskId === edit.taskId) {
-      edit.draft = { ...draft, text };
-      _storeQueueComposerEdit(cid, edit);
+    if (editing && _queueComposerEditFor(cid)?.taskId === editing) {
+      _persistQueueComposerEditState(cid, { text, references });
     }
   });
 }
@@ -226,9 +248,7 @@ function _restoreDraft(cid) {
   composerSetText(input, text);
   autoGrow(input, 200);
   if (typeof _quotesByCid !== 'undefined') {
-    const references = Array.isArray(data.references) ? data.references.slice(0, 20) : [];
-    if (references.length) _quotesByCid.set(cid, references);
-    else _quotesByCid.delete(cid);
+    _loadDraftQuotes(cid, data);
     if (cid === currentCid && typeof _renderQuotePreview === 'function') _renderQuotePreview();
   }
   if (use && typeof _chatUseSelectionsFromText === 'function' && !_chatUseSelectionsFromText(text).length) {
@@ -240,8 +260,9 @@ function _restoreDraft(cid) {
   } else {
     try { composerSetSelection(input, composerText(input).length, composerText(input).length); } catch (_) {}
   }
-  // Loading a persisted draft creates a new editor revision without an input
-  // event. A send that finishes after navigation still owns this saved revision.
+  // Navigation changes the editor epoch but does not author a new draft.
+  const api = typeof _composerApi === 'function' ? _composerApi(input) : null;
+  if (api && _draftSaveStamps.has(cid)) api.stamp = _draftSaveStamps.get(cid);
   _draftSaveStamps.set(cid, composerSnapshot(input).stamp);
 }
 
@@ -263,8 +284,10 @@ function _sentComposerSnapshotPayload(source) {
     recipient: (source.recipient && typeof _normaliseRecipientSnapshot === 'function')
       ? _normaliseRecipientSnapshot(source.recipient)
       : null,
-    references: rawReferences.map(_composerQuoteFromReference).filter(Boolean).slice(0, 20),
+    references: rawReferences.map(_composerQuoteFromReference).filter(Boolean).slice(0, 30),
     attachments: _composerSafeAttachmentItems(source.attachments),
+    // Quotes past the send's reference budget that it left in the composer.
+    ...(source.unsent?.length ? { unsent: new Set(source.unsent) } : {}),
   };
 }
 
@@ -313,19 +336,20 @@ function _forgetComposerStopSource(cid, source) {
 /** True when the composer already carries input the user has not sent. Restore
  *  must never overwrite it — losing what the user just typed is worse than not
  *  restoring the interrupted message. */
-function _composerHoldsUnsentInput(cid) {
+function _composerHoldsUnsentInput(cid, ownQuotes = []) {
   if (!cid || _isQueueItemEditing(cid)) return true;
   // Attachment state is owned by the conversation even when its editor is hidden.
   if (typeof _chatAttachList === 'function' && _chatAttachList(cid).length) return true;
   if (typeof _chatAttachHasPendingWork === 'function' && _chatAttachHasPendingWork(cid)) return true;
   if (cid !== currentCid) {
     const draft = _readDraftData(cid);
+    // Stored references mirror the in-memory list, which then holds only ownQuotes.
     return !!(String(draft.text || '').trim()
-      || (Array.isArray(draft.references) && draft.references.length));
+      || (!ownQuotes.length && Array.isArray(draft.references) && draft.references.length));
   }
   const input = document.getElementById('chat-input');
   if (input && String(composerText(input) || '').trim()) return true;
-  if (typeof _getQuotes === 'function' && _getQuotes(cid).length) return true;
+  if (typeof _getQuotes === 'function' && _getQuotes(cid).some(quote => !ownQuotes.includes(quote))) return true;
   return false;
 }
 
@@ -336,12 +360,21 @@ function _restoreSentComposerSnapshot(cid, source) {
   if (!snapshot) return false;
   if (source) _forgetComposerStopSource(cid, source);
   if (_sentComposerSnapshots.get(cid) === snapshot) _sentComposerSnapshots.delete(cid);
-  if (_composerHoldsUnsentInput(cid)) return false;
+  // Quotes the send left in the composer rejoin the message they came with.
+  const kept = typeof _getQuotes === 'function' ? _getQuotes(cid) : [];
+  const leftovers = snapshot.unsent && kept.length && kept.every(quote => snapshot.unsent.has(quote)) ? kept : [];
+  if (_composerHoldsUnsentInput(cid, leftovers)) return false;
+  const references = snapshot.references.concat(leftovers);
+  // The transcript still owns these files. Restore only the stopped
+  // conversation's selection, even when its receipt arrives after navigation.
+  if (snapshot.attachments.length && typeof _chatAttachSet === 'function') {
+    _chatAttachSet(cid, _composerStoredAttachmentItems(cid, snapshot.attachments, { forceReused: true }));
+  }
   if (cid !== currentCid) {
-    // No composer is showing this conversation. Text and references survive
-    // through the normal draft key; chips are composer-only state.
     _cancelDraftSave(cid);
-    _writeDraftData(cid, snapshot.text, snapshot.references);
+    _draftSaveStamps.delete(cid);
+    if (leftovers.length) _quotesByCid.set(cid, references);
+    _writeDraftData(cid, snapshot.text, references);
     return true;
   }
   const input = document.getElementById('chat-input');
@@ -349,18 +382,10 @@ function _restoreSentComposerSnapshot(cid, source) {
   composerSetText(input, snapshot.text);
   autoGrow(input, 200);
   if (typeof _quotesByCid !== 'undefined') {
-    if (snapshot.references.length) _quotesByCid.set(cid, snapshot.references.slice());
+    if (references.length) _quotesByCid.set(cid, references);
     else _quotesByCid.delete(cid);
   }
   if (typeof _renderQuotePreview === 'function') _renderQuotePreview(cid);
-  // The files still belong to the conversation attachment pool because the sent
-  // message references them, so they re-enter the composer as reused.
-  if (typeof _chatAttachSet === 'function') {
-    _chatAttachSet(
-      cid,
-      _composerStoredAttachmentItems(cid, snapshot.attachments, { forceReused: true }),
-    );
-  }
   if (snapshot.recipient && typeof setChatRecipient === 'function') {
     setChatRecipient('conversation', snapshot.recipient.defaultRecipient || snapshot.recipient);
   }
@@ -368,7 +393,7 @@ function _restoreSentComposerSnapshot(cid, source) {
     refreshChatComposer(input);
   }
   _cancelDraftSave(cid);
-  _writeDraftData(cid, snapshot.text, snapshot.references);
+  _writeDraftData(cid, snapshot.text, references);
   _draftSaveStamps.set(cid, composerSnapshot(input).stamp);
   if (typeof focusChatRichComposer !== 'function' || !focusChatRichComposer(input)) input.focus();
   try { composerSetSelection(input, composerText(input).length, composerText(input).length); } catch (_) {}
@@ -397,6 +422,19 @@ function _storeQueueComposerEdit(cid, edit) {
 }
 
 function _isQueueItemEditing(cid) { return !!_queueComposerEditFor(cid); }
+// After process restart the board identifies recoverable messages by their
+// source id. Rebind only on an authoritative match; recovery requires Send.
+function _reconcileQueueItemEdit(cid, recovered) {
+  if (!recovered?.length || _queueComposerSaving.has(cid)) return;
+  const edit = _queueComposerEditFor(cid);
+  if (!edit?.sourceId || edit.recovered || !recovered.some(row =>
+    row.status === 'recovered' && row.created_by === 'user' && !row.planned_recovery
+    && row.task_id === edit.sourceId)) return;
+  _flushDraftSave(cid);
+  _storeQueueComposerEdit(cid, { ...edit, taskId: edit.sourceId, recovered: true });
+  if (cid === currentCid) _updateConvSendUI(cid);
+}
+
 function _queueComposerContext(cid) {
   return {
     text: composerText(document.getElementById('chat-input')) || '',
@@ -405,11 +443,15 @@ function _queueComposerContext(cid) {
     recipient: typeof getChatRecipient === 'function' ? getChatRecipient('conversation') : null,
   };
 }
-function _persistQueueComposerEditState(cid) {
-  if (!cid || cid !== currentCid || _queueComposerRestoring.has(cid)) return;
+function _persistQueueComposerEditState(cid, changes) {
+  if (!cid || _queueComposerRestoring.has(cid)) return;
   const edit = _queueComposerEditFor(cid);
   if (!edit) return;
-  edit.draft = _queueComposerContext(cid);
+  // A background import owns only its attachments, never another task's input.
+  if (changes?.attachments) edit.draft = { ...edit.draft, attachments: _composerSafeAttachmentItems(changes.attachments) };
+  else if (changes) edit.draft = { ...edit.draft, ...changes };
+  else if (cid === currentCid) edit.draft = _queueComposerContext(cid);
+  else return;
   _storeQueueComposerEdit(cid, edit);
 }
 function _applyQueueComposerContext(cid, draft) {
@@ -420,6 +462,10 @@ function _applyQueueComposerContext(cid, draft) {
     if (typeof _chatAttachSet === 'function') {
       _chatAttachSet(cid, _composerStoredAttachmentItems(cid, draft.attachments || []));
     }
+    if (typeof _quotesByCid !== 'undefined') {
+      if (draft.references?.length) _quotesByCid.set(cid, draft.references);
+      else _quotesByCid.delete(cid);
+    }
     if (cid !== currentCid) return;
     const input = document.getElementById('chat-input');
     if (!input) return;
@@ -427,7 +473,6 @@ function _applyQueueComposerContext(cid, draft) {
       setChatRecipient('conversation', draft.recipient);
     }
     composerSetText(input, draft.text || '');
-    if (typeof _quotesByCid !== 'undefined') _quotesByCid.set(cid, draft.references || []);
     if (typeof _renderQuotePreview === 'function') _renderQuotePreview(cid);
     autoGrow(input, 200);
     if (typeof refreshChatComposer === 'function') refreshChatComposer(input);
@@ -438,6 +483,16 @@ function _applyQueueComposerContext(cid, draft) {
 function _restoreQueueItemEdit(cid) {
   const edit = _queueComposerEditFor(cid);
   if (!edit) return false;
+  // A process restart loses outstanding operations. Their placeholder names
+  // cannot authorize sending or deleting files, but the user can remove them.
+  if (typeof _chatAttachmentOperations !== 'undefined' && !_chatAttachmentOperations.has(cid)) {
+    for (const item of edit.draft.attachments || []) {
+      if (item.status === 'uploading' || item.status === 'deleting') {
+        item.status = 'error';
+        item.reused = true;
+      }
+    }
+  }
   _applyQueueComposerContext(cid, edit.draft);
   return true;
 }
@@ -458,6 +513,10 @@ function _observeQueuedMessageResend(cid, data) {
 }
 async function _startQueueItemEdit(cid, taskId) {
   if (cid !== currentCid || _isQueueItemEditing(cid) || _queueComposerStarting.has(cid)) return;
+  const releaseAttachments = _chatAttachTryBeginSend(cid);
+  if (!releaseAttachments) { await uiAlert(t('chat.attach_still_uploading')); return; }
+  // Stop may cancel a send preflight, but must not unlock a composer swap.
+  releaseAttachments.dispatched = true;
   _queueComposerStarting.add(cid);
   try {
     const data = await _queueEditRequest(cid, 'begin-edit', { task_id: taskId });
@@ -467,16 +526,19 @@ async function _startQueueItemEdit(cid, taskId) {
       return;
     }
     const message = data.message;
-    let text = message.text || '';
-    if (typeof _chatUseTokenFor === 'function') {
-      const present = typeof _chatUseSelectionsFromText === 'function' ? _chatUseSelectionsFromText(text) : [];
-      const missing = (message.use_selections || []).filter((selection) => !present.some((p) => p.kind === selection.kind && p.id === selection.id));
-      text = [...missing.map((selection) => _chatUseTokenFor(selection)), text].filter(Boolean).join(' ');
-    }
-    const edit = { taskId, original: message.text || '', recipient: data.recipient,
+    // The delivery text already contains expanded labels. Only restore chips
+    // from the original parts, never prepend labels to the delivery text.
+    const authored = typeof chatUseTextFromMessageParts === 'function'
+      ? chatUseTextFromMessageParts(data.queue_parts) : '';
+    const text = authored || message.text || '';
+    const edit = { taskId, sourceId: message.id, original: message.text || '', recipient: data.recipient,
       ...(data.recovered === true ? { recovered: true } : {}),
+      ...(!authored && message.use_selections?.length ? { legacySelections: message.use_selections } : {}),
       previous: _queueComposerContext(cid),
-      draft: { text, references: (message.references || []).map(_composerQuoteFromReference).filter(Boolean),
+      draft: { text, references: [
+        ...(message.references || []).map(_composerQuoteFromReference),
+        ...(message.todo_cards || []).map((todo) => _composerQuoteFromReference({ kind: 'todo', todo })),
+      ].filter(Boolean),
         attachments: (message.attachments || []).map((name) => ({ name, reused: true, status: 'ready' })) } };
     _storeQueueComposerEdit(cid, edit);
     _applyQueueComposerContext(cid, edit.draft);
@@ -491,7 +553,7 @@ async function _startQueueItemEdit(cid, taskId) {
     }
     await uiAlert(t('chat.queue_edit_failed'));
   }
-  finally { _queueComposerStarting.delete(cid); }
+  finally { releaseAttachments(); _queueComposerStarting.delete(cid); }
 }
 async function _finishQueueItemEdit(cid, action = 'edit') {
   const edit = _queueComposerEditFor(cid);
@@ -506,29 +568,55 @@ async function _finishQueueItemEdit(cid, action = 'edit') {
   try {
     let resources;
     let instruction;
+    let quoteSelection = { sent: draft.references, unsent: [] };
+    releaseAttachments = _chatAttachTryBeginSend(cid);
+    if (!releaseAttachments) { await uiAlert(t('chat.attach_still_uploading')); return false; }
     if (action === 'edit') {
-      releaseAttachments = _chatAttachTryBeginSend(cid);
-      if (!releaseAttachments) { await uiAlert(t('chat.attach_still_uploading')); return false; }
+      // An upload whose reply was lost can still carry its original name.
+      // Never resolve it to the displaced draft's file during preflight.
+      const displaced = new Set(edit.previous.attachments?.map(item => item.name));
+      if (draft.attachments.some(item => item.reused ? item.status === 'error' : displaced.has(item.name))) {
+        await uiAlert(t('chat.attach_sync_failed'));
+        return false;
+      }
       const snapshot = await _chatAttachSnapshotForSend(cid, { onlySelected: true });
       if (!snapshot.ok) { await uiAlert(t('chat.attach_sync_failed')); return false; }
       instruction = transformWithChatUse(draft.text);
+      const parts = selections.length && typeof chatUseMessagePartsFromText === 'function'
+        ? chatUseMessagePartsFromText(draft.text) : null;
+      if (typeof _quoteSendSelection === 'function') quoteSelection = _quoteSendSelection(draft.references);
       resources = { attachments: snapshot.names,
+        ...(parts ? { queue_parts: parts } : {}),
         references: _referenceSnapshotsForQuotes(draft.references),
-        use_selections: selections,
+        todo_cards: typeof _todoCardsForQuotes === 'function' ? _todoCardsForQuotes(draft.references) : [],
+        use_selections: edit.legacySelections && !selections.length && instruction === edit.original
+          ? edit.legacySelections : selections,
         ...(typeof _appEditSendContext === 'function'
           ? _appEditSendContext(cid, instruction, snapshot.names) : {}),
       };
     }
+    // Only uploads made in this editor are discarded on Escape/Delete. In
+    // particular, a duplicate upload can point to the displaced draft.
+    const discarded = action === 'edit' ? [] : draft.attachments
+      .filter(item => !item.reused && !edit.previous.attachments?.some(previous => previous.name === item.name))
+      .map(item => item.name);
     const data = await _queueEditRequest(cid, action, { task_id: edit.taskId,
+      ...(discarded.length ? { discarded_attachments: discarded } : {}),
       ...(action === 'edit' ? { instruction, expected_instruction: edit.original, resources } : {}) });
     if (!data?.ok) { await uiAlert(_queueEditError(data?.error)); return false; }
     if (action === 'edit') {
       const messageId = data.task?.source_msg_id || data.msg?.id;
-      _rememberComposerStopSource(cid, { message_id: messageId }, { ...draft, recipient: edit.recipient });
+      _rememberComposerStopSource(cid, { message_id: messageId },
+        { ...draft, references: quoteSelection.sent, recipient: edit.recipient });
     }
     if (edit.recovered && action === 'edit') _observeQueuedMessageResend(cid, data);
     _storeQueueComposerEdit(cid, null);
     _applyQueueComposerContext(cid, edit.previous);
+    // Quotes past the reference budget were not saved with the message.
+    if (quoteSelection.unsent.length && typeof _addQuote === 'function') {
+      for (const quote of quoteSelection.unsent) _addQuote(cid, quote);
+      if (typeof _showUnsentQuotesNotice === 'function') _showUnsentQuotesNotice(quoteSelection);
+    }
     if (window.TaskBoard) window.TaskBoard.resync(cid);
     return true;
   } catch (_) { await uiAlert(t('chat.queue_edit_failed')); return false; }

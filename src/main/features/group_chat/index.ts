@@ -10,6 +10,7 @@
 
 import { RECOVERY_PRESERVATION_RULE, retryProcessToolEvidence, savedAttemptEvidence } from './recovery-evidence';
 import { projectLiveConversationHistoryRecords } from '../conversation_history_cache';
+import { historicalTodoCards, resolveChatTodoCards, todoCardQuoteText } from '../chat_todo_cards';
 import { inspectCodingDirectory } from '../local_agents/project-directory';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
@@ -28,6 +29,7 @@ import { logErrorRef, logErrorSummary, maskId } from '../../util/log-redact';
 import { fileEditLock } from '../../util/locks';
 import { queuedMessageRecoveryDir } from '../../paths';
 import {
+  type QueuedMessageRecovery,
   forgetPlannedRecovery, forgetQueuedMessage, isActiveQueuedMessage,
   listTaskRecoveries, listQueuedMessageRecoveries, readPlannedRecovery,
 } from './queued-message-recovery';
@@ -203,6 +205,8 @@ export interface SendInput {
    *  now"). The turn learns its reply may have no reader; attribution is
    *  unchanged. Never set from the renderer. */
   host_todo_run?: boolean;
+  /** Host-only: the reply target chosen for a linked to-do. */
+  todoReplyTarget?: import('./bus').EnqueueParams['todoReplyTarget'];
   /** Host-only marker for a to-do started by the automatic driver. */
   automatic_todo?: true;
   automaticTodoTarget?: AutomaticTodoTarget;
@@ -222,7 +226,11 @@ export interface SendInput {
   model_text?: string;
   attachments?: string[];
   use_selections?: ChatUseSelection[];
+  queue_parts?: QueuedMessageRecovery['queue_parts'];
   references?: Array<{ source_cid: string; source_msg_id: string }>;
+  todo_cards?: unknown[];
+  /** The exact assistant prompt selected for a region-question reply. */
+  region_reply_to?: string;
 }
 
 export async function resolveMessageReferences(
@@ -283,8 +291,9 @@ export async function resolveMessageReferences(
     if (seen.has(identity)) return;
     seen.add(identity);
 
-    const text = String(ref.text || authoritativeSource?.text || '')
-      .slice(0, Math.min(12_000, remainingChars));
+    const quotedTodo = authoritativeSource?.from === USER_ID ? todoCardQuoteText(authoritativeSource.todo_cards) : '';
+    const authored = quotedTodo ? authoritativeSource?.text : ref.text || authoritativeSource?.text;
+    const text = [authored, quotedTodo].filter(Boolean).join('\n\n').slice(0, Math.min(12_000, remainingChars));
     const resolvedAttachments: NonNullable<ChatMessageReference['attachments']> = [];
     for (const name of attachmentNames(ref.attachments, authoritativeSource)) {
       if (remainingFiles <= 0) break;
@@ -308,7 +317,7 @@ export async function resolveMessageReferences(
       ...(produced.length ? { produced } : {}),
       ...(targetCid && sourceCid !== targetCid && authoritativeSource && {
         forwarded: {
-          text: authoritativeSource.display_text || authoritativeSource.text,
+          text: quotedTodo ? text : authoritativeSource.display_text || authoritativeSource.text,
           local_outputs: produced,
           local_attachments: resolvedAttachments.map(({ name }) => name),
           artifacts: authoritativeSource.artifacts,
@@ -360,7 +369,19 @@ export async function resolveMessageReferences(
   return out;
 }
 
-type SendResult = { ok: boolean; msg?: GroupMessage; error?: string; admission_rejected?: true; todo_admission_unverified?: boolean };
+export type SendRejectionCode =
+  | 'invalid_cid' | 'empty_message' | 'invalid_reply_target' | 'form_unavailable'
+  | 'agent_disabled' | 'recovery_write_failed' | 'app_shutting_down' | 'conversation_terminating'
+  | 'retry_unavailable' | 'retry_source_missing' | 'retry_link_mismatch' | 'retry_actor_unavailable';
+
+type SendResult = {
+  ok: boolean; msg?: GroupMessage; error?: string; admission_rejected?: true;
+  rejection_code?: SendRejectionCode; todo_admission_unverified?: boolean;
+};
+
+function rejectSend(rejection_code: SendRejectionCode, error: string): SendResult {
+  return { ok: false, admission_rejected: true, rejection_code, error };
+}
 
 export async function send(input: SendInput): Promise<SendResult> {
   if (input.formSubmission === true && safeId(input.cid)) {
@@ -383,10 +404,13 @@ async function sendUserMessage(
   const {
     userId, cid, text, title_text, model_text, attachments, use_selections, references,
     steerActiveTurn, commander_mention_display,
-    client_msg_id,
+    client_msg_id, region_reply_to,
   } = input;
-  if (!safeId(cid)) return { ok: false, error: 'invalid cid', admission_rejected: true };
-  if (!text || !text.trim()) return { ok: false, error: 'empty message', admission_rejected: true };
+  if (!safeId(cid)) return rejectSend('invalid_cid', 'invalid cid');
+  if (region_reply_to !== undefined && !safeId(region_reply_to)) {
+    return rejectSend('invalid_reply_target', t('errors.task_restore_unavailable'));
+  }
+  if (!text || !text.trim()) return rejectSend('empty_message', 'empty message');
   const hasTitleText = typeof title_text === 'string';
   const titleText = hasTitleText ? title_text.trim() : '';
   try {
@@ -397,6 +421,7 @@ async function sendUserMessage(
       }
     }
     const resolvedReferences = await resolveMessageReferences(userId, references, cid);
+    const todoCards = input.todo_cards?.length ? await resolveChatTodoCards(userId, input.todo_cards) : [];
     const msg = await enqueue({
       uid: userId, cid,
       fromActorId: USER_ID,
@@ -411,19 +436,23 @@ async function sendUserMessage(
         ? { commander_mention_display } : {}),
       ...(steerActiveTurn === true ? { steerActiveTurn: true } : {}),
       ...(input.host_todo_run === true ? { hostTodoRun: true } : {}),
+      ...(input.host_todo_run === true && input.todoReplyTarget ? { todoReplyTarget: input.todoReplyTarget } : {}),
       ...(input.automatic_todo === true ? { automaticTodo: true } : {}),
       ...(input.automaticTodoTarget ? { automaticTodoTarget: input.automaticTodoTarget } : {}),
       ...(input.confirm_todo_admission === true ? { confirmTodoAdmission: true } : {}),
       ...(formDelivery ? {
         formAnswerTaskId: formDelivery.taskId, onFormAnswerPersisted: formDelivery.persisted,
       } : {}),
+      ...(region_reply_to ? { regionReplyTo: region_reply_to } : {}),
       ...(typeof client_msg_id === 'string' && client_msg_id.trim()
         ? { client_msg_id: client_msg_id.trim() }
         : {}),
       ...(model_text && model_text.trim() ? { model_text } : {}),
       ...(attachments && attachments.length ? { attachments: [...attachments] } : {}),
       ...(use_selections && use_selections.length ? { use_selections } : {}),
+      ...(input.queue_parts ? { queue_parts: input.queue_parts } : {}),
       ...(resolvedReferences.length ? { references: resolvedReferences } : {}),
+      ...(todoCards.length ? { todo_cards: todoCards } : {}),
     });
     let todoAdmissionUnverified = false;
     if (input.confirm_todo_admission) {
@@ -460,15 +489,17 @@ async function sendUserMessage(
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | null)?.code;
     // These guards run before either the message or a queue row is written.
-    if (code === 'E_EMPTY_MESSAGE') return { ok: false, error: 'empty message', admission_rejected: true };
-    if (code === QUEUED_RECOVERY_WRITE_FAILED) return { ok: false, error: 'recovery_write_failed', admission_rejected: true };
-    if (code === USER_SEND_AGENT_DISABLED) return {
-      ok: false, error: t('errors.agent_disabled', undefined, resolveLanguageForUser(userId)), admission_rejected: true,
-    };
-    if (code === 'E_APP_SHUTTING_DOWN' || code === 'E_CONVERSATION_TERMINATING') {
-      return { ok: false, error: (err as Error).message, admission_rejected: true };
+    if (code === 'E_EMPTY_MESSAGE') return rejectSend('empty_message', 'empty message');
+    if (code === QUEUED_RECOVERY_WRITE_FAILED) return rejectSend('recovery_write_failed', 'recovery_write_failed');
+    if (code === USER_SEND_AGENT_DISABLED) {
+      return rejectSend('agent_disabled', t('errors.agent_disabled', undefined, resolveLanguageForUser(userId)));
     }
-    if (code === FAILED_TURN_RETRY_ACTOR_UNAVAILABLE) return { ok: false, error: t('errors.task_restore_unavailable') };
+    if (code === 'E_APP_SHUTTING_DOWN') return rejectSend('app_shutting_down', (err as Error).message);
+    if (code === 'E_CONVERSATION_TERMINATING') return rejectSend('conversation_terminating', (err as Error).message);
+    if (code === FAILED_TURN_RETRY_ACTOR_UNAVAILABLE) {
+      const error = t('errors.task_restore_unavailable');
+      return region_reply_to ? rejectSend('retry_actor_unavailable', error) : { ok: false, error };
+    }
     log.error('send failed', { error: logErrorSummary(err, { closed: true }) });
     return { ok: false, error: 'send failed' };
   }
@@ -513,7 +544,7 @@ export interface FailedTurnRecoveryEvidence {
 
 const RETRY_MODEL_INSTRUCTIONS = [
   'Continue the unfinished task from the durable state available to this retry.',
-  'Read the authoritative execution plan, completed-work ledger, prior tool results, and history resources before acting.',
+  'Read the available task checkpoint, completed-work ledger, prior tool results, and history resources before acting.',
   RECOVERY_PRESERVATION_RULE,
   'Respect every existing confirmation and permission gate. Complete the remaining work or report the smallest blocker that still requires the user.',
 ].join('\n');
@@ -531,8 +562,8 @@ function _isInterruptedAssistantReply(message: GroupMessage): boolean {
   });
 }
 
-function retryRestoreUnavailable(userId: string) {
-  return { ok: false as const, retry_unavailable: true as const,
+function retryRestoreUnavailable(userId: string, rejection_code: SendRejectionCode = 'retry_unavailable') {
+  return { ok: false as const, retry_unavailable: true as const, rejection_code,
     error: t('errors.task_restore_unavailable', undefined, resolveLanguageForUser(userId)) };
 }
 
@@ -546,7 +577,65 @@ function hasFailedTurnRestartReceipt(failed: GroupMessage): boolean {
 }
 
 function hasRetrySourceContent(row: GroupMessage): boolean {
-  return !!(row.model_text?.trim() || row.text?.trim() || row.attachments?.length || row.references?.length);
+  return !!(row.model_text?.trim() || row.text?.trim() || row.attachments?.length || row.references?.length || row.todo_cards?.length);
+}
+
+// A waiting task keeps its first request as source_msg_id. Each answer is
+// stamped with that task's id, while the next Agent turn points at the
+// answer. Walk only those edges, backwards, up to the selected failure.
+function retryClarifications(
+  rows: GroupMessage[], sourceIndex: number, failed: GroupMessage,
+  tasks: ReadonlyMap<string, ConversationTask>,
+) {
+  if (!failed.source_message_id?.trim()) return;
+  const exchanges: { question: GroupMessage; answer: GroupMessage; values?: Record<string, unknown> }[] = [];
+  const actorId = failed.from;
+  let request = rows[sourceIndex];
+  let task = failed.task_id ? tasks.get(failed.task_id) : undefined;
+  let cursor = sourceIndex;
+  function previous(matches: (row: GroupMessage) => boolean) {
+    while (--cursor >= 0) if (matches(rows[cursor])) return rows[cursor];
+  }
+  while (task?.source_msg_id && task.assignee === actorId && !task.region_turn_id) {
+    if (request.deleted_at || request.region_item || request.region_batch_id || !hasRetrySourceContent(request)
+      || !request.to?.includes(actorId) || (request.task_id && request.task_id !== task.task_id)) return;
+    if (request.id === task.source_msg_id) {
+      if (!request.retry_source_message_id) {
+        const userRequest = request.from === USER_ID && !request.dispatch;
+        const assignment = request.from === COMMANDER_ID && request.dispatch;
+        if (!userRequest && !assignment) return;
+        return { request, exchanges: exchanges.reverse() };
+      }
+      // A retry can itself fail or ask another question. Follow the selected
+      // failure, never a sibling attempt or the retry's generated model_text.
+      if (request.from !== USER_ID || request.to.length !== 1 || !request.retry_of_message_id) return;
+      const parent = previous(row => row.id === request.retry_of_message_id);
+      if (!parent?.source_message_id || parent.deleted_at || parent.from !== actorId || parent.dispatch
+        || parent.region_item || !(parent.failure_kind || parent.failure_code || _isInterruptedAssistantReply(parent))) return;
+      const prior = previous(row => row.id === parent.source_message_id);
+      if (!prior || (prior.retry_source_message_id || prior.id) !== request.retry_source_message_id) return;
+      task = parent.task_id ? tasks.get(parent.task_id) : undefined;
+      request = prior;
+      continue;
+    }
+    const answer = request;
+    if (answer.task_id !== task.task_id || answer.from !== USER_ID || answer.dispatch || answer.send_now
+      || answer.retry_source_message_id || answer.to.length !== 1) return;
+    const question = previous(row => row.turn_end && row.task_id === task.task_id);
+    if (!question?.source_message_id || question.deleted_at || question.from !== actorId || question.dispatch
+      || question.region_item || question.failure_kind || question.failure_code) return;
+    const form = question.form;
+    const submission = decodeSubmission(answer.text);
+    if (form && (form.agent_id !== actorId
+      || (form.closed_by_reply && (submission || form.closed_by_reply !== answer.id))
+      || (form.submission_message_id && (!submission || form.submission_message_id !== answer.id)))) return;
+    if (submission && (submission.agent_id !== actorId || submission.form_id !== form?.form_id
+      || (form.values && !isDeepStrictEqual(form.values, submission.values)))) return;
+    exchanges.push({ question, answer, values: submission?.values });
+    const prior = previous(row => row.id === question.source_message_id);
+    if (!prior) return;
+    request = prior;
+  }
 }
 
 function linkedSendNowTask(
@@ -613,7 +702,7 @@ function retrySendNowContext(messages: GroupMessage[]): string[] {
  * text or stale DOM. */
 export async function resolveFailedTurnRetry(
   input: RetryFailedTurnInput,
-): Promise<{ ok: true; value: ResolvedFailedTurnRetry } | { ok: false; error: string; retry_unavailable?: true }> {
+): Promise<{ ok: true; value: ResolvedFailedTurnRetry } | { ok: false; error: string; retry_unavailable?: true; rejection_code?: SendRejectionCode }> {
   const { userId, cid, failedMessageId } = input;
   const visibleText = String(input.visibleText || '').trim();
   const clientMsgId = String(input.client_msg_id || '').trim();
@@ -664,10 +753,21 @@ export async function resolveFailedTurnRetry(
   const originalSource = source.retry_source_message_id
     ? rows.slice(0, sourceIndex).find(row => row.id === source.retry_source_message_id && !row.deleted_at && hasRetrySourceContent(row))
     : source;
-  if (!originalSource) return retryRestoreUnavailable(userId);
+  if (!originalSource) return retryRestoreUnavailable(userId, 'retry_source_missing');
   if (source.region_batch_id) return retryRestoreUnavailable(userId);
   const tasks = failed.task_id || rows.some(row => row.send_now) ? await busListConversationTasks(userId, cid) : [];
   const tasksById = new Map(tasks.map(task => [task.task_id, task]));
+  const restoredTask = failed.task_id ? tasksById.get(failed.task_id) : undefined;
+  if ((restoredTask && restoredTask.assignee !== failed.from) || (!restoredTask && source.to.length > 1)) {
+    return retryRestoreUnavailable(userId, 'retry_link_mismatch');
+  }
+  const needsChain = (restoredTask && restoredTask.source_msg_id !== source.id)
+    || (originalSource.from === USER_ID && originalSource.task_id && originalSource.task_id !== restoredTask?.task_id);
+  const clarification = needsChain
+    ? retryClarifications(rows, sourceIndex, failed, tasksById)
+    : { request: originalSource, exchanges: [] };
+  if (!clarification) return retryRestoreUnavailable(userId, 'retry_link_mismatch');
+  const { request, exchanges } = clarification;
   // A Send now fallback can already own a new checkpoint even though its
   // canonical user bubble predates the original failure and it has no reply.
   const updateStartedElsewhere = !!failed.turn_id && rows.some(row => {
@@ -837,8 +937,12 @@ export async function resolveFailedTurnRetry(
   const failedBeforeExecution = hasFailedTurnRestartReceipt(failed)
     && !hasProduced && !hasToolState && !(failed.run_facts?.tool_calls);
   const canResume = hasRecoveryState && !failedBeforeExecution && !checkpointDisplaced;
-  // Even a request that did not start must not close another active task.
-  const canStart = failedBeforeExecution && !checkpointDisplaced && !activeTurnId;
+  // A preflight failure covers only the last answer. Work delivered before
+  // the question still needs the recovery path and its saved receipts.
+  const questionRows = exchanges.map(entry => entry.question);
+  const earlierWork = questionRows.some(row => row.produced?.length || row.run_facts?.tool_calls)
+    || (questionRows.length > 0 && retryProcessToolEvidence(questionRows).observed);
+  const canStart = failedBeforeExecution && !checkpointDisplaced && !activeTurnId && !earlierWork;
   const mode: FailedTurnRetryMode = canResume ? 'resume' : canStart ? 'restart' : 'recover';
   log.info('failed-turn retry resolved', {
     mode,
@@ -852,27 +956,22 @@ export async function resolveFailedTurnRetry(
     failed_before_execution: failedBeforeExecution,
     interrupted,
   });
-  let originalModelText = String(originalSource.model_text || originalSource.text || '');
-  let restoredTask: ConversationTask | undefined;
+  const sourceModelText = String(request.model_text || request.text || '');
+  let taskModelText = sourceModelText;
   let predecessorHandoff: Awaited<ReturnType<typeof restoreTaskDependencyResults>> | undefined;
-  if (failed.task_id) {
-    restoredTask = tasksById.get(failed.task_id);
-    if (restoredTask && (restoredTask.assignee !== actor.id || restoredTask.source_msg_id !== source.id)) {
-      return retryRestoreUnavailable(userId);
+  if (restoredTask) {
+    const visibleRequest = exchanges.length ? request.text : source.text;
+    if (restoredTask.instruction.trim() && (restoredTask.assignment_context || restoredTask.instruction !== visibleRequest)) {
+      taskModelText = restoredTask.instruction;
     }
-    if (!restoredTask && source.to.length > 1) {
-      return retryRestoreUnavailable(userId);
-    }
-    if (restoredTask?.instruction.trim() && (restoredTask.assignment_context || restoredTask.instruction !== source.text)) {
-      originalModelText = restoredTask.instruction;
-    }
-    if (restoredTask && (restoredTask.after?.length || restoredTask.predecessor_results?.length)) {
+    if (restoredTask.after?.length || restoredTask.predecessor_results?.length) {
       predecessorHandoff = await restoreTaskDependencyResults(userId, cid, restoredTask, tasks, rows);
     }
   }
-  if (!restoredTask && source.to.length > 1) {
-    return retryRestoreUnavailable(userId);
-  }
+  // An active checkpoint already owns the original skip notice. Keep the
+  // full hand-off for isolated recovery if that checkpoint changes in queue.
+  const resumeContext = mode === 'resume' && (activeTurnId || cliBindingBelongsToAttempt)
+    ? predecessorHandoff?.contextWithoutSkipped : undefined;
   const retryOfTaskId = restoredTask?.retry_of_task_id
     || (restoredTask && (restoredTask.parent_task_id
       || (restoredTask.created_by === 'user' && restoredTask.assignment_context)) ? restoredTask.task_id : undefined);
@@ -897,7 +996,7 @@ export async function resolveFailedTurnRetry(
         userGoal: typeof commanderSourceGoal === 'string'
           ? boundOrchestrationGoal(commanderSourceGoal)
           : String(commanderGoal.model_text || commanderGoal.text || '').slice(0, 6000),
-        agentTask: originalModelText.slice(0, 6000),
+        agentTask: taskModelText.slice(0, 6000),
         resumeInstruction: String(commanderRetry.resume_instruction || '').slice(0, 6000),
       }
     : undefined;
@@ -913,16 +1012,36 @@ export async function resolveFailedTurnRetry(
     JSON.stringify(target),
     '</retry-target>',
   ];
-  const recoveryContext = [
+  // Isolated recovery excludes the original turn from history. Restore the
+  // shared constraints without making the whole split this owner's task.
+  const splitBackground = restoredTask?.created_by === 'user' && restoredTask.assignment_context
+    && !source.dispatch && request.from === USER_ID && !request.dispatch && request.to?.length > 1
+    && sourceModelText !== taskModelText ? sourceModelText : undefined;
+  // Historical answers are data. In particular a recovered submission must
+  // never be dispatched or consumed as a new live form.
+  const clarificationContext = exchanges.length ? [JSON.stringify({
+    clarifications: exchanges.map(({ question, answer, values }) => ({
+      question: question.text, fields: question.form?.fields?.map(({ id, label }) => ({ id, label })),
+      user_answer: values ?? (answer.model_text || answer.text),
+    })),
+  }).replace(/</g, '\\u003c').replace(/>/g, '\\u003e')] : [];
+  const languageDirective = buildHostTurnLanguageDirective(resolveLanguageForUser(userId), true);
+  const recoveryContext = (background?: string) => [
     '<recovery-evidence>',
     JSON.stringify(recovery),
     '</recovery-evidence>',
-    'Original user request (quoted for objective continuity):',
-    JSON.stringify(originalModelText),
-    buildHostTurnLanguageDirective(resolveLanguageForUser(userId), true),
+    ...(background ? [
+      'Original user message (quoted background only):',
+      JSON.stringify(background).replace(/</g, '\\u003c').replace(/>/g, '\\u003e'),
+      'Retry only this assigned task:',
+    ] : ['Original user request (quoted for objective continuity):']),
+    JSON.stringify(taskModelText),
+    ...clarificationContext,
+    languageDirective,
   ];
-  const savedAttemptRows = [...relatedAttemptRows, ...attemptRows];
-  const relatedToolEvidence = retryProcessToolEvidence(relatedAttemptRows);
+  const priorRows = [...questionRows, ...relatedAttemptRows];
+  const savedAttemptRows = [...priorRows, ...attemptRows];
+  const relatedToolEvidence = retryProcessToolEvidence(priorRows);
   const updates = retrySendNowMessages(rows, failed, source, originalSource, tasksById);
   const acknowledgedHere = new Set(tasks.filter(task =>
     failed.turn_id && task.absorbed_into_turn_id === failed.turn_id).map(task => task.source_msg_id));
@@ -936,7 +1055,7 @@ export async function resolveFailedTurnRetry(
     'The original execution checkpoint is unavailable. Use the selected attempt’s evidence and original request. Check prior writes and external actions before acting. If their outcome cannot be verified, report the blocker.',
     '</task-retry>',
     ...targetContext,
-    ...recoveryContext,
+    ...recoveryContext(splitBackground),
     ...retrySendNowContext(updates),
     JSON.stringify({
       ...savedAttemptEvidence(savedAttemptRows, {
@@ -950,7 +1069,12 @@ export async function resolveFailedTurnRetry(
   const retryResources = (messages: GroupMessage[]) => {
     const attachments = [...new Set(messages.flatMap(row => row.attachments || []))];
     const references = new Map<string, ChatMessageReference>();
+    const cards = new Map<string, string>();
     for (const row of messages) {
+      if (row.todo_cards?.length) {
+        const quote = historicalTodoCards(row);
+        if (quote) cards.set(row.id, quote);
+      }
       for (const reference of row.references || []) {
         const key = JSON.stringify([reference.source_cid, reference.source_msg_id]);
         if (!references.has(key)) references.set(key, reference);
@@ -959,16 +1083,24 @@ export async function resolveFailedTurnRetry(
     return {
       ...(attachments.length ? { attachments } : {}),
       ...(references.size ? { references: [...references.values()] } : {}),
+      ...(cards.size ? { retryTodoContext: [...cards.values()].join('\n') } : {}),
     };
   };
   const retrySelections = (messages: GroupMessage[]) => messages.flatMap(row => row.use_selections || []);
-  const recoveryResources = retryResources([originalSource, ...updates]);
-  const fallbackSelections = retrySelections([source, ...updates]);
-  const useSelections = retrySelections([source, ...appliedUpdates]);
-  const modelText = mode === 'restart' ? [originalModelText, ...retrySendNowContext(updates)].join('\n\n')
+  const inputs = [request, ...exchanges.map(entry => entry.answer)];
+  const selectionInputs = exchanges.length ? inputs : [source];
+  const recoveryResources = retryResources([...inputs, ...updates]);
+  // Native restarts already project the original messages. CLI restarts and
+  // isolated recovery cut history before the request. A live checkpoint only
+  // needs updates it hasn't consumed. Always keep full input for fallback.
+  const attemptResources = mode === 'resume' ? retryResources(resumedUpdates) : { ...recoveryResources };
+  if (mode === 'restart' && !cliRuntime) delete attemptResources.retryTodoContext;
+  const fallbackSelections = retrySelections([...selectionInputs, ...updates]);
+  const useSelections = retrySelections([...selectionInputs, ...appliedUpdates]);
+  const modelText = mode === 'restart' ? [taskModelText, ...clarificationContext, ...retrySendNowContext(updates)].join('\n\n')
     : mode === 'recover' ? fallbackText
     : ['<task-retry mode="resume">', RETRY_MODEL_INSTRUCTIONS, '</task-retry>',
-      ...targetContext, ...recoveryContext, ...retrySendNowContext(resumedUpdates)].join('\n\n');
+      ...targetContext, ...recoveryContext(), ...retrySendNowContext(resumedUpdates)].join('\n\n');
 
   return {
     ok: true,
@@ -988,11 +1120,10 @@ export async function resolveFailedTurnRetry(
         retryOriginalMessageId: originalSource.id,
         retryOfMessageId: failed.id,
         ...(updates.length ? { retrySteerMessageIds: updates.map(row => row.id) } : {}),
-        retrySourceMessageId: mode === 'resume' ? source.id : originalSource.id,
+        retrySourceMessageId: mode === 'recover' ? request.id : mode === 'resume' ? source.id : originalSource.id,
         ...(automaticTodoTarget ? { automaticTodoTarget } : {}),
         ...(retryOfTaskId ? { retryOfTaskId } : {}),
         ...(mode === 'resume' && failed.turn_id ? { retryFailedTurnId: failed.turn_id } : {}),
-        ...(retryOfTaskId ? { retryOfTaskId } : {}),
         ...(source.image_studio_native_png ? { imageStudioNativePng: true as const } : {}),
         retryUncertainOperationCount: recovery.uncertain_operation_count,
         ...(restoredTask ? { taskInstruction: restoredTask.instruction,
@@ -1000,7 +1131,7 @@ export async function resolveFailedTurnRetry(
           ...(restoredTask.after?.length ? { completedPredecessorTaskIds: restoredTask.after.slice() } : {}),
         } : {}),
         ...(predecessorHandoff ? {
-          predecessorContext: predecessorHandoff.context,
+          predecessorContext: resumeContext ?? predecessorHandoff.context,
           predecessorResults: predecessorHandoff.results,
           predecessorHistoryRecords: predecessorHandoff.historyRecords,
         } : {}),
@@ -1022,14 +1153,17 @@ export async function resolveFailedTurnRetry(
         ...(mode === 'restart' && !cliRuntime ? { expectedResumeTurn: { activeTurnId: null } } : {}),
         ...(mode !== 'recover' ? { retryFallback: {
           modelText: fallbackText,
-          originalMessageId: originalSource.id,
+          originalMessageId: request.id,
+          ...(resumeContext !== undefined ? { predecessorContext: predecessorHandoff!.context } : {}),
           ...recoveryResources,
           ...(updates.length ? { steerMessageIds: updates.map(row => row.id) } : {}),
           ...(updates.length && fallbackSelections.length ? { useSelections: fallbackSelections } : {}),
           ...(cliRuntime ? { cli: cliRuntime } : {}),
+          ...(mode === 'restart' && cliRuntime && failed.failure_code === 'cli_session_start_timeout'
+            && failed.execution_not_started === true ? { preserveCliSession: true as const } : {}),
         } } : {}),
         ...(useSelections.length ? { use_selections: useSelections } : {}),
-        ...(mode === 'resume' ? retryResources(resumedUpdates) : recoveryResources),
+        ...attemptResources,
       },
     },
   };
@@ -1072,7 +1206,8 @@ function retryDedupeKey(userId: string, cid: string, failedMessageId: string): s
 async function _retryStillPending(userId: string, cid: string, retryMsgId: string): Promise<boolean> {
   try {
     const rows = await busListConversationTasks(userId, cid);
-    return rows.some((row) => row.source_msg_id === retryMsgId
+    // Editing a queued retry detaches its retry lineage but reuses the bubble id.
+    return rows.some((row) => row.source_msg_id === retryMsgId && !row.instruction_revision
       && PENDING_RETRY_TASK_STATUSES.has(row.status));
   } catch (err) {
     log.warn('retry dedupe board lookup failed', { error: logErrorRef(err) });
@@ -1113,7 +1248,7 @@ export async function retryFailedTurn(
     return { ok: true, msg, mode: resolved.value.mode };
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === FAILED_TURN_RETRY_ACTOR_UNAVAILABLE) {
-      return retryRestoreUnavailable(input.userId);
+      return retryRestoreUnavailable(input.userId, 'retry_actor_unavailable');
     }
     log.error('failed-turn retry failed', { error: logErrorRef(err) });
     return { ok: false, error: (err as Error).message || String(err), retry_unconfirmed: true };
@@ -1155,12 +1290,28 @@ export async function listTasks(userId: string, cid: string) {
     ...(recoveredRows.length ? { recovered: recoveredRows } : {}) };
 }
 
+// Retire the old selection before the queue stops hiding it from the composer.
+// A failed edit still has its queue record and files, and can be retried.
+async function releaseQueuedSelections(
+  userId: string, cid: string, taskId: string, recovered: GroupMessage | undefined,
+  keep: readonly string[] = [],
+) {
+  const owner = recovered ?? (await busListConversationTasks(userId, cid)).find(task =>
+    task.task_id === taskId && task.created_by === 'user' && task.status === 'queued');
+  const removed = owner?.attachments?.filter(name => !keep.includes(name));
+  if (removed?.length) {
+    const { releaseAttachmentSelections } = await import('../chat_attachments');
+    await releaseAttachmentSelections(userId, cid, removed);
+  }
+}
+
 export async function cancelTask(userId: string, cid: string, taskId: string) {
   if (!safeId(cid) || !safeId(taskId)) {
     return { ok: false as const, error: 'invalid arguments' };
   }
   return fileEditLock(path.join(queuedMessageRecoveryDir(userId, cid), taskId)).runExclusive(async () => {
     const recovered = (await listQueuedMessageRecoveries(userId, cid)).find(record => record.message.id === taskId);
+    await releaseQueuedSelections(userId, cid, taskId, recovered?.message);
     if (recovered) {
       await forgetQueuedMessage(userId, cid, taskId);
       return { ok: true, scope: 'queued' as const };
@@ -1198,13 +1349,15 @@ export function cancelTaskEdit(userId: string, cid: string, taskId: string) {
 
 export async function editTask(
   userId: string, cid: string, taskId: string, instruction: string, expectedInstruction: string,
-  resources?: Pick<SendInput, 'attachments' | 'references' | 'use_selections' | 'model_text'>,
+  resources?: Pick<SendInput, 'attachments' | 'references' | 'use_selections' | 'model_text' | 'queue_parts' | 'todo_cards'>,
 ) {
   if (!safeId(cid) || !safeId(taskId) || typeof instruction !== 'string'
     || !instruction.trim() || typeof expectedInstruction !== 'string') {
     return { ok: false as const, error: 'invalid arguments' };
   }
   if (resources && ((resources.model_text !== undefined && typeof resources.model_text !== 'string')
+    || (resources.queue_parts !== undefined && !Array.isArray(resources.queue_parts))
+    || (resources.todo_cards !== undefined && !Array.isArray(resources.todo_cards))
     || !Array.isArray(resources.attachments)
     || resources.attachments.some((name) => typeof name !== 'string' || !name || /[/\\\0]/.test(name) || name === '.' || name === '..')
     || !Array.isArray(resources.references) || !Array.isArray(resources.use_selections))) {
@@ -1219,10 +1372,13 @@ export async function editTask(
       if (attachments?.some(name => !resolveAttachmentAbsPath(userId, cid, name).ok)) {
         return { ok: false as const, error: 'attachment_unavailable' };
       }
+      await releaseQueuedSelections(userId, cid, taskId, recovered.message, attachments);
       const result = await send({ userId, cid, text: instruction,
         forceTo: [recovered.recipient.id], queuedRecoveryId: taskId, client_msg_id: `queue-recovery-${taskId}`,
         attachments, use_selections: resources?.use_selections ?? recovered.message.use_selections,
+        queue_parts: resources ? resources.queue_parts : recovered.queue_parts,
         references: resources?.references ?? recovered.message.references,
+        todo_cards: resources?.todo_cards ?? recovered.message.todo_cards,
         model_text: resources ? resources.model_text : recovered.message.model_text,
       });
       const message = result.msg as (GroupMessage & { persisted?: boolean }) | undefined;
@@ -1235,8 +1391,10 @@ export async function editTask(
       ...(resources.model_text?.trim() ? { model_text: resources.model_text } : {}),
       use_selections: resources.use_selections,
       references: await resolveMessageReferences(userId, resources.references, cid),
+      ...(resources.todo_cards ? { todo_cards: await resolveChatTodoCards(userId, resources.todo_cards) } : {}),
     } : undefined;
-    return busEditConversationTask(userId, cid, taskId, instruction, expectedInstruction, resolved);
+    if (resolved) await releaseQueuedSelections(userId, cid, taskId, undefined, resolved.attachments);
+    return busEditConversationTask(userId, cid, taskId, instruction, expectedInstruction, resolved, resources?.queue_parts);
   });
 }
 
@@ -1283,11 +1441,8 @@ export async function reassignTask(
   return busReassignConversationTask(userId, cid, taskId, assigneeId);
 }
 
-/** D9 UI half: the composer chip's explicit selection sets the floor
- * directly instead of synthesizing a hidden `@name` prefix into the next
- * message. 'commander' resets the floor; an agent id must be a real,
- * enabled Agent available in the conversation scope (no silent redirects). */
-export async function setFloor(userId: string, cid: string, actorId: string | string[]) {
+/** Validate the requested recipient against the live local conversation scope. */
+export async function validateFloor(userId: string, cid: string, actorId: string | string[]) {
   if (!safeId(cid)) return { ok: false as const, error: 'invalid cid' };
   const ids = [...new Set((Array.isArray(actorId) ? actorId : [actorId])
     .map((id) => String(id || '').trim()))];
@@ -1314,9 +1469,16 @@ export async function setFloor(userId: string, cid: string, actorId: string | st
       return { ok: false as const, error: 'unknown agent' };
     }
   }
+  return { ok: true as const, ids };
+}
+
+/** Apply an explicit choice from the conversation composer. */
+export async function setFloor(userId: string, cid: string, actorId: string | string[]) {
+  const target = await validateFloor(userId, cid, actorId);
+  if (!target.ok) return target;
   await seedReservedActors(userId, cid);
-  const state = await setActiveRecipients(userId, cid, ids, 'user_selection');
-  log.info(`floor set via chip user=${maskId(userId)} cid=${maskId(cid)} recipients=${ids.length}`);
+  const state = await setActiveRecipients(userId, cid, target.ids, 'user_selection');
+  log.info(`floor set via chip user=${maskId(userId)} cid=${maskId(cid)} recipients=${target.ids.length}`);
   return { ok: true as const, state };
 }
 
@@ -1557,14 +1719,14 @@ function formWithDeliveryReceipt(form: ChatFormPayload, message: GroupMessage): 
 async function deliverFormAnswer(input: SendInput, answer: NonNullable<ReturnType<typeof decodeSubmission>>): Promise<SendResult> {
   const { userId, cid } = input;
   const file = mainJsonlFile(userId, cid);
-  const unavailable: SendResult = { ok: false, error: t('errors.task_restore_unavailable'), admission_rejected: true };
+  const unavailable: SendResult = rejectSend('form_unavailable', t('errors.task_restore_unavailable'));
   return fileEditLock(`${file}.form-delivery-${answer.form_id}`).runExclusive(async () => {
     const queued = await queuedUserMessages(userId, cid);
     const rows = await readJsonl<GroupMessage>(file, 100_000, { strict: true });
     const index = rows.findIndex(row => row?.form?.form_id === answer.form_id && !row.deleted_at);
     const question = rows[index];
     const form = question?.form;
-    if (!form || form.agent_id !== answer.agent_id || (!form.submitted && !form.submission_pending)
+    if (!form || form.closed_by_reply || form.agent_id !== answer.agent_id || (!form.submitted && !form.submission_pending)
       || !isDeepStrictEqual(form.values || {}, answer.values)) return unavailable;
 
     const key = `${form.agent_id}:${form.form_id}`;
@@ -1576,13 +1738,14 @@ async function deliverFormAnswer(input: SendInput, answer: NonNullable<ReturnTyp
     if (waiting) return { ok: true, msg: { ...waiting, persisted: false } as GroupMessage };
     if (input.forceTo?.length && (input.forceTo.length !== 1 || input.forceTo[0] !== form.agent_id)) return unavailable;
 
-    const result = await sendUserMessage({ ...input, forceTo: [form.agent_id], steerActiveTurn: false }, {
+    const result = await sendUserMessage({ ...input, forceTo: [form.agent_id], steerActiveTurn: false,
+      ...(question.region_item ? { region_reply_to: question.id } : {}) }, {
       ...(form.agent_id !== USER_ID && question.task_id ? { taskId: question.task_id } : {}),
       persisted: async (message) => {
         try {
           const updated = await rewriteJsonlLine<GroupMessage>(file, index, (record) => {
             if (record?.id !== question.id || record.deleted_at || record.form?.form_id !== form.form_id
-              || record.form.submission_message_id) return null;
+              || record.form.submission_message_id || record.form.closed_by_reply) return null;
             return { ...record, form: formWithDeliveryReceipt(record.form, message) };
           });
           if (!updated.ok) log.warn('form delivery receipt could not update the saved form');
@@ -1608,8 +1771,8 @@ async function deliverFormAnswer(input: SendInput, answer: NonNullable<ReturnTyp
  * user message. Pre-existing submitted forms reopen only when their exact
  * task still waits for that same form and no answer has reached it. */
 export async function projectFormDelivery(userId: string, cid: string, history: GroupMessage[]): Promise<GroupMessage[]> {
-  const staged = history.filter(row => row.form?.submission_pending);
-  const possibleLegacy = history.filter(row => row.form?.submitted && !row.form.submission_message_id && row.task_id);
+  const staged = history.filter(row => row.form?.submission_pending && !row.form.closed_by_reply);
+  const possibleLegacy = history.filter(row => row.form?.submitted && !row.form.closed_by_reply && !row.form.submission_message_id && row.task_id);
   if (!staged.length && !possibleLegacy.length) return history;
   const waiting = possibleLegacy.length ? await busListConversationTasks(userId, cid) : [];
   const candidates = new Set([...staged, ...possibleLegacy.filter(row => waiting.some(task =>
@@ -1669,6 +1832,7 @@ export async function markFormSubmittedAndDispatch(
     if (!target.form || target.form.form_id !== formId) {
       return { ok: false, error: 'form id mismatch' };
     }
+    if (target.form.closed_by_reply) return { ok: false, error: t('errors.task_restore_unavailable') };
 
     if (target.form.submitted || target.form.submission_pending) {
       const storedValues = target.form.values && typeof target.form.values === 'object'
@@ -1712,6 +1876,22 @@ export async function markFormSubmittedAndDispatch(
     }
 
     const agentId = target.form.agent_id;
+
+    if (target.form.configured_video_quote) {
+      const choice = values.configured_video_decision;
+      if (choice !== 'accept' && choice !== 'pause') return { ok: false, error: t('errors.form_input_invalid') };
+      try {
+        const { answerConfiguredQuote } = await import('../video_production_budget');
+        const saved = await answerConfiguredQuote({
+          userId, scope: cid, id: target.form.configured_video_quote,
+          accepted: choice === 'accept', formMessageId: msgId,
+        });
+        if (!saved) return { ok: false, error: t('video_budget.stale') };
+      } catch (err) {
+        log.warn('video quote decision could not be saved', { error: logErrorSummary(err) });
+        return { ok: false, error: t('errors.form_input_invalid') };
+      }
+    }
 
     // Coding-agent contract: commit the validated cwd before consuming the
     // form. A state write failure therefore has zero transcript/session side

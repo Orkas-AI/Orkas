@@ -190,16 +190,19 @@ for (const variant of variants) test(`keeps foreground usable during ${variant.t
     await page.locator('#search-input').press('Escape');
     const measureSwitch = async (cid: string, marker: string) => {
       await page.evaluate(({ cid, marker }) => {
-        const row = document.querySelector(`#conversation-list .conv-item[data-cid="${cid}"]`)!;
         const state = { start: -1, paintMs: -1, observer: null as any };
-        const click = () => { state.start = performance.now(); };
-        row.addEventListener('click', click, true);
+        // Background task activity re-renders the sidebar rows, so a listener
+        // on the current row element can miss the click on its replacement.
+        const click = (event: Event) => {
+          if ((event.target as Element | null)?.closest?.(`#conversation-list .conv-item[data-cid="${cid}"]`)) state.start = performance.now();
+        };
+        document.addEventListener('click', click, true);
         state.observer = new MutationObserver(() => {
           if (state.start < 0 || !document.getElementById('chat-history')?.textContent?.includes(marker)) return;
           state.observer.disconnect(); requestAnimationFrame(() => { state.paintMs = performance.now() - state.start; });
         });
         state.observer.observe(document.getElementById('chat-history')!, { subtree: true, childList: true, characterData: true });
-        (window as any).__switchProbe = { state, cleanup() { row.removeEventListener('click', click, true); state.observer.disconnect(); } };
+        (window as any).__switchProbe = { state, cleanup() { document.removeEventListener('click', click, true); state.observer.disconnect(); } };
       }, { cid, marker });
       await page.locator(`#conversation-list .conv-item[data-cid="${cid}"]`).click();
       await expect(page.locator('#chat-history')).toContainText(marker);

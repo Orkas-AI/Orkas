@@ -1,0 +1,237 @@
+{
+  "subjects": [
+    {
+      "id": "obj1",
+      "kind": "product",
+      "look": "A fictional, empty Moroccan courtyard with honey-coloured plaster horseshoe arches, a long turquoise reflecting pool, square sandstone pillars, teal mosaic trim and one potted orange tree. Clear morning light.",
+      "asset": "frame-01"
+    }
+  ],
+  "language": "en",
+  "model": "generic",
+  "output": "video",
+  "scope": "sequence",
+  "production": {
+    "video": "off"
+  },
+  "title": "Three Ways to Frame a Courtyard",
+  "fps": 30,
+  "aspect": "9:16",
+  "look": "main",
+  "looks": [
+    {
+      "id": "main",
+      "name": "The amber court",
+      "light": "An early sun casts sharp arcs across the warm stone. Teal reflections cool the lower half.",
+      "palette": [
+        "#143936",
+        "#FEEDCB",
+        "#A44925",
+        "#71B5A7",
+        "#D6AB6E"
+      ]
+    }
+  ],
+  "creative": {
+    "goal": "Help travellers find three useful ways to frame a single place.",
+    "audience": "English-speaking viewers interested in travel photography.",
+    "concept": "Three Ways to Frame a Courtyard · Travel photography.",
+    "story": "Ease toward the main arch and show the pool beyond. Move just far enough to separate the frame from the subject. Glide along the row of pillars. Lower the lens toward the surface as ripples cross the reflection. Bring in three numbered stills, taken from the arch, colonnade and pool. Hold the complete list for four seconds.",
+    "art": "An early sun casts sharp arcs across the warm stone. Teal reflections cool the lower half. A fictional, empty Moroccan courtyard with honey-coloured plaster horseshoe arches, a long turquoise reflecting pool, square sandstone pillars, teal mosaic trim and one potted orange tree. Clear morning light.",
+    "voice": "English titles only. No speech. Keep the picture understandable with the sound off.",
+    "music": "Three clear plucked accents and the sound of water.",
+    "materials": "1 generated video source. Picture, music, sound effects and English text are separate. No speech is required.",
+    "edit": "Use a matched architectural palette for the arch, the corridor and the reflection. Hold three extracted views with English labels as a six-second saveable list.",
+    "notes": "The courtyard is an imagined location for a composition exercise. The last shot uses stills from the three preceding views. Update the reference frames and labels when replacing the location."
+  },
+  "shots": [
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s01",
+      "frames": 90,
+      "purpose": "Courtyard view",
+      "start": "The courtyard opens under a strip of sky.",
+      "action": "Ease toward the main arch and show the pool beyond.",
+      "end": "The whole court is visible.",
+      "scene": "The courtyard opens under a strip of sky. Ease toward the main arch and show the pool beyond. The whole court is visible.",
+      "camera": "Symmetrical establishing shot.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "A bright plucked note.",
+      "line": "",
+      "screen": "Three courtyard shots",
+      "need": "edit",
+      "accept": "Include the pool and the arch.",
+      "retries": 0,
+      "carry": "none",
+      "still": "frame-01",
+      "source": "arrival"
+    },
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s02",
+      "frames": 120,
+      "purpose": "Through the arch",
+      "start": "The arch surrounds the tree.",
+      "action": "Move just far enough to separate the frame from the subject.",
+      "end": "The courtyard sits within the arch.",
+      "scene": "The arch surrounds the tree. Move just far enough to separate the frame from the subject. The courtyard sits within the arch.",
+      "camera": "Keep the arch in view.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "Light footsteps.",
+      "line": "",
+      "screen": "Frame the arch",
+      "need": "edit",
+      "accept": "Keep the opening intact.",
+      "retries": 0,
+      "carry": "none",
+      "join": "cut",
+      "bridge": "Move closer to the arch.",
+      "still": "frame-02",
+      "source": "frame"
+    },
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s03",
+      "frames": 120,
+      "purpose": "Leading lines",
+      "start": "Sun and shade repeat across a passage.",
+      "action": "Glide along the row of pillars.",
+      "end": "The far end of the passage draws the eye.",
+      "scene": "Sun and shade repeat across a passage. Glide along the row of pillars. The far end of the passage draws the eye.",
+      "camera": "Low, straight tracking move.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "A second light accent.",
+      "line": "",
+      "screen": "Follow the lines",
+      "need": "edit",
+      "accept": "Keep the pillars straight.",
+      "retries": 0,
+      "carry": "none",
+      "join": "cut",
+      "bridge": "Cut to the shaded side of the court.",
+      "still": "frame-03",
+      "source": "lines"
+    },
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s04",
+      "frames": 120,
+      "purpose": "Pool reflection",
+      "start": "The pool reflects the arches.",
+      "action": "Lower the lens toward the surface as ripples cross the reflection.",
+      "end": "Water fills most of the image.",
+      "scene": "The pool reflects the arches. Lower the lens toward the surface as ripples cross the reflection. Water fills most of the image.",
+      "camera": "Low view from the pool edge.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "Small water ripples.",
+      "line": "",
+      "screen": "Find the reflection",
+      "need": "edit",
+      "accept": "Keep the ripples clear of the lettering.",
+      "retries": 0,
+      "carry": "none",
+      "join": "cut",
+      "bridge": "Carry the turquoise trim to the pool.",
+      "still": "frame-04",
+      "source": "pool"
+    },
+    {
+      "subjects": [
+        "obj1"
+      ],
+      "id": "s05",
+      "frames": 180,
+      "purpose": "Save the three views",
+      "start": "One still from each view is ready.",
+      "action": "Bring in three numbered stills, taken from the arch, colonnade and pool. Hold the complete list for four seconds.",
+      "end": "A single checklist holds for reading.",
+      "scene": "One still from each view is ready. Bring in three numbered stills, taken from the arch, colonnade and pool. Hold the complete list for four seconds. A single checklist holds for reading.",
+      "camera": "Three frames from the film.",
+      "focus": "center",
+      "motion": "still",
+      "sound": "Sustain the last notes.",
+      "line": "",
+      "screen": "Three views to save",
+      "need": "graphics",
+      "accept": "Retain all three labels long enough to read.",
+      "retries": 0,
+      "carry": "none",
+      "join": "cut",
+      "bridge": "Use the actual three views.",
+      "still": "frame-05",
+      "framing": {
+        "asset": "frame-s05",
+        "frame": 37,
+        "scene": "videos/main/index.html"
+      }
+    }
+  ],
+  "mode": "smart",
+  "next": "produce",
+  "handoff": true,
+  "project": "a594fc69-b9d3-4881-9b98-1ebe1b9c3d95",
+  "sources": {
+    "arrival": {
+      "asset": "arrival",
+      "origin": "edited",
+      "sha256": "b68f56f757670789bd08a5dee957b38e49083cd1955d24290ad227e420289464"
+    },
+    "frame": {
+      "asset": "frame",
+      "origin": "edited",
+      "sha256": "d6640a79a8004e212c653fa75e23a1d7ffc731100fb4166922182d838764f2b7"
+    },
+    "lines": {
+      "asset": "lines",
+      "origin": "edited",
+      "sha256": "e84564d7125d75cf963fc769d2d86e2493255d85ca039b69bdf0e2746a2744ac"
+    },
+    "pool": {
+      "asset": "pool",
+      "origin": "edited",
+      "sha256": "2f5213b8f621dfba32bf846f8d4ac6b79f97bf70be398f38036d0360ec8fcb31"
+    }
+  },
+  "affected": [
+    "s01",
+    "s02",
+    "s03",
+    "s04",
+    "s05"
+  ],
+  "check_locked": [],
+  "tasks": {
+    "s01": "visual",
+    "s02": "visual",
+    "s03": "visual",
+    "s04": "visual",
+    "s05": "visual"
+  },
+  "samples": {},
+  "hashes": {
+    "frame-01": "08236c65ce3462e2fd6feb11d61dd1106cfcb2065f0b3b0e30002f0844ed41ac",
+    "frame-02": "75d62d9683c64512c56cf4a343a3af25e840952071a1fb38224a0394b5627927",
+    "frame-03": "7977697e055f187489a4634c9cd97abe9f2f7e2a5c92d6a77cd27ed48e6f880d",
+    "frame-04": "1c68b5650263f7b948459f42084d07e4d853b6f42c696f41349de60bce4c8bbc",
+    "frame-05": "df13b47a6057776b6026ceabb3c1c18aaf9dbc2497e34d41c98498eb0f5cf297",
+    "frame-s05": "0cc99ba75eb053316f05f520315997053bef79f175b7c955274b0a82ac8114f1"
+  },
+  "sceneHashes": {
+    "videos/main/index.html": "e0bfdb27d815aaf2ab7db47c95ecf926890c238cd14bb3227238834dcd84b945"
+  },
+  "number": 2,
+  "approvedAt": "2026-12-20T17:29:16.366Z",
+  "revision": "3408fd7bf0d26bb97c6885e94b29497f6924ea584ffe7ae1be66825db4b1af03"
+}

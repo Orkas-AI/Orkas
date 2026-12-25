@@ -108,6 +108,7 @@ describe('conversation terminal and media presentation', () => {
       'conversation:media_materialized',
       'conversation:task_terminal',
       'conversations:automation_run_ended',
+      'conversations:recording-saved',
       'projects:tasks-changed',
     ]);
     pushHandlers['conversation:task_terminal'](terminal);

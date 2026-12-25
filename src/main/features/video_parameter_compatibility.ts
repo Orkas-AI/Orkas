@@ -1,6 +1,6 @@
 /** Native request settings are distinct from the desired, locally finished output.
  * Pure and shared by production quotation, every generation entry point and the VideoStudio canvas. */
-import { VEO_DURATIONS, VIDEO_MODEL_SPECS, isSeedance25Model, videoModelSpec, type VideoModelSpec } from './video_models';
+import { VEO_DURATIONS, VIDEO_MODEL_SPECS, videoModelSpec, type VideoModelSpec } from './video_models';
 
 export interface VideoParameterInput {
   duration?: number;
@@ -95,7 +95,7 @@ export function fitVideoParameters<T extends VideoParameterInput>(wanted: T, pro
       actual.ratio = fixed.reduce((best, value) => Math.abs(Math.log(numericRatio(value) / shape)) < Math.abs(Math.log(numericRatio(best) / shape)) ? value : best, fixed[0]);
     }
   }
-  if (nativeProvider === 'doubao' && isSeedance25Model(model) && wanted.operation === 'edit') {
+  if ((spec.seedanceExplicitEdit || spec.happyWan) && wanted.operation === 'edit') {
     actual.duration = -1;
     actual.ratio = 'adaptive';
   }

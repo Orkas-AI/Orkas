@@ -34,6 +34,7 @@ function harness() {
   const elements: Record<string, any> = {
     'panel-auto': {},
     'auto-row-project': { hidden: false },
+    'auto-title-input': { value: '' },
     'auto-recipient-name': { textContent: '', setAttribute() {}, removeAttribute() {} },
     'auto-task-input': { value: '', closest: () => null, dispatchEvent() {} },
     'auto-submit-btn': { dataset: {}, disabled: false, addEventListener() {} },
@@ -48,10 +49,16 @@ function harness() {
     _projectsCache: ['p1', 'p2', 'p3'].map(project_id => ({ project_id })),
     _aiSelectMount: (el: any, config: any) => {
       let value = config.value;
+      let selection: string[] = [];
+      let multiple = false;
       controls.set(el.id, next => { value = next; config.onChange?.(next); });
       return {
         getValue: () => value, setValue: (next: string) => { value = next; },
-        setOptions() {}, setSelection() {}, close() {},
+        setOptions(_options: unknown, opts?: { value?: string }) {
+          if (opts?.value !== undefined) value = opts.value;
+        },
+        setSelection(values: string[], multi: boolean) { selection = values; multiple = multi; },
+        getValues: () => selection, isMultiple: () => multiple, close() {},
       };
     },
     _autoDatePickerMount: () => null,
@@ -69,6 +76,13 @@ function harness() {
     open, close: () => context._hideAutoDialog(),
     pick: (recipient: typeof agentA) => context.window._autoOnRecipientPicked(recipient),
     project: (id: string) => controls.get('project')!(id),
+    refreshProjects(ids: string[], removed = '') {
+      context._projectsCache = ids.map(project_id => ({ project_id }));
+      context.window.refreshAutoProjectOptions(removed);
+    },
+    scope: () => context.window._autoGetProjectId(),
+    projectVisible: () => !elements['auto-row-project'].hidden,
+    rename: (title: string) => { elements['auto-title-input'].value = title; },
     name: () => elements['auto-recipient-name'].textContent,
     requests, saves,
     async settle(index: number, result: unknown) {
@@ -85,6 +99,73 @@ function harness() {
     },
   };
 }
+
+describe('Automation project edits', () => {
+  const task = { id: 'task1', project_id: 'p2', title: 'Original', content: 'Review the project',
+    schedule: { type: 'daily', hour: 9, minute: 0 }, created_at: '2026-10-18T12:00:00Z' };
+
+  it.each([
+    { projects: [], entry: 'empty list' },
+    { projects: ['p1'], entry: 'partial list' },
+    { projects: ['p2'], entry: 'full list' },
+    { projects: ['p2'], entry: 'project detail', projectId: 'p2' },
+  ])('renames without rewriting the project from $entry', async ({ projects, projectId }) => {
+    const form = harness();
+    form.refreshProjects(projects);
+    form.open({ task, projectId });
+    form.rename('Renamed');
+    expect(form.scope()).toBe('p2');
+    await form.save();
+    expect(form.saves[0].payload.updates).toEqual({
+      title: 'Renamed', editorBase: { title: 'Original', created_at: task.created_at },
+    });
+    expect(form.saves[0].payload.updates).not.toHaveProperty('project_id');
+  });
+
+  it.each([
+    { type: 'weekly', weekdays: [5, 2] },
+    { type: 'monthly', days: [20, 1] },
+  ])('does not resubmit an unchanged $type selection sorted by the picker', async schedule => {
+    const form = harness();
+    form.open({ task: { ...task, schedule: { ...schedule, hour: 9, minute: 0 } } });
+    form.rename('Renamed');
+    await form.save();
+    expect(form.saves[0].payload.updates).toEqual({
+      title: 'Renamed', editorBase: { title: 'Original', created_at: task.created_at },
+    });
+  });
+
+  it.each([['p3', 'p3'], ['', null]] as const)('saves an explicit choice of "%s" across refresh', async (choice, saved) => {
+    const form = harness();
+    form.open({ task });
+    form.project(choice);
+    form.refreshProjects([]);
+    await form.save();
+    expect(form.saves[0].payload.updates).toHaveProperty('project_id', saved);
+  });
+
+  it('drops a deleted destination without moving the task to Global', async () => {
+    const form = harness();
+    form.open({ task });
+    form.project('p3');
+    form.refreshProjects(['p2'], 'p3');
+    expect(form.scope()).toBe('p2');
+    await form.save();
+    expect(form.saves[0].payload.updates).not.toHaveProperty('project_id');
+  });
+
+  it('keeps a new destination visible on a Global task when the list becomes unavailable', async () => {
+    const form = harness();
+    form.open({ task: { ...task, project_id: null } });
+    form.project('p3');
+    form.refreshProjects([]);
+    expect(form.projectVisible()).toBe(true);
+    expect(form.scope()).toBe('p3');
+    form.project('');
+    await form.save();
+    expect(form.saves[0].payload.updates).not.toHaveProperty('project_id');
+  });
+});
 
 describe('Automation recipient project changes', () => {
   it('saves the newly chosen Agent when an earlier scope check returns late', async () => {
@@ -126,8 +207,15 @@ describe('Automation recipient project changes', () => {
     expect(form.name()).toBe(agentA.name);
     await form.save();
     expect(form.saves[0]).toMatchObject({ channel: 'autoTasks.update', payload: {
-      taskId: task.id, updates: { project_id: 'p2', recipient: agentA },
+      taskId: task.id,
     } });
+    // The selected Agent survives locally and must not overwrite a newer saved choice.
+    expect(form.saves[0].payload.updates).not.toHaveProperty('recipient');
+    expect(form.saves[0].payload.updates).not.toHaveProperty('project_id');
+    form.open({ task });
+    form.pick(agentB);
+    await form.save();
+    expect(form.saves[1].payload.updates).toMatchObject({ recipient: agentB, editorBase: { recipient: agentA } });
   });
 
   it('retains the Agent on a failed lookup, but clears it on a later confirmed absence', async () => {

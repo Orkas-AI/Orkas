@@ -1,7 +1,7 @@
 ---
 name: data-analysis
-description_zh: "从文件、数据库、API、连接器、工具结果或混合来源的数据中形成可复核结论，覆盖指标汇总、分组比较、趋势与异常诊断、实验、预测和分析验证，并处理口径、数据质量与不确定性。用于需要从多条定量或结构化证据推导结论的任务；不用于仅制作表格格式、复述现成结论或普通资料检索。"
-description_en: "Analyze quantitative evidence: exact totals, comparisons, metric-change diagnosis, experiments and causal uncertainty. Excludes formatting-only work."
+description_zh: "即使只有少量数据，也可用于精确汇总、分段折算、按规则取整、方案比较和临界点计算。支持趋势分析、预测、实验与因果判断，不用于单纯的格式处理。"
+description_en: "Derive exact totals, prorate and round amounts, compare options or find thresholds even for small datasets. Assess trends, forecasts, experiments and causal claims, excluding formatting-only work."
 ---
 
 # Data Analysis
@@ -14,10 +14,12 @@ decision's risk.
 
 Apply three gates before analysis:
 
-- **Precision gate:** execute precision-preserving arithmetic before reporting
-  an exact monetary/ledger reconciliation or another result where ordinary
-  numeric arithmetic can lose meaningful digits. Reading values, profiling
-  them, or writing out arithmetic is not verification.
+- **Precision gate:** Even for a single record, execute the calculation for
+  proration across periods or tiers, rounding after aggregation, threshold
+  decisions, exact monetary or ledger reconciliation, or any result where
+  lost precision could change the outcome. Keep intermediate values exact
+  until the specified rounding step. Reading values, profiling them, or
+  writing out arithmetic is not verification.
 - **Method gate:** report no statistical interval, p-value, model coefficient,
   forecast, or probability unless an applicable method was executed and its
   assumptions are supported by the evidence. Calling a number rough or
@@ -63,15 +65,20 @@ applicable. Apply this to the final recommendation, not just the calculations.
    incompatible units, or shifted population/segment mix. State material
    exclusions and missing-value treatment. Narrow an unsupported claim instead
    of filling evidence gaps with speculation.
-4. **Compute reproducibly.** Use transparent direct arithmetic for a few visible
-   values when it is safely reviewable. Execute code, SQL, or spreadsheet
-   formulas for bulk transformations, statistical inference, fitted models,
-   precision-sensitive results, or when execution was requested. Reuse a bundled
-   calculation below when its assumptions fit; otherwise use the simplest suitable implementation.
+4. **Compute reproducibly.** Use direct arithmetic only for a few visible,
+   easily checked values when the precision gate does not apply.
+   Execute code, SQL, or spreadsheet formulas for precision-sensitive results,
+   bulk transformations, statistical inference, fitted models, or when
+   execution was requested. Reuse a bundled calculation below when its
+   assumptions fit. Otherwise use the simplest suitable implementation.
    Have the computation output the report-ready values with metric labels,
    units and denominators, including needed conversions and display rounding.
-   Reuse those values in the answer; keep exact money/counts internally. Do not
-   install a data-science stack merely for analysis.
+   Use computed values directly in answers and deliverables. When the user
+   specifies a fixed format directly or through a referenced specification,
+   have the computation emit that portion in final form where feasible.
+   Check its values and layout against the requirements and reuse the verified
+   portion without reformatting. Keep money and counts exact internally.
+   Do not install a data-science stack merely for analysis.
 5. **Challenge the headline.** Use an independent check capable of changing the
    conclusion: raw-component recomputation, reconciliation, record tracing,
    alternate grouping/baseline, or sensitivity analysis. Correct discrepancies;

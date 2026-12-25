@@ -4,6 +4,17 @@ import type { Locator } from '@playwright/test';
 import { openSidebarEntry, expect, test } from './fixtures/orkas';
 declare const currentCid: string;
 
+async function expectSingleLineHint(hint: Locator) {
+  const fitsOnOneLine = () => hint.evaluate(element => {
+    const text = document.createRange();
+    text.selectNodeContents(element);
+    const lineHeight = parseFloat(getComputedStyle(element).lineHeight);
+    return text.getBoundingClientRect().height < lineHeight * 1.5
+      && element.scrollWidth <= element.clientWidth + 1;
+  });
+  await expect.poll(fitsOnOneLine).toBe(true);
+}
+
 async function expectInlineErrorDetails(control: Locator) {
   const toggle = control.locator('.local-cli-upgrade-details');
   await expect(toggle).toHaveAttribute('aria-expanded', 'false');
@@ -100,6 +111,9 @@ else if (process.argv.includes('update')) {
   const detail = page.locator('#agents-detail-runtime .local-cli-upgrade-control');
   await expect(detail.locator('.local-cli-upgrade-btn')).toBeVisible();
   await expect(page.locator('#agents-detail-cli-settings [data-role="model"]')).toBeVisible({ timeout: 30_000 });
+  const modelUpdateHint = page.locator('#agents-detail-cli-model-update-hint');
+  await expect(modelUpdateHint).toHaveText('如果模型列表中没有最新模型，请点击上方的「升级 CLI」。');
+  await expectSingleLineHint(modelUpdateHint);
   await page.screenshot({ path: testInfo.outputPath('04-details-upgrade.png') });
   writeFileSync(modeFile, 'failure');
   await detail.locator('.local-cli-upgrade-btn').click();
@@ -185,7 +199,7 @@ else if (process.argv.includes('update')) {
   expect(readFileSync(updatesFile, 'utf8').trim().split('\n')).toHaveLength(6);
 });
 
-test('adapts supported CLI defaults and keeps unavailable selections out of upgrade recovery', async ({ cliOrkas }, testInfo) => {
+test('forwards Codex effort without account discovery and keeps unavailable selections out of upgrade recovery', async ({ cliOrkas }, testInfo) => {
   test.skip(process.platform === 'win32', 'Native POSIX fixture.');
   const app = cliOrkas; const page = app.page!;
   const bin = path.join(app.root, '.codex/packages/standalone/current/bin/codex');
@@ -199,14 +213,16 @@ if (process.argv.includes('update')) { setTimeout(()=>fs.writeFileSync(version, 
 else require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
   const m = JSON.parse(line); if (!m.method) return;
   fs.appendFileSync(${JSON.stringify(requests)}, JSON.stringify(m) + '\\n');
-  const result = m.method === 'config/read' ? { config: { model: 'gpt-6.1-sol', model_provider: 'openai' } }
-    : m.method === 'account/read' ? { account: { type: 'chatgpt' } }
-    : m.method === 'model/list' ? { data: [{ id: 'gpt-6.1-sol', model: 'gpt-6.1-sol', displayName: 'GPT-6.1 Sol', isDefault: true },
-      { id: 'gpt-6-sol', model: 'gpt-6-sol', displayName: 'GPT-6 Sol' }] }
-    : m.method === 'thread/start' ? { threadId: 'compat-thread' }
+  if (m.method === 'account/read' || (m.method === 'thread/start' && m.params.model === 'gpt-6.1-sol')) {
+    const error = m.method === 'account/read'
+      ? { code: -32603, message: 'workspace routing discovery timed out' }
+      : { code: -32602, message: 'Selected model unavailable' };
+    process.stdout.write(JSON.stringify({ id: m.id, error }) + '\\n');
+    return;
+  }
+  const result = m.method === 'thread/start' ? { threadId: 'compat-thread' }
     : m.method === 'turn/start' ? { turn: { id: 'compat-turn' } }
     : {};
-  if (['thread/start', 'turn/start'].includes(m.method) && m.params.model !== 'gpt-6-sol') process.exit(9);
   if (m.id !== undefined) process.stdout.write(JSON.stringify({ id: m.id, result }) + '\\n');
   if (m.method === 'turn/start') {
     process.stdout.write(JSON.stringify({ method: 'item/agentMessage/delta', params: {
@@ -227,19 +243,20 @@ else require('node:readline').createInterface({ input: process.stdin }).on('line
   await page.locator('#new-chat-btn').click();
   await page.locator('#new-chat-input').fill('@CodexModelCompatibility 检查版本兼容性');
   await page.locator('#new-chat-send-btn').click();
-  const failure = page.locator('#chat-history .chat-message[data-failure-code="model_unsupported"]');
+  const failure = page.locator('#chat-history .chat-message[data-failure-code="cli_protocol_failed"]');
   await expect(failure).toBeVisible({ timeout: 30_000 });
-  await expect(failure).toContainText('修改运行设置');
+  await expect(failure).toContainText('Selected model unavailable');
   await expect(failure).not.toContainText('升级');
   await expect(failure.locator('.local-cli-upgrade-btn')).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath('09-model-settings.png') });
   const before = readFileSync(requests, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  expect(before.map(row => row.method)).toContain('account/read');
-  expect(before.filter(row => ['thread/start', 'thread/resume', 'turn/start'].includes(row.method))).toEqual([]);
+  expect(before.filter(row => row.method === 'thread/start').map(row => row.params.model)).toEqual(['gpt-6.1-sol']);
+  expect(before.filter(row => ['thread/resume', 'turn/start'].includes(row.method))).toEqual([]);
   const saved = await app.invoke<any>('agents.get', { agent_id: created.agent.agent_id });
   expect(saved.agent.runtime.model_override).toBe('gpt-6.1-sol');
   const inherited = await app.invoke<any>('agents.create', {
-    name: 'CodexCompatibleDefault', description: 'CLI compatible defaults fixture', runtime: { kind: 'cli', cli: 'codex' },
+    name: 'CodexCompatibleDefault', description: 'CLI compatible defaults fixture',
+    runtime: { kind: 'cli', cli: 'codex', thinking_level: 'high' },
   });
   expect(inherited.ok).toBe(true);
   await page.locator('#new-chat-btn').click();
@@ -248,7 +265,11 @@ else require('node:readline').createInterface({ input: process.stdin }).on('line
   await expect(page.locator('#chat-history .chat-bubble').filter({ hasText: '兼容运行成功' })).toBeVisible({ timeout: 30_000 });
   await expect(page.locator('#chat-history .local-cli-upgrade-btn')).toHaveCount(0);
   const completed = readFileSync(requests, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  expect(completed.filter(row => row.method === 'turn/start').map(row => row.params.model)).toEqual(['gpt-6-sol']);
+  expect(completed.filter(row => ['config/read', 'account/read', 'model/list'].includes(row.method))).toEqual([]);
+  const turns = completed.filter(row => row.method === 'turn/start');
+  expect(turns).toHaveLength(1);
+  expect(turns[0].params).not.toHaveProperty('model');
+  expect(turns[0].params.effort).toBe('high');
   expect(readFileSync(version, 'utf8')).toBe('0.156.1');
   await page.screenshot({ path: testInfo.outputPath('10-compatible-default.png') });
 });
@@ -286,6 +307,9 @@ else if (process.argv.slice(2).join(' ') === 'update') {
   await app.electronApp!.evaluate((_electron, file) => { process.env.ORKAS_CLAUDE_PATH = file; }, bin);
   const detected = await app.invoke<any>('localAgents.detect', { type: 'claude' });
   expect(detected.entry).toMatchObject({ available: true, version: '2.1.112' });
+  // The runner's environment changed after app startup. Refresh the shared
+  // renderer discovery cache before the detail renders the new installation.
+  await page.evaluate(() => (window as any).loadLocalCliEntries({ force: true }));
   const created = await app.invoke<any>('agents.create', {
     name: 'ClaudeUpgradeDemo', description: 'Native CLI update fixture', runtime: { kind: 'cli', cli: 'claude' },
   });
@@ -361,7 +385,16 @@ else if (process.argv.slice(2).join(' ') === 'update') {
   await page.evaluate(async () => { await (window as any).setLang('en'); });
   await expect(control.locator('[role="status"]')).toHaveText('Already up to date');
   await expect(control.locator('.local-cli-upgrade-btn')).toHaveText('Upgrade CLI');
+  const modelUpdateHint = page.locator('#agents-detail-cli-model-update-hint');
+  await expect(modelUpdateHint).toHaveText('If the latest models are missing from the list, click “Upgrade CLI” above.');
+  await expectSingleLineHint(modelUpdateHint);
   await page.screenshot({ path: testInfo.outputPath('16-claude-up-to-date-en-narrow.png') });
+  for (const [locale, label] of [['fr', 'Mettre à jour le CLI'], ['ar', 'ترقية CLI']]) {
+    await page.evaluate(async lang => { await (window as any).setLang(lang); }, locale);
+    await expect(control.locator('.local-cli-upgrade-btn')).toHaveText(label);
+    await expect(modelUpdateHint).toContainText(label);
+    await expectSingleLineHint(modelUpdateHint);
+  }
   expect(readFileSync(calls, 'utf8')).toBe('update\nupdate\n');
   expect(app.readCliState().invocations).toHaveLength(0);
 });
@@ -427,6 +460,61 @@ else if (process.argv.slice(2).join(' ') === 'update') {
   expect(readFileSync(calls, 'utf8')).toBe('codex\nclaude\nclaude\n');
   expect(readFileSync(versions.codex, 'utf8')).toBe('0.159.3');
   expect(app.readCliState().invocations).toHaveLength(0);
+});
+
+test('upgrades MiniMax Code in place and makes it selectable in AI Team', async ({ cliOrkas }) => {
+  test.skip(process.platform === 'win32', 'POSIX global npm installation fixture.');
+  test.setTimeout(120_000);
+  const app = cliOrkas;
+  const page = app.page!;
+  const prefix = path.join(app.root, 'npm-prefix');
+  const packageRoot = path.join(prefix, 'lib/node_modules/@minimax-ai/code');
+  const directory = path.join(prefix, 'bin');
+  const bin = path.join(directory, 'mcode');
+  const entry = path.join(packageRoot, 'cli.js');
+  const version = path.join(app.root, 'mcode-version');
+  const calls = path.join(app.root, 'mcode-install-calls');
+  const node = process.env.ORKAS_TEST_NODE || process.execPath;
+  mkdirSync(packageRoot, { recursive: true });
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(version, '0.8.3');
+  writeFileSync(path.join(packageRoot, 'package.json'), JSON.stringify({ name: '@minimax-ai/code', bin: { mcode: 'cli.js' } }));
+  writeFileSync(entry, `#!${node}\nif (process.argv[2] !== '--version') process.exit(3);\nconsole.log(require('node:fs').readFileSync(${JSON.stringify(version)}, 'utf8'));`, { mode: 0o755 });
+  symlinkSync(entry, bin);
+  const expectedArgs = ['install', '--global', '@minimax-ai/code@latest', '--prefix', prefix, '--no-audit', '--no-fund',
+    '--registry', 'https://registry.npmjs.org/', '--include=optional', '--ignore-scripts=false', '--allow-scripts=@minimax-ai/code,better-sqlite3', '--foreground-scripts'];
+  writeFileSync(path.join(directory, 'npm'), `#!${node}\nconst fs = require('node:fs');
+    const args = process.argv.slice(2);
+    args[4] = fs.realpathSync(args[4]);
+    const expected = ${JSON.stringify(expectedArgs)};
+    expected[4] = fs.realpathSync(expected[4]);
+    require('node:assert/strict').deepEqual(args, expected);
+    fs.appendFileSync(${JSON.stringify(calls)}, 'install\\n');
+    fs.writeFileSync(${JSON.stringify(version)}, '0.8.4');`, { mode: 0o755 });
+  const otherTypes = Object.keys(require('../../src/renderer/shared/local-cli-defaults.js')).filter(type => type !== 'mcode');
+  await app.electronApp!.evaluate((_electron, paths) => {
+    process.env.ORKAS_MCODE_PATH = paths.bin;
+    process.env.PATH = `${paths.directory}:${process.env.PATH || ''}`;
+    for (const type of paths.otherTypes) process.env[`ORKAS_${type.toUpperCase()}_PATH`] = `${paths.directory}/missing-${type}`;
+  }, { bin, directory, otherTypes });
+  expect(await app.invoke('localAgents.detect', { type: 'mcode' })).toMatchObject({
+    entry: { available: false, version: '0.8.3', error: 'version_too_old' },
+  });
+  await page.evaluate(async () => { await (window as any).setLang('en'); });
+  await openSidebarEntry(page, '#agents-btn');
+  await page.locator('#agents-connect-cli-btn').click();
+  const row = page.locator('#agent-modal-ext-cli-upgrades [data-cli="mcode"]');
+  await expect(row.locator('.local-cli-upgrade-warning')).toContainText('0.8.3', { timeout: 30_000 });
+  await row.getByRole('button', { name: 'Upgrade MiniMax Code CLI' }).click();
+  await expect(row.getByRole('status')).toHaveText('Upgrade successful');
+  expect(readFileSync(calls, 'utf8')).toBe('install\n');
+  await page.locator('#agent-modal-ext-cli-select .ai-select-trigger').click();
+  const option = page.locator('.ai-select-popover:visible [data-value="mcode"]');
+  await expect(option).toContainText('MiniMax Code');
+  await expect(option).not.toHaveAttribute('aria-disabled', 'true');
+  await option.click();
+  await expect(page.locator('#agent-modal-ext-cli-select')).toHaveAttribute('data-value', 'mcode');
+  expect(await app.invoke('localAgents.detect', { type: 'mcode' })).toMatchObject({ entry: { available: true, version: '0.8.4' } });
 });
 
 test('groups outdated CLIs with their actions and contains installer errors through retry', async ({ cliOrkas }, testInfo) => {

@@ -8,6 +8,12 @@ const hit = (root: string, file: string, source: SearchFileHit['source'] = 'work
 const parse = (text: string) => JSON.parse(text.slice(text.indexOf('\n') + 1));
 
 describe('search_files root-relative output', () => {
+  it('keeps a physical @skill directory out of the logical namespace', () => {
+    const file = hit('/workspace', '/workspace/@skill/report.txt');
+    const result = parse(formatSearchFileResults([file], path.posix, '/workspace'));
+    expect(result.files[0].read_path).toBe('./@skill/report.txt');
+  });
+
   it.each([24, 200])('preserves all metadata and order for %i files without repeating the root', (count) => {
     const root = '/workspace/' + 'long-project-directory/'.repeat(6);
     const hits = Array.from({ length: count }, (_, i) => ({

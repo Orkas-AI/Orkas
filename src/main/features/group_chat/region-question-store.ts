@@ -13,10 +13,10 @@ import { fileEditLock } from '../../util/locks';
 import { conversationLayout } from '../../util/project-layout';
 import {
   RegionStateError, createDraft, readDraft, readBatch, batchForStorage, saveRegion, deleteRegion,
-  sealDraft, acceptBatch, markAcceptanceUnknown, rejectBatch, claimItem, settleItem,
+  sealDraft, acceptBatch, markAcceptanceUnknown, rejectBatch, claimItem, continueItem, settleItem,
   retryItem, recoverBatch, cancelBatch, cancelQueuedItem, canLocateRegion,
   type Region, type RegionSource, type RegionDraft, type RegionBatch,
-  type RegionAcceptance, type RegionItemResult,
+  type RegionAcceptance, type RegionExecution, type RegionItemResult,
 } from './region-question-state';
 
 const MAX_RECORD_BYTES = 4 * 1024 * 1024;
@@ -237,14 +237,22 @@ export function updateAcceptance(userId: string, cid: string, batchId: string, r
     return fail('invalid_receipt');
   });
 }
-export function claimBatchItem(userId: string, cid: string, batchId: string, regionId: string, attemptId: string): Promise<RegionBatch> {
-  return mutateBatch(userId, cid, batchId, batch => claimItem(batch, regionId, attemptId));
+export function claimBatchItem(userId: string, cid: string, batchId: string, regionId: string, attemptId: string, taskId?: string): Promise<RegionBatch> {
+  return mutateBatch(userId, cid, batchId, batch => claimItem(batch, regionId, attemptId, taskId));
 }
-export function settleBatchItem(userId: string, cid: string, batchId: string, regionId: string, attemptId: string, result: RegionItemResult): Promise<RegionBatch> {
-  return mutateBatch(userId, cid, batchId, batch => settleItem(batch, regionId, attemptId, result));
+export function continueBatchItem(
+  userId: string, cid: string, batchId: string, regionId: string, attemptId: string, previous: RegionExecution, turnId: string,
+): Promise<RegionBatch> {
+  return mutateBatch(userId, cid, batchId, batch => continueItem(batch, regionId, attemptId, previous, turnId));
 }
-export function retryBatchItem(userId: string, cid: string, batchId: string, regionId: string): Promise<RegionBatch> {
-  return mutateBatch(userId, cid, batchId, batch => retryItem(batch, regionId));
+export function settleBatchItem(
+  userId: string, cid: string, batchId: string, regionId: string, attemptId: string, result: RegionItemResult,
+  execution?: RegionExecution, reconcile?: boolean,
+): Promise<RegionBatch> {
+  return mutateBatch(userId, cid, batchId, batch => settleItem(batch, regionId, attemptId, result, execution, reconcile));
+}
+export function retryBatchItem(userId: string, cid: string, batchId: string, regionId: string, failedAttemptId: string): Promise<RegionBatch> {
+  return mutateBatch(userId, cid, batchId, batch => retryItem(batch, regionId, failedAttemptId));
 }
 export function recoverStoredBatch(userId: string, cid: string, batchId: string): Promise<RegionBatch> {
   return mutateBatch(userId, cid, batchId, recoverBatch);

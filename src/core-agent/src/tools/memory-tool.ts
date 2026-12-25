@@ -42,6 +42,9 @@ export interface MemoryHandlerResult {
   entries?: MemoryEntryReceipt[];
   /** search: matches with a bounded snippet. */
   hits?: Array<{ id: string; summary: string; snippet: string }>;
+  /** search: number of matching entries before the result limit. */
+  total_matched?: number;
+  /** list and search: number of entries in the selected scope. */
   total?: number;
   usage?: Record<string, unknown>;
 }
@@ -53,15 +56,16 @@ export interface MemoryToolHandler {
   add(tier: MemoryTier, content: string, signal?: AbortSignal, projectId?: string): MemoryHandlerResult | Promise<MemoryHandlerResult>;
   replace(tier: MemoryTier, selector: string, content: string, signal?: AbortSignal, projectId?: string): MemoryHandlerResult | Promise<MemoryHandlerResult>;
   remove(tier: MemoryTier, selector: string): MemoryHandlerResult | Promise<MemoryHandlerResult>;
-  batch(tier: MemoryTier, expectedRevision: unknown, operations: unknown, signal?: AbortSignal): MemoryHandlerResult | Promise<MemoryHandlerResult>;
-  list(tier: MemoryTier): MemoryHandlerResult;
+  batch(tier: MemoryTier, expectedRevision: unknown, operations: unknown, signal?: AbortSignal, projectId?: string): MemoryHandlerResult | Promise<MemoryHandlerResult>;
+  list(tier: MemoryTier, projectId?: string): MemoryHandlerResult;
   read(tier: MemoryTier, id: string, projectId?: string): MemoryHandlerResult;
   search(tier: MemoryTier, query: string, projectId?: string): MemoryHandlerResult;
 }
 
 /** One admission rule for every memory surface (native and CLI bridge). */
-export const MEMORY_ADMISSION_RULE =
-  'Entries load into later conversations. Auto-save stable facts and reusable lessons that change future decisions. Skip task state, incidents and content kept in files, tools or Skills; pointers only when hard to rediscover. Do not generalize one-off corrections. Update, do not duplicate; remove obsolete or non-durable entries.';
+const LASTING_MEMORY =
+  'Entries load into later conversations. Auto-save stable facts and reusable lessons that change future decisions. Skip task state, incidents and content kept in files, tools or Skills; pointers only when hard to rediscover. Do not generalize one-off corrections. Update, do not duplicate';
+export const MEMORY_ADMISSION_RULE = LASTING_MEMORY + '; remove obsolete or non-durable entries.';
 
 /** Preserve valid lessons without treating task logs as experience. */
 export const MEMORY_EXPERIENCE_RULE =
@@ -97,26 +101,23 @@ export interface CrossSessionMemoryToolOptions {
   globalTiersReadOnly?: boolean;
   /** The caller's reply supports the native group-chat handback marker. */
   supportsCapabilityHandback?: boolean;
-  /** Background reflection variant: add/replace/read/search only, and project
-   *  writes name one of `reflectionProjectIds` with `project_id`. */
+  /** Background reflection scopes every project operation to one of `reflectionProjectIds` with `project_id`. */
   reflectionProjectIds?: readonly string[];
 }
 
 type MemoryAction = 'add' | 'replace' | 'remove' | 'list' | 'batch' | 'read' | 'search';
 
-const ALL_FIELDS = ['action', 'target', 'content', 'old_text', 'id', 'query', 'expected_revision', 'operations', 'project_id'];
-
 const MEMORY_ACTION_FIELDS: Readonly<Record<MemoryAction, ReadonlySet<string>>> = {
   add: new Set(['action', 'target', 'content', 'project_id']),
   replace: new Set(['action', 'target', 'content', 'old_text', 'id', 'project_id']),
   remove: new Set(['action', 'target', 'old_text', 'id']),
-  list: new Set(['action', 'target']),
-  batch: new Set(['action', 'target', 'expected_revision', 'operations']),
+  list: new Set(['action', 'target', 'project_id']),
+  batch: new Set(['action', 'target', 'expected_revision', 'operations', 'project_id']),
   read: new Set(['action', 'target', 'id', 'project_id']),
   search: new Set(['action', 'target', 'query', 'project_id']),
 };
 
-const REFLECTION_ACTIONS: readonly MemoryAction[] = ['add', 'replace', 'read', 'search'];
+const REFLECTION_ACTIONS: readonly MemoryAction[] = ['add', 'replace', 'read', 'search', 'list', 'batch'];
 const ALL_ACTIONS: readonly MemoryAction[] = ['add', 'replace', 'remove', 'read', 'search', 'list', 'batch'];
 
 export function createCrossSessionMemoryTool(handler: MemoryToolHandler, opts: CrossSessionMemoryToolOptions = {}): AgentTool {
@@ -125,8 +126,9 @@ export function createCrossSessionMemoryTool(handler: MemoryToolHandler, opts: C
   const includeProject = reflection ? reflectionProjects.size > 0 : !!opts.includeProjectTier;
   const tiers: MemoryTier[] = includeProject ? ['project', 'user'] : ['user'];
   const defaultTier: MemoryTier = includeProject ? 'project' : 'user';
-  const projectReadOnly = !reflection && includeProject && !!opts.projectTierReadOnly;
-  const actions = reflection ? REFLECTION_ACTIONS : ALL_ACTIONS;
+  const projectReadOnly = includeProject && !!opts.projectTierReadOnly;
+  const queryOnly = reflection && opts.globalTiersReadOnly && (!includeProject || projectReadOnly);
+  const actions: readonly MemoryAction[] = queryOnly ? ['read', 'search'] : reflection ? REFLECTION_ACTIONS : ALL_ACTIONS;
   const summary = includeProject ? SCOPE_SUMMARY : USER_ONLY_SUMMARY;
   // The experience rule governs project writes: Commander and reflection read
   // it in the description; a named Agent that may write only project memory
@@ -137,14 +139,16 @@ export function createCrossSessionMemoryTool(handler: MemoryToolHandler, opts: C
   // own reflection keeps conventions for its work (requester-confirmed
   // 2026-11-27). The sentence names the scope rule, so it replaces the
   // "Use intended scope, not write access." lead.
-  const description = opts.globalTiersReadOnly
+  const description = queryOnly ? 'Look up existing memory for evidence only. Read by id or search by query.'
+    : reflection ? summary + LASTING_MEMORY + '. Batch allows adds and replacements only.'
+    : opts.globalTiersReadOnly
     ? (opts.supportsCapabilityHandback ? '' : 'Use intended scope, not write access. ') + MEMORY_ADMISSION_RULE
       + (opts.supportsCapabilityHandback
         ? ' User memory is read-only: what the user tells you about themselves or how you should work is saved from this conversation later; do not hand it back or copy it into project memory.'
         : ' User writes belong to Commander: hand back those changes without substituting or duplicating them in another store.')
       + (projectReadOnly ? PROJECT_READONLY_NOTE : '')
     : summary + MEMORY_ADMISSION_RULE + ' ' + MEMORY_EXPERIENCE_RULE + (projectReadOnly ? PROJECT_READONLY_NOTE : '');
-  const targetDescription = (includeProject ? MEMORY_PROJECT_TARGET_DESCRIPTION : MEMORY_USER_TARGET_DESCRIPTION)
+  const targetDescription = queryOnly ? 'User or a labelled project in this batch, read-only.' : (includeProject ? MEMORY_PROJECT_TARGET_DESCRIPTION : MEMORY_USER_TARGET_DESCRIPTION)
     + (opts.globalTiersReadOnly ? ' User allows read only.' : '')
     + (projectReadOnly ? ' Project is read-only.' : '')
     + (projectWritableNamed ? ' ' + MEMORY_EXPERIENCE_RULE : '')
@@ -153,8 +157,8 @@ export function createCrossSessionMemoryTool(handler: MemoryToolHandler, opts: C
     action: {
       type: 'string',
       enum: [...actions],
-      description: reflection
-        ? 'add: content; replace: id or old_text, content; read: id; search: query.'
+      description: queryOnly ? 'read: id; search: query.' : reflection
+        ? 'add: content; replace: id or old_text, content; read: id; search: query; list: summaries and revision; batch: expected_revision, operations.'
         : MEMORY_ACTION_DESCRIPTION,
     },
     target: {
@@ -172,13 +176,17 @@ export function createCrossSessionMemoryTool(handler: MemoryToolHandler, opts: C
     },
     old_text: {
       type: 'string',
-      description: 'Existing entry for replace/remove. Prefer the complete text; a substring must match exactly one entry.',
+      description: reflection ? 'Existing entry for replace.' : 'Existing entry for replace/remove. Prefer the complete text; a substring must match exactly one entry.',
     },
     query: {
       type: 'string',
       description: MEMORY_QUERY_DESCRIPTION,
     },
   };
+  if (queryOnly) {
+    delete properties.content;
+    delete properties.old_text;
+  }
   if (reflection && includeProject) {
     properties.project_id = {
       type: 'string',
@@ -186,20 +194,22 @@ export function createCrossSessionMemoryTool(handler: MemoryToolHandler, opts: C
       description: 'Project shown on the conversation; required for target project.',
     };
   }
-  if (!reflection) {
+  if (!queryOnly) {
     properties.expected_revision = {
       type: 'string',
       description: 'For batch: revision from a receipt for this target; stale rejects all edits.',
     };
     properties.operations = {
       type: 'array', minItems: 1, maxItems: 32,
-      description: 'Atomic edits; final state must fit. replace/remove name one original entry once, by id or complete text. Adds append. Failure saves none.',
+      description: reflection
+        ? 'Atomic edits. Replace each original at most once by id or complete text. The final state must fit.'
+        : 'Atomic edits; final state must fit. replace/remove name one original entry once, by id or complete text. Adds append. Failure saves none.',
       items: {
         type: 'object', additionalProperties: false,
         properties: {
-          action: { type: 'string', enum: ['add', 'replace', 'remove'] },
+          action: { type: 'string', enum: reflection ? ['add', 'replace'] : ['add', 'replace', 'remove'] },
           content: { type: 'string', description: 'Required for add/replace.' },
-          id: { type: 'string', description: 'Entry id for replace/remove.' },
+          id: { type: 'string', description: reflection ? 'Entry id for replace.' : 'Entry id for replace/remove.' },
           old_text: { type: 'string', description: 'Or the complete original entry.' },
         },
         required: ['action'],
@@ -230,7 +240,7 @@ export function createCrossSessionMemoryTool(handler: MemoryToolHandler, opts: C
       }
       const allowedFields = MEMORY_ACTION_FIELDS[action];
       {
-        const known = reflection ? ALL_FIELDS.filter((key) => key !== 'expected_revision' && key !== 'operations') : ALL_FIELDS.filter((key) => key !== 'project_id');
+        const known = Object.keys(properties);
         const unrelated = Object.keys(input).filter((key) => !known.includes(key));
         if (unrelated.length) {
           return inputError(`fields not allowed for ${action}: ${unrelated.sort().join(', ')}`, unrelated, 'unsupported_field');
@@ -263,7 +273,10 @@ export function createCrossSessionMemoryTool(handler: MemoryToolHandler, opts: C
         return { content: JSON.stringify({ ok: false, error }), isError: true };
       }
 
-      if (reflection && target === 'project' && (action === 'add' || action === 'replace' || action === 'read' || action === 'search')) {
+      if (reflection && target === 'user' && input.project_id !== undefined) {
+        return inputError('project_id requires target project', ['project_id'], 'conflict');
+      }
+      if (reflection && target === 'project') {
         if (!projectId) return inputError('"project_id" is required for target project', ['project_id'], 'required');
         if (!reflectionProjects.has(projectId)) {
           return inputError(`project_id must be one of: ${[...reflectionProjects].map((p) => `"${p}"`).join(', ')}`, ['project_id'], 'invalid_value');
@@ -275,7 +288,18 @@ export function createCrossSessionMemoryTool(handler: MemoryToolHandler, opts: C
 
       switch (action) {
         case 'batch':
-          result = await handler.batch(target, input.expected_revision, input.operations, _ctx.signal);
+          if (reflection) {
+            if (typeof input.expected_revision !== 'string' || !/^[a-f0-9]{64}$/.test(input.expected_revision)) {
+              return inputError('Use the revision from list for this target', ['expected_revision'], 'invalid_value');
+            }
+            const edits = input.operations;
+            if (!Array.isArray(edits) || !edits.length || edits.length > 32
+              || edits.some(op => op?.action !== 'add' && op?.action !== 'replace')) {
+              return inputError('Review batches allow 1 to 32 adds or replacements', ['operations'], 'invalid_value');
+            }
+          }
+          result = await (boundProject === undefined ? handler.batch(target, input.expected_revision, input.operations, _ctx.signal)
+            : handler.batch(target, input.expected_revision, input.operations, _ctx.signal, boundProject));
           break;
         case 'add':
           if (!content.trim()) return inputError('"content" is required for add', ['content'], 'required');
@@ -300,7 +324,7 @@ export function createCrossSessionMemoryTool(handler: MemoryToolHandler, opts: C
           result = boundProject === undefined ? handler.search(target, query) : handler.search(target, query, boundProject);
           break;
         case 'list':
-          result = handler.list(target);
+          result = boundProject === undefined ? handler.list(target) : handler.list(target, boundProject);
           break;
         default:
           return inputError(`action must be one of: ${actions.map((a) => `"${a}"`).join(', ')}`, ['action'], 'invalid_value');

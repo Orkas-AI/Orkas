@@ -47,11 +47,11 @@ exports.groupShapes = (z, crossConversation, hasProject = false) => {
     }).strict().describe('Message selection; default latest 10.'),
     process: z.object({
       record_id: id,
-      process_index: index.describe('Zero-based public process index.'),
+      process_index: index.describe('Copy process_read index; gaps possible.'),
       tool_call_id: id.optional().describe('Match the call when known.'),
       turn_id: id.optional().describe('Optional turn filter.'),
       ...controls,
-    }).strict().describe('Public segment from a receipt.'),
+    }).strict().describe('Public segment.'),
     output: z.object({
       record_id: id,
       tool_call_id: id,
@@ -69,7 +69,7 @@ exports.shape = (z, scopes, opts) => {
   const groups = actionGroups(opts);
   const shapes = exports.groupShapes(z, !currentOnly, scopes.includes('project'));
   return {
-    action: z.enum(Object.keys(groups)).describe('Use the matching group. Read cursor counts characters from 0. max_tokens defaults to 10000 within remaining capacity. Copy next_read unchanged.'),
+    action: z.enum(Object.keys(groups)).describe('Match group. Cursor: chars from 0. max_tokens: default 10000 within remaining capacity. Copy next_read unchanged.'),
     scope: currentOnly ? z.enum(['current']).describe('Host-bound to this conversation.')
       : z.enum(scopes).optional().describe(opts && opts.defaultScope === 'current' && scopes.includes('project')
         // A named Agent in a project (requester-confirmed 2026-11-27).
@@ -77,7 +77,7 @@ exports.shape = (z, scopes, opts) => {
         : scopes.includes('project')
           ? 'Default project. Use all for explicit cross-project recall.'
           : 'Default all; use all only for explicit cross-chat recall.'),
-    ...(!currentOnly ? { cid: z.string().optional().describe('Required for reads outside current scope. Omit for search.') } : {}),
+    ...(!currentOnly ? { cid: z.string().optional().describe('Non-current reads require [A-Za-z0-9_-]+. Omit for search.') } : {}),
     ...Object.fromEntries(Object.values(groups).map((key) => [key, shapes[key].optional()])),
   };
 };
@@ -150,13 +150,18 @@ exports.project = (z, input, scopes, opts) => {
   const shape = exports.shape(z, scopes, opts);
   const legacy = readControls(z);
   const unsupported = Object.keys(input).filter(key => !Object.hasOwn(shape, key) && !Object.hasOwn(legacy, key));
-  if (unsupported.length) return { error: {
-    code: 'unsupported_fields', fields: unsupported, allowed_fields: Object.keys(shape), argument_group: group,
-    ...(group === 'search' && unsupported.includes('k') ? { issues: [{
-      field: 'k', code: 'unrecognized_keys', reason: 'unsupported_field',
-      expected_path: 'search.k', expected: 'Use search.k or omit it for the default.',
-    }] } : {}),
-  } };
+  if (unsupported.length) {
+    const members = exports.groupShapes(z, scopes.some(scope => scope !== 'current'))[group].shape;
+    const issues = unsupported.filter(key => Object.hasOwn(members, key)).map(field => {
+      const path = `${group}.${field}`;
+      return { field, code: 'unrecognized_keys', reason: 'unsupported_field', expected_path: path,
+        expected: path === 'search.k' ? 'Use search.k or omit it for the default.' : `Use ${path}.` };
+    });
+    return { error: {
+      code: 'unsupported_fields', fields: unsupported, allowed_fields: Object.keys(shape), argument_group: group,
+      ...(issues.length ? { issues } : {}),
+    } };
+  }
   const common = ['action', 'scope', 'cid', ...exports.legacyReadFields];
   // Preserve the host's scope/cid rejection and never hide a scope selector.
   const commonShape = { ...Object.fromEntries(common.filter(key => shape[key]).map(key => [key, shape[key]])), ...legacy };

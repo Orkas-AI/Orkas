@@ -37,11 +37,8 @@ preset and restyle it in this preset's tokens.
 
 These sit on top of whichever preset is chosen.
 
-- **Product demo (app, SaaS, tool)**: real screens at 45–70% of the frame width.
-  Mark a region on the full screen before pushing into it (scale 1.6–2.0 over
-  0.8–1.2s). A 40px cursor with a click ring; typed input at 2–4 characters per
-  0.1s. Change the screen's state every 1–2s and carry the same screen across
-  scenes instead of cutting to new layouts.
+- **Product demo (app, SaaS, tool)**: show the screens working, as "Making a
+  scene feel alive" in [timeline](@skill/video-studio/references/timeline.md) says.
 - **Physical product or offer**: supplied product images only; the product is
   the largest element in hero frames (50–75% of the height). At most three
   callouts with leader lines per view. One offer element per frame; only the
@@ -82,9 +79,12 @@ and keep the structure:
 ## Fixed and free
 
 - Fixed: the color-role rules, type roles and ramp, component shapes, frame-type
-  grammar, motion vocabulary and the don'ts.
+  grammar, motion vocabulary and the don'ts. The motion vocabulary is how parts
+  enter, settle and leave.
 - Free: every word, number and image; which frame types appear, in what order
-  and how often; which components a frame uses.
+  and how often; which components a frame uses; what acts on screen and where
+  the view moves, read off each scene's line as "Making a scene feel alive" in
+  [timeline](@skill/video-studio/references/timeline.md) says.
 
 ## Units and ratios
 
@@ -112,6 +112,9 @@ check the inspect frame.
 ## Rules every preset keeps
 
 - Type floor: what viewers must read at least 42px on a 1080px short side (about 14px on a phone); small print never below 22px.
+  An interface drawn in the page keeps the app's own type; its words reach the
+  floor when the view moves in on them, as "Making a scene feel alive" in
+  [timeline](@skill/video-studio/references/timeline.md) says.
 - Casing: keep the approved copy's casing. Presets describe letter-spacing, never
   `text-transform: uppercase`.
 - Frame 0: the cover's headline and hero are visible on the first frame; build

@@ -38,11 +38,18 @@ social), also read [references/clips.md](references/clips.md).
      there; make the whole one with `analyze_media --op phrases --input <media> --transcript <json> --output`.
    - Visual reduction → `scenes` for shot boundaries; bound the moments you keep on these candidates.
    - Dead air → `silence` to see the gaps.
-2. **Decide — deterministic first, judgment second:**
-   - **Cleaning is mechanical** — use the auto-cuts: `trim_silence` (drop dead air), `remove_fillers`
-     (transcribe → drop um/uh by default). For Chinese or another language, pass the fillers the
+2. **Choose the cut for the task.**
+   - **Retakes or false starts, even with filler removal:** select and cut whole phrases
+     from the original with the `cut_selection` script (step 3) before any automatic cleanup. Drop confirmed
+     isolated fillers by ID in that cut. Recognition can put the same filler at the start of the
+     next sentence. Keep that sentence intact and skip word-based removal for that filler.
+   - **Standalone cleanup:** use `trim_silence` for dead air or `remove_fillers` for fillers
+     (um/uh by default). For Chinese or another language, pass the fillers the
      transcript actually contains (`--fillers 嗯,呃`); speech recognition often leaves fillers out, so
-     read the transcript first. Both return the spans they removed.
+     read it first and pass its word timings for the current input via `--transcript`.
+     With `changed:true`, use the returned file and check the removed spans. With `changed:false`,
+     keep this input, including any earlier cuts. Check it against the request and continue to delivery
+     if the cut meets it. Do not repeat the same cleanup, ask to proceed or claim it removed anything.
    - **Build a candidate pool first** — turn the signals into a structured list of selectable pieces:
      each transcript sentence (spoken footage) or scene segment (visual footage), annotated with its
      timecode, duration, and quality flags/score. Select FROM this list — do not eyeball raw footage.
@@ -57,8 +64,7 @@ social), also read [references/clips.md](references/clips.md).
      phrases for the same beat: an unfinished start followed by a complete version, or a correction that
      replaces an earlier mistaken take. Pauses, repeated words and fillers are candidate signals, not
      deletion rules. Preserve intentional emphasis, meaningful pauses and corrections the user wants kept.
-     Judge wording in context because recognition can move a word across a pause; cut at measured phrase
-     edges, not at that word's reported timestamp. Keep the complete supported take for each beat; use
+     Judge wording in context and cut at measured phrase edges. Keep the complete supported take for each beat; use
      `quality` only to break a tie on the picture. Keep uncertain material rather than deleting by a
      keyword, and record the uncertainty in the cut list.
    - **Keep the reaction.** After a punchline, a reveal or an answer, hold through the laugh, smile or nod
@@ -73,9 +79,14 @@ social), also read [references/clips.md](references/clips.md).
      you can see images (you are the vision — no separate vision model). If you CANNOT see images, ground
      on `scenes` + `quality` only and mark every visual judgment UNVERIFIED, or ask the user which moments
      matter — NEVER invent what is on screen, and never escalate to a separate billable vision model.
-3. **Keep and execute a cut list.** For retake cleanup, run `stage-edit cut_selection
-   --input <source> --transcript <saved-word-transcript>` to list measured candidate
-   IDs and a `selection_id`. A row with `review` is a measured, isolated sound
+3. **Keep and execute a cut list.** For retakes, list measured phrase IDs and a `selection_id`
+   with the standalone script on the original and its saved word transcript:
+
+   ```bash
+   "$ORKAS_NODE" "$ORKAS_PC_DIR/bin/run-skill.cjs" stage-edit cut_selection -- --input media/source.mp4 --transcript media/words.json
+   ```
+
+   A row with `review` is a measured, isolated sound
    whose words do not line up with the transcript. If it matters to the requested
    cleanup, use `stage-edit edit_video --op trim` on the original with `--start`
    at `review.startSec` and `--duration` equal to the review end minus its start.
@@ -89,9 +100,9 @@ social), also read [references/clips.md](references/clips.md).
    output as `.selection.json`. Keeping all IDs preserves the source unchanged.
    Keep uncertain candidates; this executor does not decide which speech is bad.
    User-supplied timecodes and other edits still use `stage-edit` normally.
-4. **Mark what is judgment.** Silence and filler removal are measured; which moment is best is your call. Say which is which in your reply.
-5. **Produce** the tightened clip (the auto-cut tools output it directly; for selection, trim the kept
-   spans and concat per `stage-edit`).
+4. **Mark what is judgment.** Distinguish measured pauses from your choices about what to keep in your reply.
+5. **Produce** the tightened clip. Use the selected cut or the current clip from standalone cleanup.
+   For other selections, trim and concatenate the kept spans with `stage-edit`.
 6. **Check the cut, not the sources.** Extract a frame just before and just after each join and look for
    a jump or a flash; look at the first and last 2 seconds too. Transcribe the cut once and compare it with
    the selected candidates: required meaning and complete words remain, and the rejected false starts

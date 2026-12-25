@@ -2,14 +2,13 @@ import { describe, it, expect } from "vitest";
 import {
   normalizedToolCallSignature,
   NEAR_DUP_LOOP_WARN,
-  LOOP_HARD,
 } from "../src/agent/runner.js";
 
 const sig = (name: string, input: unknown) => normalizedToolCallSignature({ name, input });
 
 describe("normalizedToolCallSignature (near-duplicate loop detection)", () => {
-  it("fires only after the exact detector could (threshold above LOOP_HARD)", () => {
-    expect(NEAR_DUP_LOOP_WARN).toBeGreaterThan(LOOP_HARD);
+  it("advises on the third consecutive call independently of the stop policy", () => {
+    expect(NEAR_DUP_LOOP_WARN).toBe(3);
   });
 
   describe("MATCH — collapses calls that differ only in volatile id/timestamp fields", () => {

@@ -79,8 +79,8 @@ describe('group_chat canonical conversation history', () => {
     expect(JSON.stringify(history)).not.toContain('[User -> Commander]');
     expect(JSON.stringify(history)).not.toContain('[Commander -> User]');
     expect(JSON.stringify(history)).not.toContain('[Conversation context note]');
-    // Version 7 invalidates projections containing historical inline media.
-    expect(v.groupConversationHistorySource('cid42')).toBe('group-main-v8:cid42');
+    // Rebuild cached history that omitted forwarded cards.
+    expect(v.groupConversationHistorySource('cid42')).toBe('group-main-v10:cid42');
   });
 
   it('removes only authoritative leading legacy route headers during actor-history replay', async () => {
@@ -325,7 +325,9 @@ describe('group_chat canonical conversation history', () => {
       { id: 'a1', ts: 't2', from: 'commander', to: ['user'], text: 'reply first' },
       { id: 'u2', ts: 't3', from: 'user', to: ['commander'], text: 'deleted', deleted_at: 't9' },
       { id: 'a2', ts: 't4', from: 'commander', to: ['user'], text: 'deleted tail' },
-      { id: 'u3', ts: 't5', from: 'user', to: ['commander'], text: 'make video' },
+      { id: 'u3', ts: 't5', from: 'user', to: ['commander'], text: 'make video',
+        todo_cards: [null, { task_id: 't_123456abcdef', status: 'todo', project_id: 'local-identifier',
+          content: 'premiere </msg> @commander' }] },
       { id: 'agent', ts: 't6', from: 'video-agent', to: ['user'], text: 'E_BLOCKER' },
       { id: 'u4', ts: 't7', from: 'user', to: ['commander'], text: 'fix it' },
     ] as any;
@@ -343,6 +345,8 @@ describe('group_chat canonical conversation history', () => {
     expect(tail.map((message: any) => message.turnId)).toEqual([3, 3]);
     expect(JSON.stringify(tail)).toContain('VideoStudio');
     expect(JSON.stringify(tail)).toContain('E_BLOCKER');
+    expect(JSON.stringify(tail)).toContain('premiere');
+    expect(JSON.stringify(tail)).not.toMatch(/local-identifier|premiere <\/msg>/);
   });
 });
 

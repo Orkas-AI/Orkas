@@ -25,6 +25,7 @@ import type { WebContents } from 'electron';
 import {
   detectAll,
   findAllInstalled,
+  findAdditionalInstalled,
   localCliSupportsPermissionPolicy,
   resolveCli,
   LOCAL_CLI_TYPES,
@@ -41,6 +42,7 @@ import type { LocalCliPermissionDecision } from '../features/local_agents/backen
 import * as bashPermissions from '../model/core-agent/bash-permissions.js';
 import {
   closeInteractiveCliSession,
+  listInteractiveCliPanelSnapshots,
   listInteractiveCliSessions,
   readInteractiveCliSession,
   reportInteractiveCliPanelState,
@@ -106,10 +108,9 @@ export const invokeHandlers = {
       throw new Error('agent is not backed by a supported CLI');
     }
     const cli = agent.runtime.cli;
-    const [entries, projectDir] = await Promise.all([
-      detectAll(), agents.getAgentCliProjectDirInfo(ctx.userId, agent.agent_id),
+    const [entry, projectDir] = await Promise.all([
+      resolveCli(cli), agents.getAgentCliProjectDirInfo(ctx.userId, agent.agent_id),
     ]);
-    const entry = entries.find(candidate => candidate.type === cli);
     if (!entry) throw new Error('CLI entry not found');
     return { usage: await getLocalCliAccountUsage(ctx.userId, entry, projectDir?.effective_path || process.cwd(), {
       force: force === true, customArgs: agent.runtime.custom_args || [],
@@ -139,8 +140,13 @@ export const invokeHandlers = {
    * performs only executable-path discovery and never starts a CLI process.
    */
   'localAgents.list': async (
-    { force = false, validate = true }: { force?: boolean; validate?: boolean } = {},
+    { force = false, validate = true, additional }: { force?: boolean; validate?: boolean; additional?: unknown } = {},
   ) => {
+    if (additional !== undefined) {
+      if (validate !== false || !Array.isArray(additional) || additional.length > LOCAL_CLI_TYPES.length
+          || !additional.every(isLocalCliType)) throw new Error('invalid additional CLI types');
+      return { entries: await findAdditionalInstalled(LOCAL_CLI_TYPES.filter(type => additional.includes(type))) };
+    }
     const entries = validate === false
       ? await findAllInstalled()
       : await detectAll({ force: !!force });
@@ -174,11 +180,10 @@ export const invokeHandlers = {
       throw new Error('agent is not backed by a supported CLI');
     }
     const cli = agent.runtime.cli;
-    const [entries, projectDir] = await Promise.all([
-      detectAll(),
+    const [entry, projectDir] = await Promise.all([
+      resolveCli(cli),
       agents.getAgentCliProjectDirInfo(ctx.userId, agent.agent_id),
     ]);
-    const entry = entries.find(candidate => candidate.type === cli);
     if (!entry) throw new Error('CLI entry not found');
     const cwd = projectDir?.effective_path || process.cwd();
     const options = await getLocalCliRuntimeOptions(entry, cwd, {
@@ -246,10 +251,9 @@ export const invokeHandlers = {
           || agent.runtime.cli !== pending.cli) {
           policySaved = false;
         } else {
-          const nextRuntime = { ...agent.runtime };
-          if (selectedPolicy === 'inherit') delete nextRuntime.permission_policy;
-          else nextRuntime.permission_policy = selectedPolicy as Exclude<LocalCliPermissionPolicy, 'inherit'>;
-          const saved = await agents.updateAgentSpec(pending.agentId, { runtime: nextRuntime });
+          const saved = await agents.updateAgentSpec(pending.agentId, {
+            cli_runtime_patch: { cli: pending.cli, permission_policy: selectedPolicy },
+          });
           policySaved = isActivePermissionOwner(pending.uid)
             && saved?.runtime?.kind === 'cli'
             && saved.runtime.cli === pending.cli
@@ -340,8 +344,9 @@ export const invokeHandlers = {
     return { handled };
   },
 
-  'interactiveCli.list': async (_payload: unknown, ctx: { userId: string }) => {
-    return { sessions: listInteractiveCliSessions(ctx.userId) };
+  'interactiveCli.list': async (payload: { restore_panels?: unknown }, ctx: { userId: string }) => {
+    return { sessions: payload?.restore_panels === true
+      ? listInteractiveCliPanelSnapshots(ctx.userId) : listInteractiveCliSessions(ctx.userId) };
   },
 
   'interactiveCli.read': async (

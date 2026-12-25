@@ -9,6 +9,7 @@ const require = createRequire(import.meta.url);
 const afterPack = require('../../../scripts/codesign-adhoc.cjs') as ((context: any) => Promise<void>) & {
   __test: {
     pruneBetterSqlite3BuildArtifacts(nodeModules: string): void;
+    verifyOnnxRuntimePackage(pkgDir: string, platform: string, arch: string, verified: string[]): void;
   };
 };
 
@@ -44,6 +45,18 @@ afterEach(async () => {
 });
 
 const RUNTIME_SIZES: Record<'python' | 'uv' | 'node', number> = { python: 101, uv: 202, node: 303 };
+
+it('serializes ONNX gate receipts with portable separators without relaxing the architecture boundary', () => {
+  const root = path.join(tmpDir, 'onnx-receipt');
+  const binary = path.join(root, 'bin', 'napi-v3', 'win32', 'x64', 'onnxruntime_binding.node');
+  fs.mkdirSync(path.dirname(binary), { recursive: true });
+  fs.writeFileSync(binary, 'fixture binding');
+  const verified: string[] = [];
+  afterPack.__test.verifyOnnxRuntimePackage(root, 'win32', 'x64', verified);
+  expect(verified).toEqual(['bin/napi-v3/win32/x64']);
+  fs.mkdirSync(path.join(root, 'bin', 'napi-v3', 'win32', 'arm64'));
+  expect(() => afterPack.__test.verifyOnnxRuntimePackage(root, 'win32', 'x64', [])).toThrow(/unexpected onnxruntime arch arm64/);
+});
 
 function writeEntrypointPayload(): string {
   const require = createRequire(import.meta.url);

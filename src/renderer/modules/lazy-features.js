@@ -31,6 +31,7 @@ const _rendererFeatureManifest = Object.freeze({
   ],
   auto: [
     { src: './modules/date-picker.js' },
+    { src: './shared/auto-attachment-names.js' },
     { src: './modules/auto.js' },
   ],
   contexts: [

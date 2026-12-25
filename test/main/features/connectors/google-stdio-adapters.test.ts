@@ -241,6 +241,20 @@ describe('Google stdio REST adapters', () => {
     );
   });
 
+  it('bounds every Sheets JSON request with the 60 s timeout', async () => {
+    const fetchMock = mockFetchOnce({ sheets: [], replies: [{ findReplace: {} }] });
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      const adapter = loadAdapter('gsheets-mcp-server.cjs');
+      await adapter.callTool('read_sheet', { spreadsheetId: 'sheet', range: 'A1' });
+      await adapter.callTool('list_sheets', { spreadsheetId: 'sheet' });
+      await adapter.callTool('find_and_replace', { spreadsheetId: 'sheet', find: 'a', replacement: 'b' });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(fetchMock.mock.calls.every(([, init]) => init?.signal instanceof AbortSignal)).toBe(true);
+      expect(timeout.mock.calls).toEqual([[60_000], [60_000], [60_000]]);
+    } finally { timeout.mockRestore(); }
+  });
+
   describe('Sheets find and replace scopes', () => {
     const args = { spreadsheetId: 'workbook', find: 'before', replacement: 'after' };
     const gridProperties = { rowCount: 40, columnCount: 32 };

@@ -6,11 +6,12 @@
  * page itself loaded as video or audio, and only those as long as the largest
  * video playing in view. Picture and sound that arrive as separate files are
  * joined without re-encoding. Nothing here runs page script beyond reading the
- * playing video, and the browser adapter (web_assist) owns the tab, the capture
- * of response headers and the download.
+ * playing video and, when none plays, what the page shows. The browser adapter
+ * owns the page, the capture of response headers and the download.
  */
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import type { DownloadItem } from 'electron';
 import { bundledFfmpegPaths } from '../util/bundled-runtime';
 import { runMediaProbeProcessForTest as runMediaProcess } from '../util/media_probe';
 
@@ -19,6 +20,49 @@ export const PAGE_VIDEO_MAX_BYTES = 256 * 1024 * 1024;
 /** One budget for opening, waiting and every download, as for other downloads. */
 const PAGE_VIDEO_TOTAL_MS = 10 * 60_000;
 const MAX_CANDIDATES = 6;
+/** A download that receives nothing for this long is given up. */
+const DOWNLOAD_IDLE_MS = 30_000;
+const PAGE_TITLE_CHARS = 200;
+const PAGE_TEXT_CHARS = 1500;
+
+/** The largest video in view whose length is known. A fixed read-only script in
+ *  an isolated world; `src` only when the player names a file. */
+export const PLAYING_VIDEO_SCRIPT = `(() => {
+  const width = innerWidth, height = innerHeight;
+  let best = null;
+  for (const video of document.querySelectorAll('video')) {
+    const duration = video.duration;
+    if (!Number.isFinite(duration) || duration <= 0) continue;
+    const box = video.getBoundingClientRect();
+    const area = Math.max(0, Math.min(box.right, width) - Math.max(box.left, 0)) * Math.max(0, Math.min(box.bottom, height) - Math.max(box.top, 0));
+    if (area < 1 || (best && area <= best.area)) continue;
+    best = { area, durationSec: duration, src: /^https?:/i.test(video.currentSrc) ? video.currentSrc : '' };
+  }
+  return best && { durationSec: best.durationSec, src: best.src };
+})()`;
+
+/** Title and the text in view, read the same way: a sign-in wall, a check or an
+ *  error message is reported as the page words it, never interpreted here. */
+export const PAGE_SHOWN_SCRIPT = `(() => {
+  const width = innerWidth, height = innerHeight, parts = [];
+  let size = 0, seen = 0;
+  const range = document.createRange();
+  const walker = document.createTreeWalker(document.body || document, NodeFilter.SHOW_TEXT);
+  while (size < ${PAGE_TEXT_CHARS} && seen < 5000 && walker.nextNode()) {
+    seen += 1;
+    const text = walker.currentNode.data.replace(/\\s+/g, ' ').trim();
+    const owner = walker.currentNode.parentElement;
+    if (!text || !owner || /^(script|style|noscript|template)$/i.test(owner.tagName)) continue;
+    // A visible container can also contain text entirely below the fold.
+    range.selectNodeContents(walker.currentNode);
+    const box = range.getBoundingClientRect();
+    if (box.width < 2 || box.height < 2 || box.bottom <= 0 || box.right <= 0 || box.top >= height || box.left >= width) continue;
+    if (!owner.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+    parts.push(text);
+    size += text.length + 1;
+  }
+  return { title: document.title, text: parts.join('\\n') };
+})()`;
 
 export type PageMediaResponse = {
   url: string;
@@ -31,7 +75,78 @@ export type PageMediaResponse = {
 
 export type PageVideoDownload = { state: 'completed' | 'refused' | 'too_large' | 'cancelled' };
 
-/** The task browser as this module needs it; web_assist supplies the real one. */
+/** What the page itself showed when it played no video. Untrusted page content. */
+export type PageShown = {
+  /** Where the page ended up, without its query. */
+  url: string;
+  title: string;
+  text: string;
+  /** Of the page's own document; null when it never answered. */
+  httpStatus: number | null;
+  /** Chromium's name for a failed load, such as ERR_NAME_NOT_RESOLVED; otherwise empty. */
+  loadError: string;
+};
+
+/** Bounds what an adapter read; the values come from the page. */
+export function pageShown(raw: { url?: unknown; title?: unknown; text?: unknown; httpStatus?: unknown; loadError?: unknown }): PageShown {
+  const text = (value: unknown, max: number) => (typeof value === 'string' ? value.replace(/[\u0000-\u0009\u000b-\u001f\u007f]+/g, ' ').trim().slice(0, max) : '');
+  let url = '';
+  try {
+    const parsed = new URL(String(raw.url ?? ''));
+    if (/^https?:$/.test(parsed.protocol)) url = `${parsed.origin}${parsed.pathname}`.slice(0, 500);
+  } catch { /* not an address the page can be named by */ }
+  return {
+    url,
+    title: text(raw.title, PAGE_TITLE_CHARS),
+    text: text(raw.text, PAGE_TEXT_CHARS),
+    httpStatus: Number.isInteger(raw.httpStatus) ? raw.httpStatus as number : null,
+    loadError: /^(?:net::)?(ERR_[A-Z0-9_]{1,60})$/.exec(String(raw.loadError ?? ''))?.[1] ?? '',
+  };
+}
+
+/** Follow the one download an adapter starts. `begin` starts it and hands over its item. */
+export function followPageVideoDownload(limits: { maxBytes: number; signal: AbortSignal },
+  begin: (accept: (item: DownloadItem) => void) => void, settled: () => void): Promise<PageVideoDownload> {
+  if (limits.signal.aborted) return Promise.resolve({ state: 'cancelled' });
+  return new Promise<PageVideoDownload>((resolve) => {
+    let item: DownloadItem | null = null;
+    let done = false;
+    let received = 0;
+    const finish = (state: PageVideoDownload['state']) => {
+      if (done) return;
+      done = true;
+      clearTimeout(idleTimer);
+      limits.signal.removeEventListener('abort', onAbort);
+      settled();
+      if (state !== 'completed' && item?.getState() === 'progressing') item.cancel();
+      resolve({ state });
+    };
+    const onAbort = () => finish('cancelled');
+    // A download that never starts, or stops receiving for this long, counts as
+    // refused rather than holding the call until its overall budget.
+    let idleTimer = setTimeout(() => finish('refused'), DOWNLOAD_IDLE_MS);
+    const progressed = () => { clearTimeout(idleTimer); idleTimer = setTimeout(() => finish('refused'), DOWNLOAD_IDLE_MS); };
+    limits.signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      begin((started) => {
+        item = started;
+        if (done) { started.cancel(); return; }
+        progressed();
+        started.on('updated', () => {
+          const bytes = started.getReceivedBytes();
+          if (bytes > limits.maxBytes) { finish('too_large'); return; }
+          if (bytes > received) { received = bytes; progressed(); }
+        });
+        started.once('done', (_event, state) => finish(state === 'completed' ? 'completed' : 'refused'));
+      });
+    } catch {
+      finish('refused');
+    }
+  });
+}
+
+/** The browser as this module needs it: the user's task browser (web_assist), or
+ *  the account sandbox's own window in cloud runs. */
 export interface PageVideoBrowser {
   open(url: string): Promise<{ ok: true; tabId: string } | { ok: false }>;
   waitLoaded(tabId: string): Promise<void>;
@@ -39,8 +154,10 @@ export interface PageVideoBrowser {
   playingVideo(tabId: string): Promise<{ durationSec: number; src: string } | null>;
   media(tabId: string): PageMediaResponse[];
   download(tabId: string, url: string, savePath: string, limits: { maxBytes: number; signal: AbortSignal }): Promise<PageVideoDownload>;
-  /** Leave the tab for the user, beyond this task turn. */
-  keepOpen(tabId: string): void;
+  /** What the page shows now; null when it cannot be read. */
+  shown(tabId: string): Promise<PageShown | null>;
+  /** Leave the tab for the user, beyond this task turn. False when no user can see it. */
+  keepOpen(tabId: string): boolean;
   close(tabId: string): void;
   release(): void;
 }
@@ -48,7 +165,7 @@ export interface PageVideoBrowser {
 export type PageVideoResult =
   | { ok: true; path: string; host: string; silent: boolean }
   | { ok: false; code: 'unavailable' }
-  | { ok: false; code: 'no_video'; host: string }
+  | { ok: false; code: 'no_video'; host: string; page: PageShown | null; leftOpen: boolean }
   | { ok: false; code: 'not_saved'; host: string; reason: 'no_match' | 'too_large' | 'refused' }
   | { ok: false; code: 'cancelled'; host: string };
 
@@ -122,7 +239,7 @@ export async function savePageVideo(browser: PageVideoBrowser, input: {
   const discard = async (file: string) => { await fs.rm(file, { force: true }).catch(() => undefined); };
   const discardAll = async () => { for (const file of kept.splice(0)) await discard(file); };
   try {
-    progress('Opening the page in the task browser.');
+    progress('Opening the page.');
     const opened = await browser.open(input.url);
     if (!opened.ok) return { ok: false, code: 'unavailable' };
     const tabId = opened.tabId;
@@ -143,9 +260,9 @@ export async function savePageVideo(browser: PageVideoBrowser, input: {
       }
       if (signal.aborted) return { ok: false, code: 'cancelled', host };
       if (!video) {
-        leaveOpen = true;
-        browser.keepOpen(tabId);
-        return { ok: false, code: 'no_video', host };
+        const page = await browser.shown(tabId);
+        leaveOpen = browser.keepOpen(tabId);
+        return { ok: false, code: 'no_video', host, page, leftOpen: leaveOpen };
       }
       const seen = video.src ? [{ url: video.src, contentType: '', totalBytes: null, hits: 1 }] : ranked(files());
       const fitting = seen.filter(item => item.totalBytes === null || item.totalBytes <= PAGE_VIDEO_MAX_BYTES);

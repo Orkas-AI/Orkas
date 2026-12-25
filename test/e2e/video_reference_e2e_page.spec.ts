@@ -36,6 +36,7 @@ test('saves the video a page plays through the task browser, and leaves a page w
 
   const types: Record<string, string> = { '.mp4': 'video/mp4', '.m4a': 'audio/mp4' };
   const hostRequests: string[] = [];
+  let livePlayerRequests = 0;
   const server = createServer((req, res) => {
     const url = new URL(req.url || '/', 'http://local');
     if (url.pathname.startsWith('/media/')) {
@@ -48,7 +49,9 @@ test('saves the video a page plays through the task browser, and leaves a page w
       if (name === 'guarded.mp4' && !player) { res.writeHead(403).end(); return; }
       // A live preview: a stream that never ends and never states a size.
       if (name === 'live.flv') {
+        if (player) livePlayerRequests += 1;
         res.writeHead(200, { 'Content-Type': 'video/x-flv' });
+        res.write(Buffer.alloc(1024));
         const tick = setInterval(() => res.write(Buffer.alloc(1024)), 200);
         res.on('close', () => clearInterval(tick));
         return;
@@ -77,9 +80,14 @@ test('saves the video a page plays through the task browser, and leaves a page w
       '/guarded': `<video id="v" ${big}></video><script>${load('/media/guarded.mp4')}.then(u => { v.src = u; });</script>`,
       '/stalled': `<video id="v" ${big}></video><script>${load('/media/stalled.mp4')}.then(u => { v.src = u; });</script>`,
       '/live': `<video id="v" ${big}></video><script>
-        fetch('/media/live.flv', { headers: { 'X-Player': '1' } }).then(r => r.body.getReader()).then(reader => { const pump = () => reader.read().then(c => { if (!c.done) pump(); }); pump(); });
+        const preview = new XMLHttpRequest();
+        preview.open('GET', '/media/live.flv');
+        preview.setRequestHeader('X-Player', '1');
+        addEventListener('pagehide', () => preview.abort(), { once: true });
+        preview.send();
         ${load('/media/both.mp4')}.then(u => { v.src = u; });</script>`,
-      '/login': '<h1>Sign in to watch</h1>',
+      // Both text nodes share a visible parent, but only the first is in view.
+      '/login': '<div>Sign in to watch<div style="height:12000px"></div>Below the fold</div>',
     };
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.end(`<!doctype html><meta charset="utf-8"><title>Reference ${url.pathname}</title>${pages[url.pathname] ?? ''}`);
@@ -123,7 +131,7 @@ test('saves the video a page plays through the task browser, and leaves a page w
   try {
     await test.step('a stream player: the file it plays, not the short clip beside it', async () => {
       const single = await save('/single');
-      expect(single.saved).toMatchObject({ ok: true, host: '127.0.0.1', silent: false });
+      expect(single.saved, JSON.stringify(single.saved)).toMatchObject({ ok: true, host: '127.0.0.1', silent: false });
       expect(single.probe!.sha256).toBe(sha('both.mp4'));
       expect(single.files).toEqual(['reference.mp4']);
       expect(hostRequests).toEqual(['both.mp4']);
@@ -150,6 +158,7 @@ test('saves the video a page plays through the task browser, and leaves a page w
       const live = await save('/live');
       expect(live.saved).toMatchObject({ ok: true, silent: false });
       expect(live.probe!.sha256).toBe(sha('both.mp4'));
+      expect(livePlayerRequests).toBeGreaterThan(0);
       expect(hostRequests).not.toContain('live.flv');
     });
     await test.step('a save that stops receiving gives up instead of holding the call', async () => {
@@ -161,7 +170,8 @@ test('saves the video a page plays through the task browser, and leaves a page w
     });
     await test.step('a sign-in wall stays open for the user', async () => {
       const login = await save('/login');
-      expect(login.saved).toEqual({ ok: false, code: 'no_video', host: '127.0.0.1' });
+      expect(login.saved).toEqual({ ok: false, code: 'no_video', host: '127.0.0.1', leftOpen: true,
+        page: { url: `${origin}/login`, title: 'Reference /login', text: 'Sign in to watch', httpStatus: 200, loadError: '' } });
       expect((await openTabs()).some(url => url.endsWith('/login'))).toBe(true);
     });
     // Saved for the production, not delivered to the conversation as a browser download.

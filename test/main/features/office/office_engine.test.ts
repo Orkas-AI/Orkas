@@ -79,6 +79,13 @@ describe('OfficeCLI engine', () => {
     expect(officeCliAvailable()).toBe(true);
   });
 
+  it('warns on every desktop check when the binary is missing', () => {
+    fs.rmSync(mocks.bin);
+    expect(officeCliAvailable()).toBe(false);
+    expect(officeCliAvailable()).toBe(false);
+    expect(mocks.warn).toHaveBeenCalledTimes(2);
+  });
+
   it.each(['darwin', 'win32', 'linux'] as const)('spawns hidden with piped stdio, closes stdin, and captures output on %s', async (platform) => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue(platform);
     const child = new FakeChild();

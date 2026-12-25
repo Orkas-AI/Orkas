@@ -11,10 +11,13 @@ import * as path from 'node:path';
 
 import { serveFileRange } from '../util/http-range';
 import { LOCAL_PAGE_SCHEME } from '../util/local-page-scheme';
-import { isFolderTooBroadToShare, isPathAllowed } from '../util/path-sandbox';
+import { isFolderTooBroadToShare, isPathAllowed, resolveSandboxRoot } from '../util/path-sandbox';
 import { webContentCsp } from '../util/web-content-policy';
 import { HTML_PREVIEW_SANDBOX_FLAGS } from '../util/window-security';
 import { localMediaMimeFor, localPreviewAssetMimeFor } from './chat_attachments';
+import {
+  BRIDGE_JS, BRIDGE_RELPATH, isReservedArtifactAsset, resolveArtifactFilePath, SERVED_EXTS as ARTIFACT_EXTS,
+} from './chat_artifacts';
 
 const MAX_GRANTS = 64;
 const TOKEN = /^[0-9a-f]{32}$/;
@@ -33,6 +36,8 @@ interface LocalPageGrant {
   root: string;
   /** Set when the folder is too broad to share: only this real file is served. */
   file?: string;
+  /** An artifact grants its public bundle, never general access to its storage folder. */
+  artifact?: { cid: string; artifactId: string; requestedRoot: string };
 }
 
 /** Insertion order is recency: the least recently opened grant is evicted. */
@@ -68,13 +73,27 @@ export function grantLocalPage(userId: string, absPath: unknown): LocalPageGrant
   const root = path.dirname(file);
   // A page saved directly in the home folder gets only itself, as its preview does.
   const only = isFolderTooBroadToShare(root) ? file : undefined;
-  let token = [...grants.entries()].find(([, grant]) => grant.userId === userId && grant.root === root
-    && grant.file === only)?.[0];
+  return registerPage({ userId, root, ...(only ? { file: only } : {}) }, file);
+}
+
+export function grantArtifactPage(userId: string, cid: string, artifactId: unknown): LocalPageGrantResult {
+  if (typeof artifactId !== 'string') return { ok: false, code: 'bad_input', error: 'Invalid artifact.' };
+  const entry = resolveArtifactFilePath(userId, cid, artifactId, 'index.html');
+  if (!entry.ok) return { ok: false, code: 'not_found', error: 'The artifact was not found.' };
+  const requestedRoot = path.dirname(entry.absPath);
+  const root = resolveSandboxRoot(requestedRoot);
+  return registerPage({ userId, root, artifact: { cid, artifactId, requestedRoot } }, path.join(root, 'index.html'));
+}
+
+function registerPage(source: LocalPageGrant, file: string): LocalPageGrantResult {
+  let token = [...grants.entries()].find(([, grant]) => grant.userId === source.userId && grant.root === source.root
+    && grant.file === source.file && grant.artifact?.cid === source.artifact?.cid
+    && grant.artifact?.artifactId === source.artifact?.artifactId)?.[0];
   if (token) grants.delete(token);
   else token = randomBytes(16).toString('hex');
-  grants.set(token, { userId, root, ...(only ? { file: only } : {}) });
+  grants.set(token, source);
   while (grants.size > MAX_GRANTS) grants.delete(grants.keys().next().value!);
-  return { ok: true, url: urlFor(token, root, file), path: file };
+  return { ok: true, url: urlFor(token, source.root, file), path: file };
 }
 
 interface ParsedPage { token: string; grant: LocalPageGrant; target: string }
@@ -100,6 +119,16 @@ function parse(raw: unknown): ParsedPage | null {
 /** The local file a live page address names, or null. Lexical: no disk access. */
 export function localPageFilePath(raw: unknown): string | null {
   return parse(raw)?.target ?? null;
+}
+
+/** Keep private storage paths and temporary grants out of the address bar and annotations. */
+export function localPageAddress(raw: unknown): string | null {
+  const page = parse(raw);
+  if (!page) return null;
+  const app = page.grant.artifact;
+  if (!app) return page.target;
+  const rel = path.relative(page.grant.root, page.target).split(path.sep).map(encodeURIComponent).join('/');
+  return `chat-app://cid/${encodeURIComponent(app.cid)}/${encodeURIComponent(app.artifactId)}/${rel}`;
 }
 
 /** A live page address, normalized, or null. */
@@ -135,8 +164,23 @@ export function serveLocalPage(userId: string, request: Request): Response {
   const page = parse(request.url);
   if (!page || page.grant.userId !== userId) return refuse(404);
   if (request.method !== 'GET') return refuse(405);
+  const artifact = page.grant.artifact;
+  let artifactMime: string | undefined;
+  if (artifact) {
+    const rel = path.relative(page.grant.root, page.target).split(path.sep).join('/');
+    // Only the legacy postMessage helper is virtual. A browser tab has no SDK host or IPC bridge.
+    if (rel === BRIDGE_RELPATH) return new Response(BRIDGE_JS, { headers: {
+      'Content-Type': 'text/javascript; charset=utf-8', 'Access-Control-Allow-Origin': '*',
+      'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store',
+    } });
+    if (isReservedArtifactAsset(rel)) return refuse(403);
+    const asset = resolveArtifactFilePath(userId, artifact.cid, artifact.artifactId, rel);
+    if (!asset.ok || asset.absPath !== path.join(artifact.requestedRoot, rel)) return refuse(404);
+    artifactMime = asset.mime;
+  }
+  const allowedExtensions = artifact ? ARTIFACT_EXTS : SERVED_EXTS;
   const ext = path.extname(page.target).toLowerCase();
-  if (!SERVED_EXTS.has(ext)) return refuse(403);
+  if (!allowedExtensions.has(ext)) return refuse(403);
   let real: string;
   let stat: fs.Stats;
   try {
@@ -150,15 +194,17 @@ export function serveLocalPage(userId: string, request: Request): Response {
     return refuse(403);
   }
   const rel = path.relative(page.grant.root, real);
+  if (artifact && isReservedArtifactAsset(rel.split(path.sep).join('/'))) return refuse(403);
   if (!page.grant.file && rel.split(path.sep).some(segment => segment.startsWith('.'))) return refuse(403);
-  if (!SERVED_EXTS.has(path.extname(real).toLowerCase())) return refuse(403);
-  const type = ASSET_EXTS.has(ext) ? localPreviewAssetMimeFor(real) : localMediaMimeFor(real);
+  if (!allowedExtensions.has(path.extname(real).toLowerCase())) return refuse(403);
+  const type = artifactMime ?? (ASSET_EXTS.has(ext) ? localPreviewAssetMimeFor(real) : localMediaMimeFor(real));
   const served = serveFileRange(request, real, type, stat.size, stat.mtimeMs);
   const headers = new Headers(served.headers);
+  if (artifact) headers.set('Cache-Control', 'no-store');
   // The page and its documents keep the file preview's sandbox: an opaque
   // origin without cookies, storage or Orkas access. Local loads are limited
   // to this grant's origin; Web resources load as in the preview.
-  if (PAGE_EXTS.has(ext) || ext === '.svg') {
+  if (PAGE_EXTS.has(ext) || ext === '.svg' || ext === '.xml') {
     headers.set('Content-Security-Policy',
       `${webContentCsp(`${LOCAL_PAGE_SCHEME}://${page.token}`)}; sandbox ${HTML_PREVIEW_SANDBOX_FLAGS}`);
   }

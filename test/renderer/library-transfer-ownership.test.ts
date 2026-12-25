@@ -70,7 +70,7 @@ it('actual project navigation invalidates a transfer even after returning to the
   let options: any;
   const context: any = { currentUserId: 'first', composerBindOwner: vi.fn(),
     createLogger: () => ({ warn: vi.fn(), info: vi.fn(), error: vi.fn() }),
-    document: { readyState: 'loading', addEventListener: vi.fn() },
+    document: { readyState: 'loading', addEventListener: vi.fn(), getElementById: () => null },
     window: { addEventListener: vi.fn(), LibraryTransfer: { confirmUnsaved: async () => true, open: async (value: any) => { options = value; } } },
   };
   vm.createContext(context); vm.runInContext(readFileSync(join(root, 'project-detail.js'), 'utf8'), context);

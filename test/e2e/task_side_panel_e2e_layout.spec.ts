@@ -2,32 +2,13 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { expect, test } from './fixtures/orkas';
+import { createCanvasTask, enterTask } from './fixtures/video-canvas';
 
 
-test('aligns task side panels with the conversation header and keeps one width when switching', async ({ orkas: app }, testInfo) => {
+test('aligns task side panels with the conversation header, and each keeps its own width', async ({ orkas: app }, testInfo) => {
   const page = app.page!;
-  const { conversation } = await app.invoke<any>('conversations.create', {
-    title: 'Review the video campaign and its detailed production requirements '.repeat(4),
-  });
-  const cid = conversation.conversation_id;
-  const workspace = await app.electronApp!.evaluate(async (_electron, args) => {
-    const require = (process as any).mainModule.require.bind((process as any).mainModule);
-    await require(args.chats).bumpConversationActivity('account-e2e', args.cid, new Date().toISOString(), {
-      senderKind: 'agent', senderId: '79df9cc89f5f',
-    });
-    return require(args.workspace).getConversationWorkspacePath('account-e2e', args.cid);
-  }, {
-    cid,
-    chats: path.resolve(__dirname, '../../src/main/features/chats.ts'),
-    workspace: path.resolve(__dirname, '../../src/main/features/group_chat/conv_workspace.ts'),
-  });
-  const enter = () => page.evaluate(async cid => {
-    const runtime = window as any;
-    await runtime.loadConversations({ fresh: true });
-    runtime.setView('conversation', cid);
-    await runtime.loadConversationHistory(cid);
-    await runtime.VideoCanvas.probe(cid);
-  }, cid);
+  const { cid, workspace } = await createCanvasTask(app, 'Review the video campaign and its detailed production requirements '.repeat(4));
+  const enter = () => enterTask(app, cid);
   const details = page.locator('#conversation-info-panel');
   const canvas = page.locator('#video-canvas-panel');
   const alignedHeader = async (bottomSelector: string, topSelector = bottomSelector) => {
@@ -39,6 +20,8 @@ test('aligns task side panels with the conversation header and keeps one width w
     }, { bottomSelector, topSelector })).toBeLessThanOrEqual(1);
   };
   const alignedDetails = () => alignedHeader('.conversation-info-tabs', '.conversation-info-header');
+  // A film's shots need more room than the details do, so the canvas opens as wide as the
+  // conversation can spare and keeps a width of its own, on the same edge.
   const switchToCanvas = async () => {
     const before = (await details.boundingBox())!;
     if (page.viewportSize()!.width <= 920) await page.locator('#conversation-info-close').click();
@@ -46,8 +29,8 @@ test('aligns task side panels with the conversation header and keeps one width w
     await expect(details).toBeHidden();
     await expect(canvas).toBeVisible();
     const after = (await canvas.boundingBox())!;
-    expect(Math.abs(before.x - after.x)).toBeLessThanOrEqual(1);
-    expect(Math.abs(before.width - after.width)).toBeLessThanOrEqual(1);
+    expect(Math.abs(before.x + before.width - after.x - after.width)).toBeLessThanOrEqual(1);
+    expect(after.width).toBeGreaterThanOrEqual(before.width - 1);
     await alignedHeader('.video-canvas-header');
   };
 
@@ -61,13 +44,16 @@ test('aligns task side panels with the conversation header and keeps one width w
   await expect(page.locator('#video-canvas-empty')).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath('canvas-empty.png') });
 
-  // Resizing either panel must carry over to the other, including after a reload.
+  // Resizing one leaves the other as it was, including after a reload.
+  const opened = (await canvas.boundingBox())!.width;
+  expect(opened).toBeGreaterThan(1600 * 0.45);
   const handle = page.locator('#video-canvas-resize');
   await handle.focus();
-  await page.keyboard.press('ArrowLeft');
-  const resized = (await canvas.boundingBox())!;
+  await page.keyboard.press('ArrowRight');
+  const resized = (await canvas.boundingBox())!.width;
+  expect(resized).toBe(opened - 24);
   await page.locator('#conversation-info-toggle').click();
-  expect((await details.boundingBox())!.width).toBe(resized.width);
+  expect((await details.boundingBox())!.width).toBeLessThan(resized);
   const drag = (await page.locator('#conversation-info-resize').boundingBox())!;
   await page.mouse.move(drag.x + drag.width / 2, drag.y + 100);
   await page.mouse.down();
@@ -75,12 +61,13 @@ test('aligns task side panels with the conversation header and keeps one width w
   await page.mouse.up();
   const savedWidth = (await details.boundingBox())!.width;
   await switchToCanvas();
-  await page.evaluate(() => localStorage.setItem('orkas.videoCanvas.width', '900'));
+  expect((await canvas.boundingBox())!.width).toBe(resized);
   await page.reload();
   await enter();
   await page.evaluate(() => (window as any).ConversationInfo.open());
   expect((await details.boundingBox())!.width).toBe(savedWidth);
   await switchToCanvas();
+  expect((await canvas.boundingBox())!.width).toBe(resized);
 
   // Populated production cards use the same real renderer and IPC, without generating media.
   const video = path.join(workspace, 'campaign', 'videos', 'main');
@@ -91,7 +78,7 @@ test('aligns task side panels with the conversation header and keeps one width w
     scenes: [{ id: 'opening', duration: 3, text: { headline: { value: 'A bright idea' } } }],
   }));
   await page.evaluate(() => (window as any).VideoCanvas.refresh());
-  await expect(page.locator('.video-canvas-card.is-video')).toHaveCount(1);
+  await expect(page.locator('.video-canvas-card.is-shot')).toHaveCount(1);
 
   for (const [width, height, locale] of [[1600, 900, 'en'], [1000, 640, 'zh'], [900, 600, 'en']] as const) {
     await page.setViewportSize({ width, height });

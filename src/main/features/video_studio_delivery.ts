@@ -1,7 +1,7 @@
 
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
-import * as os from 'node:os';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
 import { createLogger } from '../logger';
@@ -541,7 +541,7 @@ export function assessHeldShot(cuts: readonly number[], durationSec: number): De
 /** The beat of the delivered file's own sound, as the music-cut beat check finds it. Empty
  *  when there is no steady beat, the sound cannot be read, or the check is cancelled. */
 async function deliveredBeats(ffmpeg: string, videoAbs: string, signal?: AbortSignal): Promise<number[]> {
-  const pcmAbs = path.join(os.tmpdir(), `orkas-beat-check-${randomUUID()}.f32`);
+  const pcmAbs = path.join(tmpdir(), `orkas-beat-check-${randomUUID()}.f32`);
   let samples: Float32Array;
   try {
     const decoded = await run(ffmpeg, ['-v', 'error', '-nostdin', '-y', '-t', String(BEAT_CHECK_MAX_SEC), '-i', videoAbs,

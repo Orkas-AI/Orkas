@@ -19,15 +19,20 @@ import type { PredecessorHistoryRecord } from '../chat-history-records';
  *     channel so the caller has a single completion contract.
  */
 
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
+import type { OutputPublicationOptions } from '../../util/output-publication';
 import { isIP } from 'node:net';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { t } from '../../i18n.js';
+import {
+  classifyCliUpstreamError, isCliUpstreamError, isKnownCliProviderErrorKind, upstreamStatus,
+  type CliUpstreamError, type CliUpstreamFacts,
+} from './diagnostics.js';
 import { CLI_TASK_HELP_ARGS, adaptCliRuntimeOverrides, unsupportedCliOverride } from './compatibility.js';
 import { createLogger } from '../../logger.js';
-import { AGENT_EXECUTION_MAX_MS, AGENT_EXECUTION_IDLE_MS, AgentActivityClock, type AgentTimeoutKind } from '../../util/agent-execution-budget.js';
+import { AGENT_EXECUTION_MAX_MS, AGENT_EXECUTION_IDLE_MS, AgentActivityClock } from '../../util/agent-execution-budget.js';
 import { chatMediaCidUrl } from '../../util/chat-media-url.js';
 import { logErrorRef, logErrorSummary, logPathRef, maskId } from '../../util/log-redact.js';
 import { sanitizeLogTextForUpload } from '../../util/log-sanitize.js';
@@ -48,11 +53,12 @@ import { codexBackend } from './backends/codex.js';
 import { openclawBackend } from './backends/openclaw.js';
 import { opencodeBackend } from './backends/opencode.js';
 import { hermesBackend } from './backends/hermes.js';
-import { antigravityBackend, copilotBackend, cursorBackend, dshBackend, kimiBackend, traecliBackend } from './backends/expanded-acp.js';
+import { antigravityBackend, copilotBackend, cursorBackend, dshBackend, geminiBackend, kimiBackend, mcodeBackend, traecliBackend } from './backends/expanded-acp.js';
 import { zcodeBackend } from './backends/zcode.js';
 import { isExpandedLocalCli } from './expanded-cli-types.js';
 import { getLocalCliSupportedFlags } from './runtime_options.js';
 import {
+  type CliTimeoutKind,
   type LocalActiveRunIngress,
   type LocalBackend,
   type LocalEvent,
@@ -80,6 +86,7 @@ import {
   mediaExtensionHint,
   stableRemoteMediaName,
   inspectLocalAgentMedia,
+  resolveLocalMediaPath,
   decodeLocalAgentMediaData,
   isPublicRemoteMediaIp,
   downloadLocalAgentMedia,
@@ -232,6 +239,8 @@ const BACKENDS: Record<LocalCliType, LocalBackend> = {
   copilot: copilotBackend,
   cursor: cursorBackend,
   antigravity: antigravityBackend,
+  mcode: mcodeBackend,
+  gemini: geminiBackend,
 };
 
 const MAX_PUBLIC_DIAGNOSTIC_CHARS = 4_096;
@@ -378,13 +387,18 @@ function boundedPublicToolPath(value: unknown, workingDir?: string): PublicToolP
   // exact multi-file ownership. Never retain an absolute machine path: paths
   // outside the active cwd collapse to a basename, while paths inside it are
   // expressed relative to that cwd.
-  const sanitized = sanitizeLogTextForUpload(publicPath.replace(/\\/g, '/'))
-    .replace(/\s+/g, ' ')
-    .trim();
+  // Spaces are significant in filenames. A redacted or shortened label
+  // cannot identify a file, even when its original was inside the project.
+  const relativePath = publicPath.replace(/\\/g, '/');
+  const sanitized = sanitizeLogTextForUpload(relativePath)
+    .replace(/[\r\n\t]/g, ' ')
+    .trim()
+    .slice(0, MAX_PUBLIC_TOOL_PATH_CHARS);
   if (!sanitized) return undefined;
   return {
-    value: sanitized.slice(0, MAX_PUBLIC_TOOL_PATH_CHARS),
-    ownershipSafe,
+    value: sanitized,
+    ownershipSafe: ownershipSafe && firstLine === value && sanitized === relativePath
+      && (pathApi === path.win32 || publicPath === relativePath),
   };
 }
 
@@ -417,12 +431,17 @@ function addPublicToolPath(
 
 const SENSITIVE_COMMAND_OPTION =
   '(?:--(?:api[-_]?key|x[-_]?api[-_]?key|x[-_]?auth[-_]?token|access[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|session[-_]?id|conversation[-_]?id|client[-_]?secret|private[-_]?key|password|passwd|pwd|secret|token|security[-_]?token|authorization|auth|credential|cookie|set[-_]?cookie|signature|header|user)|-[Hu])';
+// A quoted option value. The former `"(?:\\.|[^"])*"` overlapped on
+// backslashes and backtracked exponentially on an unclosed quote. Each quote
+// keeps the former result in linear time: a closed string, or for an unclosed
+// one everything up to its last escaped quote.
+const quotedValue = (quote: string) => String.raw`${quote}(?:\\[\s\S]|[^${quote}\\])*${quote}|${quote}(?=(?:\\[\s\S]|[^${quote}\\])*\\?$)[\s\S]*\\${quote}`;
 const SENSITIVE_COMMAND_OPTION_RE = new RegExp(
-  `(^|\\s)(${SENSITIVE_COMMAND_OPTION})(\\s*=\\s*|\\s+)("(?:\\\\.|[^"])*"|'(?:\\\\.|[^'])*'|[^\\s;&|]+)`,
+  `(^|\\s)(${SENSITIVE_COMMAND_OPTION})(\\s*=\\s*|\\s+)(${quotedValue('"')}|${quotedValue("'")}|[^\\s;&|]+)`,
   'gi',
 );
 const SENSITIVE_COMMAND_ATTACHED_SHORT_OPTION_RE = new RegExp(
-  `(^|\\s)(-[Hu])("(?:\\\\.|[^"])*"|'(?:\\\\.|[^'])*'|[^\\s;&|]+)`,
+  `(^|\\s)(-[Hu])(${quotedValue('"')}|${quotedValue("'")}|[^\\s;&|]+)`,
   'gi',
 );
 
@@ -655,10 +674,14 @@ export function redactPrivateLocalAgentEvent(event: LocalEvent, workingDir?: str
     return { ...event, waitingOn };
   }
   if (event.type === 'done') {
-    const { error, nativeError, ...terminal } = event;
+    const { error, nativeError, upstreamErrorKind, upstreamStatus: rawStatus, upstreamRefused, ...terminal } = event;
+    const status = upstreamStatus(rawStatus);
     const detail = typeof nativeError === 'string' ? sanitizePublicCliError(nativeError) : '';
     return {
       ...terminal,
+      ...(isKnownCliProviderErrorKind(upstreamErrorKind) ? { upstreamErrorKind } : {}),
+      ...(status !== undefined ? { upstreamStatus: status } : {}),
+      ...(upstreamRefused === true ? { upstreamRefused: true } : {}),
       ...(detail ? { error: detail } : typeof error === 'string' ? { error: sanitizePublicDiagnostic(error) } : {}),
       ...(typeof event.stderrTail === 'string'
         ? { stderrTail: sanitizePublicDiagnosticTail(event.stderrTail) }
@@ -1231,7 +1254,8 @@ export interface RunCliAgentOpts {
   onDiagnostics?: (read: RunHealthReader | null) => void;
   /** Conversation-owned persistence for non-secret native question replies. */
   saveUserInput?: (text: string, inputId: string) => Promise<void>;
-  onOutputsPublished?: (paths: string[]) => string[];
+  onSubmitHandoff?: (input: Record<string, unknown>) => Promise<string>;
+  onOutputsPublished?: (paths: string[], options?: OutputPublicationOptions) => string[];
   onAutoTaskSaved?: (taskId: string, title: string) => void;
   onTodoTaskSaved?: (taskId: string, projectId: string, content: string) => void;
   onAutoTaskDeleted?: (taskId: string) => void;
@@ -1253,6 +1277,8 @@ export interface RunCliAgentResult {
   error?: string;
   /** Present only for `failed`. */
   failureCategory?: CliFailureCategory;
+  upstreamError?: CliUpstreamError;
+  resetSessionAfterRefusal?: true;
   /** Redacted, bounded last lines the CLI wrote to stderr before failing. */
   stderrExcerpt?: string;
   /** The host or native protocol proved no attempt submitted the task. */
@@ -1262,7 +1288,7 @@ export interface RunCliAgentResult {
   cliVersion?: string;
   commanderHandoff?: CommanderHandoffRequest;
   timeoutPhase?: 'foreground' | 'background';
-  timeoutKind?: AgentTimeoutKind;
+  timeoutKind?: CliTimeoutKind;
 }
 
 /** Active background phases held so app shutdown cannot orphan their detached
@@ -1497,10 +1523,11 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     error?: string;
     sessionId?: string;
     timeoutPhase?: 'foreground' | 'background';
-    timeoutKind?: AgentTimeoutKind;
+    timeoutKind?: CliTimeoutKind;
     // Read to tell a turn the model never ran from one it chose to end quietly.
     usage?: unknown;
     failureKind?: string;
+    upstream?: CliUpstreamFacts;
     retrySafe?: boolean;
     executionNotStarted?: boolean;
     bootstrapTimeout?: boolean;
@@ -1548,11 +1575,17 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
       output: typeof e.output === 'string' ? e.output : undefined,
       error: typeof e.error === 'string' ? e.error : undefined,
       sessionId: typeof e.sessionId === 'string' ? e.sessionId : undefined,
-      timeoutKind: e.timeoutKind === 'wall' || e.timeoutKind === 'idle' ? e.timeoutKind : undefined,
+      timeoutKind: e.timeoutKind === 'wall' || e.timeoutKind === 'idle'
+        || e.timeoutKind === 'session_start' || e.timeoutKind === 'request_ack' ? e.timeoutKind : undefined,
       timeoutPhase: e.timeoutPhase === 'background' ? 'background'
         : (e.timeoutPhase === 'foreground' ? 'foreground' : undefined),
       usage: e.usage,
       failureKind: typeof e.failureKind === 'string' ? e.failureKind : undefined,
+      upstream: {
+        ...(typeof e.upstreamStatus === 'number' ? { status: e.upstreamStatus } : {}),
+        ...(e.upstreamRefused === true ? { refused: true } : {}),
+        ...(typeof e.upstreamErrorKind === 'string' ? { kind: e.upstreamErrorKind } : {}),
+      },
       retrySafe: e.retrySafe === true,
       executionNotStarted: e.executionNotStarted === true,
       bootstrapTimeout: e.bootstrapTimeout === true,
@@ -1575,15 +1608,13 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     if (uri.toLowerCase().startsWith('data:')) {
       return decodeLocalAgentMediaData(uri, item.mediaType);
     }
-    let candidate: string;
+    let candidate: string | undefined;
     try {
-      if (uri.toLowerCase().startsWith('file:')) candidate = fileURLToPath(uri);
-      else if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(uri)) return { ok: false, reason: 'unsupported_format' };
-      else candidate = path.isAbsolute(uri) ? uri : path.resolve(opts.cwd, uri);
+      candidate = resolveLocalMediaPath(uri, opts.cwd);
     } catch {
       return { ok: false, reason: 'malformed' };
     }
-    if (!isPathAllowed(candidate, [opts.cwd])) return { ok: false, reason: 'unsupported_format' };
+    if (!candidate || !isPathAllowed(candidate, [opts.cwd])) return { ok: false, reason: 'unsupported_format' };
     try {
       const stat = fs.statSync(candidate);
       if (!stat.isFile()) return { ok: false, reason: 'not_media' };
@@ -1605,7 +1636,11 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     // bytes, so only real protocol/process activity may slide the independent
     // hang deadline; otherwise a wedged Codex item could pulse forever.
     if (e.type !== 'idle') lastVisibleActivityAt = eventAtMs;
-    if (e.type !== 'idle' && e.synthetic !== true) activityClock.progress();
+    // Codex sends command output through protocol deltas. Its process logs
+    // remain available for diagnostics even when the turn itself is stuck.
+    const codexDiagnostic = opts.cli === 'codex'
+      && (e.type === 'stderr-line' || e.type === 'raw-line' || e.type === 'log');
+    if (e.type !== 'idle' && e.synthetic !== true && !codexDiagnostic) activityClock.progress();
     if (e.type === 'tool-event') {
       const callId = String(e.callId || '').trim();
       const phase = String(e.phase || '').toLowerCase();
@@ -1640,7 +1675,10 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     ) {
       const decoded = decodeCodexGeneratedImageResult(e.output);
       const callId = String(e.callId || '').trim();
-      if (decoded.ok && callId && materializedMediaKeys.has(callId)) {
+      if (decoded.ok && (e.isError || e.error)) {
+        // Keep the failure receipt, never its image bytes.
+        e.output = '';
+      } else if (decoded.ok && callId && materializedMediaKeys.has(callId)) {
         e.output = 'Generated PNG image was already materialized for this tool call.';
       } else if (decoded.ok) {
         const saved = saveGeneratedImageAttachment(
@@ -1969,7 +2007,7 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
         log.warn('local CLI media output rejected', { ...runLogContext, source, reason });
         continue;
       }
-      const contentKey = [source, callId, decoded.buffer.length, decoded.buffer.subarray(0, 24).toString('base64')].join(':');
+      const contentKey = [source, callId, createHash('sha256').update(decoded.buffer).digest('hex')].join(':');
       if (materializedMediaKeys.has(contentKey)) continue;
       const requestedName = typeof item.name === 'string' ? path.basename(item.name.trim()) : '';
       const saved = saveDecoded(decoded, requestedName);
@@ -1992,7 +2030,9 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     });
     for (const fileEvent of fileEvents) commitEvent(fileEvent);
   };
+  let acceptingRunEvents = true;
   const onEvent = (rawEvent: LocalEvent) => {
+    if (!acceptingRunEvents) return;
     if (rawEvent.type === 'media-output') {
       taskExecutionObserved = true;
       if (inspectResumeAttempt) resumeAttemptExecuted = true;
@@ -2111,6 +2151,7 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
         workingDir: opts.cwd,
         signal: opts.signal,
         onOutputsPublished: opts.onOutputsPublished,
+        onSubmitHandoff: opts.onSubmitHandoff,
         onAutoTaskSaved: opts.onAutoTaskSaved,
         onTodoTaskSaved: opts.onTodoTaskSaved,
         onAutoTaskDeleted: opts.onAutoTaskDeleted,
@@ -2368,9 +2409,9 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     }
 
     // A bootstrap timeout is not evidence of a bad binary. Restart Codex once
-    // using the same installation and the existing bounded
-    // recovery payload for a fresh thread. Never replay an uncertain submission
-    // or replace a native session with a delta-only user message.
+    // using the same installation and the same session selection. The
+    // adapter may use bounded recovery if the server confirms the session
+    // is gone. Never replay an uncertain submission.
     if (
       !opts.requireResumeSession && opts.cli === 'codex'
       && terminal?.status === 'failed'
@@ -2393,8 +2434,9 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
       resumeAttemptExecuted = false;
       sawBackgroundStopped = false;
       await runBackendAttempt({
-        prompt: opts.resumeSessionId ? opts.resumeFallbackPrompt! : opts.prompt,
-        reuseSessionInstructions: false,
+        prompt: opts.prompt,
+        resumeSessionId: opts.resumeSessionId,
+        reuseSessionInstructions: opts.reuseSessionInstructions,
       });
       if (!terminal) {
         onEvent({ type: 'done', status: 'failed', error: 'backend exited without terminal event' });
@@ -2408,7 +2450,7 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     while (
       !opts.requireResumeSession && !bootstrapRecoveryAttempted
       && terminal?.status === 'failed'
-      && !(opts.cli === 'codex' && terminal.bootstrapTimeout)
+      && !terminal.bootstrapTimeout && !terminal.timeoutKind
       && terminal.retrySafe === true
       && (terminal.failureKind === 'cli_protocol' || terminal.failureKind === 'cli_spawn')
       && !opts.signal.aborted
@@ -2470,7 +2512,8 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
   }
   if (terminal.status === 'completed') {
     noteCliCandidateSuccess(entry);
-  } else if (terminal.failureKind === 'cli_protocol' || terminal.failureKind === 'cli_spawn') {
+  } else if (!terminal.bootstrapTimeout && !terminal.timeoutKind
+    && (terminal.failureKind === 'cli_protocol' || terminal.failureKind === 'cli_spawn')) {
     noteCliCandidateFailure(entry);
   }
   if (deferredDone) {
@@ -2478,6 +2521,9 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     deferredDone = null;
     commitEvent(done);
   }
+
+  // A retired backend callback must not append to a finalized run archive.
+  acceptingRunEvents = false;
 
   const finalOutput = terminal.output ?? streamedOutput;
   const endedAtMs = Date.now();
@@ -2501,6 +2547,17 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     diagnostics: summarizeLocalAgentRunForLog(runDiagnostics, endedAtMs),
   });
   const stderrExcerpt = terminal.status === 'failed' ? publicStderrExcerpt(terminal.stderrTail) : undefined;
+  let upstreamError: CliUpstreamError | undefined;
+  let resetSessionAfterRefusal = false;
+  if (terminal.status === 'failed' && !terminal.timeoutKind) {
+    const terminalFailure = classifyCliUpstreamError({ ...terminal.upstream, text: terminal.error });
+    resetSessionAfterRefusal = terminalFailure.cli_upstream_error === 'content_refused';
+    const kind = terminal.upstream?.kind;
+    upstreamError = opts.cli === 'codex' && isCliUpstreamError(kind) ? kind : terminalFailure.cli_upstream_error;
+    if (!upstreamError && terminal.stderrTail) {
+      upstreamError = classifyCliUpstreamError({ text: sanitizePublicDiagnosticTail(terminal.stderrTail) }).cli_upstream_error;
+    }
+  }
   return {
     runId: handle.runId,
     status: terminal.status,
@@ -2514,6 +2571,8 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
             : 'cli_failed_after_output',
     } satisfies Pick<RunCliAgentResult, 'failureCategory'> : {}),
     ...(stderrExcerpt ? { stderrExcerpt } : {}),
+    ...(upstreamError ? { upstreamError } : {}),
+    ...(resetSessionAfterRefusal ? { resetSessionAfterRefusal: true as const } : {}),
     ...((terminal.status === 'failed' || terminal.status === 'timeout')
       && !executionMayHaveStarted && !taskExecutionObserved ? { executionNotStarted: true as const } : {}),
     ...(terminal.cliError ? { cliError: terminal.cliError } : {}),
@@ -2539,6 +2598,8 @@ function _cliBrandLabel(cli: LocalCliType): string {
     case 'copilot': return 'GitHub Copilot';
     case 'cursor': return 'Cursor';
     case 'antigravity': return 'Antigravity';
+    case 'mcode': return 'MiniMax Code';
+    case 'gemini': return 'Gemini CLI';
     default: return cli;
   }
 }

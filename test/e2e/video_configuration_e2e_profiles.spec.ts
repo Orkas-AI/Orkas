@@ -28,6 +28,9 @@ for (const locale of ['en', 'zh'] as const) {
           .toHaveText('Seedance 2.5 Flash');
         await expect(menu).toContainText('Gemini Omni 1.1 Flash');
         await expect(menu).toContainText('MiniMax H3 Highspeed');
+        const happy = menu.locator('[data-value="aliyun:happywan-prime"]');
+        await expect(happy).toContainText('HappyWan Prime');
+        await happy.scrollIntoViewIfNeeded();
         await page.screenshot({ path: testInfo.outputPath(`video-model-names-${locale}.png`) });
         await page.keyboard.press('Escape');
         await expect(menu).toBeHidden();
@@ -46,6 +49,13 @@ for (const locale of ['en', 'zh'] as const) {
       await page.locator('#settings-video-add-btn').click();
       await expect(page.locator('#settings-video-entries')).toContainText('Wan 3.0 Prime');
       await expect(page.locator('#settings-video-entries')).not.toContainText('synthetic-wan-credential');
+
+      await choose('HappyWan Prime');
+      await page.locator('#settings-video-workspace-input').fill('workspace123');
+      await page.locator('#settings-video-key-input').fill('synthetic-happy-credential');
+      await page.locator('#settings-video-add-btn').click();
+      await expect(page.locator('#settings-video-entries')).toContainText('HappyWan Prime');
+      await expect(page.locator('#settings-video-entries')).not.toContainText('synthetic-happy-credential');
 
       await choose('Google Cloud Veo 3.1 Fast');
       await expect(page.locator('#settings-video-key-label')).toHaveText(locale === 'zh' ? '服务账号 JSON' : 'Service account JSON');
@@ -66,6 +76,8 @@ for (const locale of ['en', 'zh'] as const) {
       page = await orkas.relaunch();
       await openCredentials();
       await expect(page.locator('#settings-video-entries')).toContainText('Wan 3.0 Prime');
+      await expect(page.locator('#settings-video-entries')).toContainText('HappyWan Prime');
+      await expect(page.locator('#settings-video-entries')).not.toContainText('synthetic-happy-credential');
       await expect(page.locator('#settings-video-entries')).toContainText('Veo 3.1 Fast');
       await expect(page.locator('#settings-video-entries')).toContainText('MiniMax H3 Highspeed');
     });

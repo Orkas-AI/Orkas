@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import * as crypto from 'node:crypto';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
@@ -45,8 +46,10 @@ import {
   applyVideoCanvasDraftChange,
   applyVideoCanvasEdit,
   importVideoCanvasFiles,
+  productionRevision,
   readVideoCanvasProductions,
   readVideoCanvasVoices,
+  resetNarrationHashesForTest,
   saveVideoCanvasLayout,
   videoUpToDate,
   type VideoCanvasDraftChange,
@@ -123,8 +126,268 @@ function version(id: string, videoId: string | undefined, file: string) {
 }
 
 const manifestOf = (id = 'main') => readJson(`ad/videos/${id}/manifest.json`);
+// The catalog templates are V4 since 2026-12-22. Older desktop productions are still V3 cuts
+// beside a storyboard: drop what the host's upgrade added to get that earlier file back.
+function asEarlierCut(id = 'main'): void {
+  const { storyboard, ...cut } = manifestOf(id);
+  write(`ad/videos/${id}/manifest.json`, JSON.stringify({ ...cut, schema_version: 3,
+    scenes: cut.scenes.map(({ design, ...scene }: Record<string, unknown>) => scene) }));
+}
 const edit = (change: VideoCanvasEdit, busy = false) => applyVideoCanvasEdit({ uid: UID, cid: CID, dir: 'ad', busy, edit: change });
 const read = () => readVideoCanvasProductions(UID, CID);
+
+// Standalone tests use the shipped cut and board metadata. An explicit
+// catalog root exercises the same assertions against the full productions.
+const templateRoot = process.env.ORKAS_VIDEO_TEMPLATES_DIR || path.resolve(__dirname, '../../fixtures/video-templates');
+
+describe('single editable desktop timeline', () => {
+  it.each([false, true])('restores the first removed V3 shot with its notes and restrictions (limited=%s)', async limited => {
+    const project = path.join(workspace, 'ad');
+    fs.cpSync(path.join(templateRoot, 'fractions', 'production'), project, { recursive: true });
+    asEarlierCut();
+    const before = manifestOf();
+    const boardFile = 'ad/videos/main/direction/000002/board.json';
+    const board = readJson(boardFile);
+    const shot = board.shots[0];
+    shot.prompt_override = 'A paper square';
+    if (limited) Object.assign(shot, { limit: 3, retries: 0 });
+    delete board.revision;
+    board.revision = createHash('sha256').update(JSON.stringify(board)).digest('hex');
+    write(boardFile, JSON.stringify(board));
+    const previous = (await read())[0].videos[0];
+    expect(await edit({ kind: 'remove_scene', video: 'main', scene: shot.id })).toMatchObject({ ok: true });
+    const { timelinePolicy } = await import('../../../src/main/features/video_shot_plan');
+    const policy = async () => (await timelinePolicy(UID, project, 'main'))?.policy.shots;
+    if (limited) expect(await policy()).toContainEqual({ id: shot.id, limit: 3, retries: 0 });
+    const [removed] = (await read())[0].videos[0].removed_scenes;
+    expect(await edit({ kind: 'restore_scene', video: 'main', removed: removed.key })).toMatchObject({ ok: true });
+    const restored = manifestOf();
+    expect(restored.scenes.map((s: { id: string }) => s.id)).toEqual(before.scenes.map((s: { id: string }) => s.id));
+    expect(restored.scenes[0]).toMatchObject({ ...before.scenes[0],
+      design: { action: shot.action, camera: shot.camera, prompt_override: shot.prompt_override } });
+    if (limited) expect(await policy()).toContainEqual({ id: shot.id, limit: 3, retries: 0 });
+    expect(readJson('ad/videos/main/.history/' + previous.timeline_revision + '.json')).toEqual(before);
+    expect(readJson(boardFile)).toEqual(board);
+  });
+
+  it('edits a catalog template on the native timeline and shows the edit in its storyboard, without changing its other tracks', async () => {
+    const source = path.join(templateRoot, 'a-window-seat', 'production');
+    const project = path.join(workspace, 'ad');
+    const folder = path.join(project, 'videos/main');
+    fs.cpSync(source, project, { recursive: true });
+    asEarlierCut();
+    const before = manifestOf();
+    const record = readJson('ad/videos/main/direction/000002/board.json');
+    const previous = (await read())[0].videos[0];
+    expect(previous.board?.shots.map(s => s.id)).toEqual(['s01']);
+    expect(manifestOf()).toEqual(before);
+    expect(await edit({ kind: 'set_text', video: 'main', scene: 's01', slot: 'screen', value: 'New title' }))
+      .toMatchObject({ ok: true, changed_videos: ['main'] });
+    const after = manifestOf();
+    expect(after.schema_version).toBe(4);
+    expect(after.scenes[0].text).toEqual({ ...before.scenes[0].text, screen: { value: 'New title' } });
+    expect(after.scenes[0].clips).toEqual(before.scenes[0].clips);
+    expect(after.tracks).toEqual(before.tracks);
+    expect(after.scenes[0].design.prompt_override).toBe(record.shots[0].prompt_override);
+    expect(readJson('ad/videos/main/direction/000002/board.json')).toEqual(record);
+    const host = await import('../../../src/main/features/video_shot_plan');
+    expect((await host.readDirectionSnapshot(project, 'main'))?.data.shots[0].screen).toBe('New title');
+    expect(await host.timelinePolicy(UID, project, 'main')).toMatchObject({ videoOff: false });
+    expect((await read())[0].videos[0].board).toMatchObject({ drift: false, shots: [{ id: 's01' }] });
+    expect(JSON.parse(fs.readFileSync(path.join(folder, '.history', previous.timeline_revision! + '.json'), 'utf8'))).toEqual(before);
+  });
+
+  const seed = () => writeVideo('main', { schema_version: 4, scenes: [
+    { id: 'hook', duration: 3, design: { action: 'Switch on', camera: 'Wide' }, text: { title: { value: 'Lamp' } } },
+    { id: 'body', duration: 5, design: { camera: 'Pan' } },
+  ] });
+  it('keeps recorded restrictions when the Agent writes the cut again, and refuses one that changes its locked shot', async () => {
+    const { adoptDesktopTimeline } = await import('../../../src/main/features/video_canvas');
+    const { adoptTimeline, timelinePolicy } = await import('../../../src/main/features/video_shot_plan');
+    const { editableManifest } = await import('../../../src/main/features/video_timeline');
+    writeLedger([]);
+    const project = path.join(workspace, 'ad');
+    const proposal = { schema_version: 4, id: 'main', label: 'Lamp', canvas: { width: 640, height: 360, fps: 30 },
+      scenes: [{ id: 'intro', duration: 3 }] };
+    const stage = (id: string, duration: number) => write('ad/videos/main/manifest.json',
+      JSON.stringify({ ...proposal, scenes: [{ id, duration }] }));
+    // A record without its cut: what an interrupted write leaves.
+    await expect(adoptTimeline(UID, project, null, editableManifest(proposal)!,
+      { video: 'off', limit: 4, shots: [{ id: 'intro', locked: true }] },
+      async () => { throw new Error('interrupted'); })).rejects.toThrow('interrupted');
+    const retry = () => adoptDesktopTimeline(UID, project, 'main', { limit: 9 });
+    expect(await retry()).toMatchObject({ ok: false, code: 'invalid' });
+    stage('other', 3);
+    expect(await retry()).toMatchObject({ ok: false, code: 'changed' });
+    stage('intro', 5);
+    expect(await retry()).toMatchObject({ ok: false, code: 'changed' });
+    stage('intro', 3);
+    expect((await retry()).ok).toBe(true);
+    expect(manifestOf().scenes[0].duration).toBe(3);
+    expect(await timelinePolicy(UID, project, 'main')).toMatchObject({
+      videoOff: true, ceiling: 4000, policy: { shots: [{ id: 'intro', locked: true }] },
+    });
+    // Verifying the same cut again is not a change.
+    const file = fs.readFileSync(path.join(project, 'videos/main/manifest.json'));
+    expect(await retry()).toMatchObject({ ok: true, changed_videos: [] });
+    expect(fs.readFileSync(path.join(project, 'videos/main/manifest.json'))).toEqual(file);
+  });
+
+  // 2026-12-23: the Agent planned a film without generated video, and that stopped the user's own
+  // new shot, with its model picked and its price confirmed on the canvas.
+  describe('a film planned without generated video', () => {
+    const plan = (video: 'off' | 'auto') => ({ schema_version: 4, id: 'main', label: 'Pelican', canvas: { width: 640, height: 360, fps: 30 },
+      storyboard: { number: 1, revision: '0'.repeat(64), title: 'Pelican', language: 'en', aspect: '16:9', scope: 'sequence', mode: 'smart', model: '',
+        look: 'flat', looks: [{ id: 'flat', light: 'Even', palette: ['#112233', '#ddeeff'] }], subjects: [], production: { video } },
+      scenes: [{ id: 'ride', duration: 3, design: { need: 'motion' } }] });
+    const project = () => path.join(workspace, 'ad');
+    const adopt = async (video: 'off' | 'auto', restrictions?: unknown) => {
+      const { adoptDesktopTimeline } = await import('../../../src/main/features/video_canvas');
+      write('ad/videos/main/manifest.json', JSON.stringify(plan(video)));
+      expect(await adoptDesktopTimeline(UID, project(), 'main', restrictions)).toMatchObject({ ok: true });
+    };
+    const guard = async (shot: string, scope: 'canvas' | { video: string }) => {
+      const { readShotGuard } = await import('../../../src/main/features/video_shot_plan');
+      return readShotGuard(UID, project(), 'video', { shot }, scope);
+    };
+    const added = async () => {
+      const result = await applyVideoCanvasDraftChange({ uid: UID, cid: CID, dir: 'ad', change: { kind: 'create', type: 'video', inputs: [], at: { x: 0, y: 0 } } });
+      if (!result.ok) throw new Error(`refused: ${result.code}`);
+      return result.id;
+    };
+    beforeEach(() => writeLedger([]));
+
+    it('keeps the plan to the Agent, until it plans again, and lets the user make a shot on the canvas', async () => {
+      await adopt('off');
+      const id = await added();
+      expect(await guard(id, 'canvas')).toMatchObject({ shot: id });
+      expect(await guard('ride', 'canvas')).toMatchObject({ shot: 'main/ride' });
+      expect(await guard('ride', { video: 'main' })).toMatchObject({ errorCode: 'E_VIDEO_DISABLED', message: expect.stringContaining('revise production.video first') });
+      await adopt('auto');
+      expect(await guard('ride', { video: 'main' })).toMatchObject({ shot: 'main/ride' });
+    });
+
+    it('holds what the user ruled out everywhere, whatever is planned later', async () => {
+      await adopt('off', { video: 'off' });
+      const id = await added();
+      for (const video of ['off', 'auto'] as const) {
+        await adopt(video);
+        for (const refused of [await guard(id, 'canvas'), await guard('ride', 'canvas'), await guard('ride', { video: 'main' })]) {
+          expect(refused).toMatchObject({ errorCode: 'E_VIDEO_DISABLED', message: expect.stringContaining('The user ruled out') });
+        }
+      }
+    });
+
+    it('does not take a plan recorded before this as the word of the user', async () => {
+      const { projectBudgetIndex, projectId, timelinePolicy } = await import('../../../src/main/features/video_shot_plan');
+      await adopt('off');
+      const file = projectBudgetIndex(UID, await projectId(project()));
+      const index = JSON.parse(fs.readFileSync(file, 'utf8'));
+      index.policies[0].off = true;
+      fs.writeFileSync(file, JSON.stringify(index));
+      expect(await timelinePolicy(UID, project(), 'main')).toMatchObject({ videoOff: false });
+      expect(await guard(await added(), 'canvas')).not.toHaveProperty('errorCode');
+      await adopt('auto');
+      expect(JSON.parse(fs.readFileSync(file, 'utf8')).policies[0]).not.toHaveProperty('off');
+    });
+
+    it('takes a new shot VideoStudio made off the canvas, and does not bring it back with its scene gone', async () => {
+      const { adoptDesktopTimeline } = await import('../../../src/main/features/video_canvas');
+      await adopt('off');
+      const id = await added(), other = await added();
+      const cut = manifestOf();
+      write('ad/videos/main/manifest.json', JSON.stringify({ ...cut, scenes: [...cut.scenes, { id, duration: 5, design: { need: 'graphics' } }] }));
+      // Written but not checked yet, it is already one shot and not two.
+      expect((await read())[0].drafts.map((draft) => draft.id)).toEqual([other]);
+      expect(await adoptDesktopTimeline(UID, project(), 'main')).toMatchObject({ ok: true });
+      expect(Object.keys(readJson('ad/canvas.json').drafts)).toEqual([other]);
+      expect(await edit({ kind: 'remove_scene', video: 'main', scene: id })).toMatchObject({ ok: true });
+      expect((await read())[0].drafts.map((draft) => draft.id)).toEqual([other]);
+    });
+  });
+
+  it('upgrades one pre-board V3 cut on first edit, retaining the original and leaving its sibling untouched', async () => {
+    writeLedger([]);
+    const original = { scenes: [{ id: 'intro', duration: 3, text: { title: { value: 'First' } } }],
+      art_direction: { palette: ['red'] }, captions: { enabled: true },
+      absolute_page: { timeline_key: 'demo', scene_starts: { intro: 0 } } };
+    writeVideo('main', original);
+    writeVideo('short', original);
+    const before = manifestOf();
+    const sibling = manifestOf('short');
+    const first = (await read())[0].videos.find(v => v.id === 'main')!;
+    expect(manifestOf()).toEqual(before);
+    expect(await edit({ kind: 'set_text', video: 'main', scene: 'intro', slot: 'title', previous: 'Stale', value: 'New' }))
+      .toMatchObject({ ok: false, code: 'changed' });
+    expect(manifestOf()).toEqual(before);
+    expect(first.scenes[0].design).toEqual({});
+    expect(await edit({ kind: 'set_design', video: 'main', scene: 'intro', field: 'camera', previous: '', value: 'Wide' }))
+      .toMatchObject({ ok: true });
+    expect(manifestOf()).toEqual({ ...before, schema_version: 4, scenes: [{ ...before.scenes[0], design: { camera: 'Wide' } }] });
+    expect(readJson('ad/videos/main/.history/' + first.timeline_revision + '.json')).toEqual(before);
+    expect(manifestOf('short')).toEqual(sibling);
+    expect((await edit({ kind: 'set_text', video: 'short', scene: 'intro', slot: 'title', value: 'Second' })).ok).toBe(true);
+    expect(manifestOf('short').schema_version).toBe(4);
+    // The storyboard on the canvas is these same scenes. No second document is made for it.
+    expect((await read())[0].videos.map(v => [v.id, v.board?.shots.map(s => s.id)]).sort()).toEqual([['main', ['intro']], ['short', ['intro']]]);
+    expect(fs.existsSync(path.join(workspace, 'ad/videos/main/direction'))).toBe(false);
+  });
+
+  it('keeps valid pre-board video IDs longer than the Web storyboard limit', async () => {
+    const video = 'tutorial-' + 'a'.repeat(80);
+    writeLedger([]);
+    writeVideo(video, { scenes: [{ id: 'intro', duration: 3 }] });
+    expect(await edit({ kind: 'set_design', video, scene: 'intro', field: 'action', previous: '', value: 'Pan' }))
+      .toMatchObject({ ok: true });
+    expect(manifestOf(video)).toMatchObject({ id: video, schema_version: 4 });
+  });
+
+  it('preserves motion notes, canvas changes and order through reopen and render projection', async () => {
+    seed();
+    expect((await read())[0]?.videos[0]?.scenes[0]).toMatchObject({ design: { action: 'Switch on', camera: 'Wide' } });
+    expect(await edit({ kind: 'set_design', video: 'main', scene: 'hook', field: 'camera', value: 'Push in', previous: 'Wide' })).toMatchObject({ ok: true });
+    expect(await edit({ kind: 'reorder', video: 'main', order: ['body', 'hook'] })).toMatchObject({ ok: true });
+    expect(manifestOf().schema_version).toBe(4);
+    const reopened = (await read())[0].videos[0];
+    expect(reopened.scenes[1]).toMatchObject({ id: 'hook', start_sec: 5, design: { action: 'Switch on', camera: 'Push in' } });
+    expect(reopened.board?.shots.map(s => [s.id, s.frames])).toEqual([['body', 150], ['hook', 90]]);
+    const { parseVideoManifest } = await import('../../../src/main/features/video_timeline');
+    const rendered = parseVideoManifest(manifestOf()).manifest!;
+    expect(rendered.schema_version).toBe(3);
+    expect(rendered.scenes.map(s => s.id)).toEqual(['body', 'hook']);
+    expect(rendered.scenes[1]).not.toHaveProperty('design');
+    expect(fs.existsSync(path.join(workspace, 'ad/videos/main/direction'))).toBe(false);
+  });
+
+  it('keeps the new value when an old field comes back and rejects layout-only snapshots as authority', async () => {
+    seed();
+    const patch = { kind: 'set_design', video: 'main', scene: 'hook', field: 'action', previous: 'Switch on' } as const;
+    expect((await edit({ ...patch, value: 'Turn off' })).ok).toBe(true);
+    expect(await edit({ ...patch, value: 'Drop' })).toMatchObject({ ok: false, code: 'changed' });
+    expect(await edit({ ...patch, previous: 'Turn off', field: 'locked', value: 'no' } as any)).toMatchObject({ ok: false });
+    expect(manifestOf().scenes[0].design.action).toBe('Turn off');
+  });
+
+  it('does not apply an old structural edit over another cut', async () => {
+    seed();
+    const before = (await read())[0].videos[0].timeline_revision;
+    expect(before).toMatch(/^[0-9a-f]{64}$/);
+    await edit({ kind: 'set_text', video: 'main', scene: 'hook', slot: 'title', value: 'New' });
+    expect(await edit({ kind: 'remove_scene', scene: 'hook', video: 'main', base_revision: before } as any))
+      .toMatchObject({ ok: false, code: 'changed' });
+    expect(manifestOf().scenes[0].text.title.value).toBe('New');
+  });
+
+  it('keeps an unfinished shot on the canvas but rejects it for rendering and enforces strict versions', async () => {
+    writeVideo('main', { schema_version: 4, scenes: [{ id: 'hook', duration: 3, design: { action: 'Light', pending: true } }] });
+    const { parseVideoManifest } = await import('../../../src/main/features/video_timeline');
+    expect((await read())[0]?.videos[0]?.scenes[0].id).toBe('hook');
+    expect(parseVideoManifest(manifestOf()).manifest).toBeNull();
+    seed();
+    expect(parseVideoManifest({ ...manifestOf(), schema_version: 3 }).manifest).toBeNull();
+    expect(parseVideoManifest({ ...manifestOf(), approved: true }).manifest).toBeNull();
+  });
+});
 
 /** A real clip, because lengths come from probing the file. */
 function writeClip(relative: string, seconds: number): void {
@@ -138,6 +401,18 @@ function writeClip(relative: string, seconds: number): void {
   ]);
 }
 
+function writeClipWithSound(relative: string, seconds: number): void {
+  const { ffmpeg } = bundledFfmpegPaths();
+  const file = path.join(workspace, relative);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  execFileSync(ffmpeg as string, [
+    '-y', '-hide_banner', '-loglevel', 'error',
+    '-f', 'lavfi', '-i', `testsrc=size=64x64:rate=10:duration=${seconds}`,
+    '-f', 'lavfi', '-i', `sine=frequency=440:duration=${seconds}`,
+    '-pix_fmt', 'yuv420p', '-shortest', file,
+  ]);
+}
+
 function writeSound(relative: string, seconds: number): void {
   const { ffmpeg } = bundledFfmpegPaths();
   const file = path.join(workspace, relative);
@@ -147,6 +422,29 @@ function writeSound(relative: string, seconds: number): void {
     '-f', 'lavfi', '-i', `sine=frequency=440:duration=${seconds}`, file,
   ]);
 }
+
+describe('trimming a cloud shot', () => {
+  it('keeps the selected source range after reopening, without changing the source or other shots', async () => {
+    writeLedger([{ id: 'clip', kind: 'video', label: 'Sky', path: 'media/clip.mp4', origin: 'upload' }]);
+    writeClip('ad/media/clip.mp4', 5);
+    writeVideo('main', { scenes: [
+      { id: 'one', clips: [{ id: 'c', asset: 'clip', in: 1, dur: 3, audio: 'mute' }] },
+      { id: 'end', duration: 2 },
+    ] });
+    const trim = { kind: 'trim_clip', video: 'main', scene: 'one', clip: 'c', start: 1.2, end: 3.5 } as const;
+    const before = manifestOf();
+    for (const invalid of [{ end: 6 }, { start: -1 }, { start: 3.5 }, { clip: 'old' }, { end: NaN }]) {
+      expect((await edit({ ...trim, ...invalid })).ok).toBe(false);
+    }
+    expect((await edit(trim, true)).ok).toBe(false);
+    expect(manifestOf()).toEqual(before);
+    expect(await edit(trim)).toEqual({ ok: true, changed_videos: ['main'] });
+    expect(manifestOf().scenes).toEqual([{ id: 'one', clips: [{ id: 'c', asset: 'clip', in: 1.2, dur: 2.3, audio: 'mute' }] }, before.scenes[1]]);
+    const scenes = (await read())[0].videos[0].scenes;
+    expect(scenes[0]).toMatchObject({ trim: { clip: 'c', start: 1.2, end: 3.5 } });
+    expect(scenes[1].trim).toBeUndefined();
+  });
+});
 
 describe('what the canvas shows', () => {
   it('does not read or edit videos through a parent directory escaping the workspace', async () => {
@@ -354,10 +652,15 @@ describe('what the canvas shows', () => {
     write('ad/preview/main/1/02-body-end.png');
     const newest = write('ad/preview/main/2/01-hook-end.png');
     write('ad/preview/main/2/01-hook-start.png');
+    write('ad/versions.json', JSON.stringify({ versions: [
+      { ...version('v1', 'main', 'versions/main-v1.mp4'), preview_run_ms: 1 },
+      { ...version('v2', 'main', 'versions/main-v2.mp4'), preview_run_ms: 2 },
+    ] }));
 
     const [{ videos: [video] }] = await read();
 
     expect(video.scenes[0].frame_path).toBe(newest);
+    expect(video.scenes.map(scene => scene.frame_version)).toEqual(['v2', 'v1', undefined]);
     expect(video.scenes[1].frame_path).toBe(path.join(workspace, 'ad/preview/main/1/02-body-end.png'));
     expect(video.scenes[2].frame_path).toBeUndefined();
   });
@@ -414,6 +717,24 @@ describe('what the canvas shows', () => {
 
     expect(production.assets).toEqual([]);
     expect(production.videos[0].scenes[0].media_path).toBeUndefined();
+  });
+
+  it('tells a picture whose file is gone from one that is there and cannot be shown', async () => {
+    const away = write('ad/media/away.png');
+    write('ad/media/odd.xyz');
+    write('ad/assets.json', JSON.stringify({ assets: [
+      { id: 'away', kind: 'image', label: 'Away', path: 'media/away.png', origin: 'upload' },
+      { id: 'odd', kind: 'image', label: 'Odd', path: 'media/odd.xyz', origin: 'upload' },
+      { id: 'outside', kind: 'image', label: 'Outside', path: '../gone.png', origin: 'upload' },
+    ] }));
+    writeVideo('main', { scenes: ['away', 'odd', 'outside'].map((asset) => ({ id: asset, clips: [{ id: `c-${asset}`, asset, in: 0, dur: 1 }] })) });
+    const missing = async () => (await read())[0].videos[0].scenes.map((scene) => scene.media_missing);
+
+    expect(await missing()).toEqual([undefined, undefined, undefined]);
+    fs.rmSync(away);
+    expect(await missing()).toEqual([true, undefined, undefined]);
+    write('ad/media/away.png');
+    expect(await missing()).toEqual([undefined, undefined, undefined]);
   });
 
   it('does not follow a link out of the production', async () => {
@@ -588,7 +909,7 @@ describe('new shots drawn from footage', () => {
   it.each([
     ['prompt', 'x'.repeat(19999), 'x'.repeat(20000), 'x'.repeat(20001)],
     ['choice', 'm'.repeat(199), 'm'.repeat(200), 'm'.repeat(201)],
-    ['duration', 29, 30, 31],
+    ['duration', 44, 45, 46],
   ] as const)('saves %s up to its limit and preserves the entire draft when the next value is too large', async (field, below, at, above) => {
     const id = await made({ kind: 'create', type: 'video', inputs: ['photo'], at: { x: 4, y: 8 } });
     for (const value of [below, at]) {
@@ -742,6 +1063,18 @@ describe('changing a video', () => {
       edit: { kind: 'remove_scene', video: 'main', scene: 'hook' },
     })).toMatchObject({ ok: false, code: 'not_found' });
     expect(await edit({ kind: 'remove_scene', video: '../../x', scene: 'hook' })).toMatchObject({ ok: false, code: 'not_found' });
+  });
+
+  it('unified shots protect a locked scene and its start on the native canvas while other copy remains editable', async () => {
+    const { adoptDesktopTimeline } = await import('../../../src/main/features/video_canvas');
+    const root = path.join(workspace, 'ad');
+    expect(await adoptDesktopTimeline(UID, root, 'main', { shots: [{ id: 'body', locked: true }] })).toMatchObject({ ok: true });
+    expect(manifestOf().schema_version).toBe(4);
+    const original = manifestOf();
+    expect((await edit({ kind: 'remove_scene', video: 'main', scene: 'body' })).ok).toBe(false);
+    expect((await edit({ kind: 'reorder', video: 'main', order: ['price', 'body', 'hook'] })).ok).toBe(false);
+    expect(manifestOf()).toEqual(original);
+    expect((await edit({ kind: 'set_text', video: 'main', scene: 'hook', slot: 'title', value: 'New words' })).ok).toBe(true);
   });
 
   it('changes the words in a scene and says the video needs rendering', async () => {
@@ -953,6 +1286,42 @@ describe('changing narration and the voice', () => {
     expect(await setWords('hook', 'Warm light for late nights.')).toMatchObject({ ok: false, code: 'invalid' });
   });
 
+  it('hashes a delivered line again only when its audio changed, whatever its name', async () => {
+    resetNarrationHashesForTest();
+    writeLedger([writtenByAgent('voice-hook'), writtenByAgent('voice-body'), RECORDING]);
+    deliver({ 'voice-hook': 'Bright light for late nights.', 'voice-body': 'It charges in an hour.' });
+    const nodeFs = createRequire(import.meta.url)('node:fs') as typeof fs;
+    const streams = nodeFs.createReadStream;
+    let hashed = 0;
+    const spy = vi.spyOn(nodeFs, 'createReadStream').mockImplementation(((file: fs.PathLike, ...rest: unknown[]) => {
+      if (String(file).includes(`${path.sep}voice${path.sep}`)) hashed += 1;
+      return (streams as (...args: unknown[]) => fs.ReadStream)(file, ...rest);
+    }) as typeof streams);
+    syncBuiltinESMExports();
+    const editable = async () => (await card()).scenes.map((scene) => scene.narration_editable);
+    try {
+      expect(await editable()).toEqual([true, true, false, false]);
+      expect(hashed).toBe(2);
+      // Reading the canvas again reads no unchanged audio.
+      expect(await editable()).toEqual([true, true, false, false]);
+      expect(hashed).toBe(2);
+      // Voiced again under the same name: the new audio was never delivered.
+      const hook = write('ad/voice/voice-hook.mp3', 'audio of a new take');
+      expect(await editable()).toEqual([false, true, false, false]);
+      expect(hashed).toBe(3);
+      // Same size and time, other bytes: still read again.
+      write('ad/voice/voice-hook.mp3', 'audio of voice-hook');
+      const { mtime } = fs.statSync(hook);
+      expect(await editable()).toEqual([true, true, false, false]);
+      write('ad/voice/voice-hook.mp3', 'AUDIO OF VOICE-HOOK');
+      fs.utimesSync(hook, mtime, mtime);
+      expect(await editable()).toEqual([false, true, false, false]);
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
   it('lets a line change when its row names the voice its own way, and offers no other voice', async () => {
     // Seen 2026-11-11: Luna wrote "voice" and "route" rather than the refs.
     const ownWay = (id: string) => ({ ...writtenByAgent(id), request: { voice: 'mock-voice', route: 'openai-compatible' } });
@@ -1062,9 +1431,11 @@ describe('putting back a scene taken out', () => {
 
     await edit({ kind: 'remove_scene', video: 'main', scene: 'body' });
 
-    expect(await removedOf()).toEqual([{ key: expect.stringMatching(/^[A-Za-z0-9][A-Za-z0-9_-]*$/), position: 2, duration_sec: 4, words: 'Warm light' }]);
+    expect(await removedOf()).toEqual([{ key: expect.stringMatching(/^[A-Za-z0-9][A-Za-z0-9_-]*$/), position: 2, duration_sec: 4, words: 'Warm light',
+      // What it showed, so the canvas can say which one it was.
+      asset_id: 'photo', source: 'asset:photo', media_kind: 'image', media_path: expect.stringMatching(/ad[\\/]media[\\/]photo\.png$/) }]);
     expect(await putBack()).toEqual({ ok: true, changed_videos: ['main'] });
-    expect(manifestOf()).toEqual(before);
+    expect(manifestOf()).toEqual({ ...before, schema_version: 4 });
     expect(await removedOf()).toEqual([]);
     // Update has nothing to render: the video already shows this.
     expect(await videoUpToDate(path.join(workspace, 'ad'), 'main')).toBe(true);
@@ -1133,6 +1504,60 @@ describe('putting back a scene taken out', () => {
     for (const scene of ['a', 'b', 'c']) await edit({ kind: 'remove_scene', video: 'main', scene });
 
     expect((await removedOf()).map((item) => item.words)).toEqual(['', 'It glows at night.', '一盏为深夜读书人准备的护眼台灯，暖光不刺眼，充电…']);
+  });
+
+  // Reported 2026-12-23: a shot taken out of the film lost its cover.
+  it('keeps the frame a scene showed in the film, however many previews are made without it', async () => {
+    write('ad/preview/main/1/01-hook-end.png');
+    const shown = write('ad/preview/main/2/01-hook-end.png');
+
+    await edit({ kind: 'remove_scene', video: 'main', scene: 'hook' });
+    for (let run = 3; run <= 12; run += 1) write(`ad/preview/main/${run}/01-body-end.png`);
+
+    expect((await removedOf())[0].frame_path).toBe(shown);
+    // Its picture is its own: a later scene with its id does not lend it another.
+    const manifest = manifestOf();
+    writeVideo('main', { ...manifest, scenes: [...manifest.scenes, { id: 'hook', duration: 1 }] });
+    write('ad/preview/main/13/03-hook-end.png');
+    expect((await removedOf())[0].frame_path).toBe(shown);
+    fs.rmSync(shown);
+    expect((await removedOf())[0].frame_path).toBeUndefined();
+  });
+
+  it('has no frame for a scene that changed since, or that never had one', async () => {
+    write('ad/preview/main/1/02-body-end.png');
+
+    await edit({ kind: 'remove_scene', video: 'main', scene: 'body', frame: false });
+    await edit({ kind: 'remove_scene', video: 'main', scene: 'hook' });
+
+    expect((await removedOf()).map((item) => item.frame_path)).toEqual([undefined, undefined]);
+  });
+
+  it('finds the frame of a scene an earlier release took out, but not another scene\'s', async () => {
+    const shown = write('ad/preview/main/1/02-body-end.png');
+    await edit({ kind: 'remove_scene', video: 'main', scene: 'body' });
+    const file = path.join(workspace, 'ad/canvas.json');
+    const canvas = JSON.parse(fs.readFileSync(file, 'utf8'));
+    delete canvas.removed.main[0].frame;
+    fs.writeFileSync(file, JSON.stringify(canvas));
+
+    expect((await removedOf())[0].frame_path).toBe(shown);
+    const manifest = manifestOf();
+    writeVideo('main', { ...manifest, scenes: [...manifest.scenes, { id: 'body', duration: 1 }] });
+    expect((await removedOf())[0].frame_path).toBeUndefined();
+    canvas.removed.main[0].frame = '../../outside.png';
+    fs.writeFileSync(file, JSON.stringify(canvas));
+    fs.writeFileSync(path.join(workspace, '..', 'outside.png'), 'x');
+    expect((await removedOf())[0].frame_path).toBeUndefined();
+  });
+
+  it('says where in its clip a scene starts', async () => {
+    writeLedger([{ id: 'clip', kind: 'video', label: 'Clip.mp4', path: 'media/clip.mp4', origin: 'upload' }]);
+    writeVideo('main', { scenes: [{ id: 'hook', duration: 3 }, { id: 'cut', clips: [{ id: 'cut-clip', asset: 'clip', in: 1.5, dur: 2 }] }] });
+
+    await edit({ kind: 'remove_scene', video: 'main', scene: 'cut' });
+
+    expect((await removedOf())[0]).toMatchObject({ media_kind: 'video', from_sec: 1.5, duration_sec: 2 });
   });
 
   it('keeps the last ten a video took out, newest first', async () => {
@@ -1223,6 +1648,90 @@ describe('putting back a scene taken out', () => {
   });
 });
 
+// A shot taken out can go back. One the user deletes cannot, and its generated clip goes with it, or
+// the clip would stand beside the film as one no video shows (2026-12-23).
+describe('deleting a scene for good', () => {
+  const clip = (id: string, shot: string, more: Record<string, unknown> = {}) =>
+    ({ id, kind: 'video', label: `Clip ${shot}`, path: `shots/${id}.mp4`, origin: 'generated', shot, ...more });
+  const showing = (id: string, asset: string) => ({ id, clips: [{ id: `${id}-clip`, asset, in: 0, dur: 2 }] });
+  const rows = () => readJson('ad/assets.json').assets.map((row: { id: string }) => row.id);
+  const ids = (id = 'main') => manifestOf(id).scenes.map((scene: { id: string }) => scene.id);
+  const removedOf = async () => (await read())[0].videos[0].removed_scenes;
+  const remove = (scene: string, video = 'main') => edit({ kind: 'remove_scene', video, scene, keep: false });
+
+  beforeEach(() => {
+    writeProduct();
+    writeLedger([
+      { id: 'photo', kind: 'image', label: 'Front photo.png', path: 'media/photo.png', origin: 'upload' },
+      { id: 'still', kind: 'image', label: 'Still', path: 'shots/still.png', origin: 'generated', shot: 'still' },
+      clip('door-1', 'door'), clip('door-2', 'door'), clip('street', 'street'),
+    ]);
+    writeVideo('main', { scenes: [{ id: 'hook', duration: 3 }, showing('door', 'door-2'), showing('again', 'door-2'), showing('photo', 'photo'), showing('still', 'still')] });
+  });
+
+  it('is not offered back, and its clip goes with its last scene in every take', async () => {
+    expect(await remove('door')).toEqual({ ok: true, changed_videos: ['main'] });
+    expect(ids()).toEqual(['hook', 'again', 'photo', 'still']);
+    expect(await removedOf()).toEqual([]);
+    // The scene beside it shows the same clip.
+    expect(rows()).toEqual(['photo', 'still', 'door-1', 'door-2', 'street']);
+
+    expect(await remove('again')).toEqual({ ok: true, changed_videos: ['main'] });
+    expect(rows()).toEqual(['photo', 'still', 'street']);
+    expect((await read())[0].shots.map((card) => card.key)).toEqual(['shot:still', 'shot:street']);
+    // It was paid for, so its files stay.
+    for (const id of ['door-1', 'door-2']) expect(fs.existsSync(path.join(workspace, `ad/shots/${id}.mp4`))).toBe(true);
+  });
+
+  it('leaves pictures among the footage', async () => {
+    await remove('photo');
+    await remove('still');
+    expect(rows()).toEqual(['photo', 'still', 'door-1', 'door-2', 'street']);
+  });
+
+  it('deletes a scene that was taken out, once, without touching the film', async () => {
+    await edit({ kind: 'remove_scene', video: 'main', scene: 'door' });
+    await edit({ kind: 'remove_scene', video: 'main', scene: 'again' });
+    const before = manifestOf();
+    const [again, door] = await removedOf();
+
+    expect(await edit({ kind: 'forget_scene', video: 'main', removed: again.key })).toEqual({ ok: true, changed_videos: [] });
+    // The other one taken out can still go back with it.
+    expect(rows()).toContain('door-2');
+    expect((await removedOf()).map((item) => item.key)).toEqual([door.key]);
+    expect(await edit({ kind: 'forget_scene', video: 'main', removed: door.key })).toEqual({ ok: true, changed_videos: [] });
+    expect(rows()).toEqual(['photo', 'still', 'street']);
+    expect(await removedOf()).toEqual([]);
+    expect(manifestOf()).toEqual(before);
+    for (const kind of ['forget_scene', 'restore_scene'] as const) {
+      expect(await edit({ kind, video: 'main', removed: door.key })).toEqual({ ok: false, code: 'not_found' });
+    }
+    expect(await edit({ kind: 'forget_scene', video: '../../x', removed: door.key })).toEqual({ ok: false, code: 'not_found' });
+  });
+
+  it.each([
+    ['another video shows it', () => writeVideo('other', { scenes: [showing('b', 'door-1')] })],
+    ['a new shot is made from it', () => write('ad/canvas.json', JSON.stringify({ cards: {}, drafts: { 'new-1': { kind: 'video', prompt: 'Go on', method: 'references', inputs: ['door-1'] } } }))],
+    ['another picture was made from it', () => writeLedger([
+      { id: 'photo', kind: 'image', label: 'Front photo.png', path: 'media/photo.png', origin: 'upload' },
+      { id: 'still', kind: 'image', label: 'Still', path: 'shots/still.png', origin: 'generated', shot: 'still' },
+      clip('door-1', 'door'), clip('door-2', 'door'), clip('street', 'street', { refs: [{ asset: 'door-2', role: 'reference' }] }),
+    ])],
+  ])('keeps the clip when %s', async (_why, need) => {
+    need();
+    await remove('door');
+    expect(await remove('again')).toMatchObject({ ok: true });
+    expect(rows()).toEqual(expect.arrayContaining(['door-1', 'door-2']));
+  });
+
+  it('keeps the last scene, and changes nothing while the Agent is working', async () => {
+    for (const id of ['door', 'again', 'photo', 'still']) expect(await remove(id)).toMatchObject({ ok: true });
+    expect(await remove('hook')).toEqual({ ok: false, code: 'last_scene' });
+    expect(await edit({ kind: 'remove_scene', video: 'main', scene: 'hook', keep: false }, true)).toEqual({ ok: false, code: 'busy' });
+    expect(ids()).toEqual(['hook']);
+  });
+});
+
 // Decided 2026-11-11: no card says a video is behind; pressing Update asks it, and renders only a
 // video that is.
 describe('knowing at an Update whether a video is behind its timeline', () => {
@@ -1277,6 +1786,114 @@ describe('knowing at an Update whether a video is behind its timeline', () => {
     await markTimelineDelivered({ productionDirAbs: path.join(workspace, 'ad'), videoDirAbs: path.join(workspace, 'ad/videos', id) });
   };
   const flags = async () => Object.fromEntries(await Promise.all((await read())[0].videos.map(async (video) => [video.id, await behind(video.id)])));
+
+  // Reported 2026-12-23: two shots added and taken out again, and the update still rendered.
+  it.each([3, 4])('is up to date again once the shots added to it are taken out (V%i)', async (schema) => {
+    writeLedger([{ id: 'photo', kind: 'image', label: 'Photo', path: 'media/photo.png', origin: 'upload' }]);
+    writeVideo('main', { schema_version: schema });
+    await deliver('main');
+
+    for (const after of ['hook', undefined]) expect(await edit({ kind: 'add_scene', video: 'main', asset: 'photo', after })).toMatchObject({ ok: true });
+    expect(await needsUpdate()).toBe(true);
+    for (const { id } of manifestOf().scenes.filter((scene: { id: string }) => scene.id.startsWith('photo'))) {
+      expect(await edit({ kind: 'remove_scene', video: 'main', scene: id })).toMatchObject({ ok: true });
+    }
+
+    expect(manifestOf().scenes.map((scene: { id: string }) => scene.id)).toEqual(['hook', 'body', 'price']);
+    expect(await needsUpdate()).toBe(false);
+  });
+
+  // Until 2026-11-27 a delivery recorded neither the files its page links nor the sound it mixed.
+  describe('a version delivered before its linked files were recorded', () => {
+    const LINKED = 'ad/videos/main/assets/vendor/gsap.min.js';
+    const VOICE = 'ad/media/voice.mp3';
+    /** Deliver it, then leave the record as that release did. */
+    const seed = async (record: Record<string, unknown> = {}) => {
+      writeLedger([{ id: 'voice', kind: 'audio', label: 'Voice', path: 'media/voice.mp3', origin: 'upload', duration_sec: 2 }]);
+      writeVideo('main', { scenes: [{ id: 'hook', duration: 3, narration: { text: 'A lamp.', asset: 'voice' } }] });
+      write(LINKED, 'window.gsap = {};');
+      write('ad/videos/main/index.html', '<main data-composition-id="main"><script src="assets/vendor/gsap.min.js"></script><section data-scene-id="hook"></section></main>');
+      await deliver('main');
+      const { delivered_linked_page_sha256: _linked, delivered_audio_sources_sha256: _audio, delivered_version_id: _id, ...earlier } = readJson('ad/videos/main/.last-render.json');
+      write('ad/videos/main/.last-render.json', JSON.stringify({ ...earlier, output: 'render/main.mp4', source_sha256: earlier.delivered_source_sha256, ...record }));
+      write('ad/versions.json', JSON.stringify({ versions: [{ ...version('main-v1', 'main', 'versions/main-v1.mp4'), shipped_at: new Date(Date.now() + 5).toISOString() }] }));
+      await new Promise((done) => setTimeout(done, 20));
+    };
+
+    it('is up to date while no file it uses was written since', async () => {
+      await seed();
+      expect(await needsUpdate()).toBe(false);
+      write('ad/media/unused.mp3', 'another');
+      expect(await needsUpdate()).toBe(false);
+    });
+
+    it.each([['the script its page links', LINKED], ['its voice', VOICE]])('is behind once %s is written again', async (_name, file) => {
+      await seed();
+      write(file, 'other');
+      expect(await needsUpdate()).toBe(true);
+    });
+
+    it.each([['the script its page links', LINKED], ['its voice', VOICE]])('is behind when %s is gone', async (_name, file) => {
+      await seed();
+      fs.unlinkSync(path.join(workspace, file));
+      expect(await needsUpdate()).toBe(true);
+    });
+
+    it('is behind once its timeline changes', async () => {
+      await seed();
+      write('ad/videos/main/manifest.json', JSON.stringify({ ...manifestOf(), label: 'Renamed' }));
+      expect(await needsUpdate()).toBe(true);
+    });
+
+    it('cannot be told from a record of another version', async () => {
+      await seed({ delivered_version_id: 'main-v0' });
+      expect(await needsUpdate()).toBe(true);
+    });
+  });
+
+  it('one canvas read loads each production file once and shows the same cards and revision', async () => {
+    writeVideo('plain', { scenes: [{ id: 'one', duration: 2 }] });
+    write('ad/videos/main/index.html', '<main data-composition-id="main"><section data-scene-id="hook"></section><section data-scene-id="body"></section></main>');
+    write('ad/videos/plain/index.html', '<main data-composition-id="plain"><section data-scene-id="one"></section></main>');
+    await deliver('main');
+    await deliver('plain');
+    await edit({ kind: 'set_fact', fact: 'price', text: '$19' });
+    await edit({ kind: 'remove_scene', video: 'main', scene: 'body' });
+    await saveVideoCanvasLayout({ uid: UID, cid: CID, dir: 'ad', cards: { 'video:main': { x: 1, y: 2 } } });
+    const productionAbs = path.join(workspace, 'ad');
+    // Independent of the read: the revision as the files are now.
+    const revision = await productionRevision(productionAbs);
+
+    const counted = async <T>(work: () => Promise<T>): Promise<{ value: T; loads: Map<string, number> }> => {
+      const loads = new Map<string, number>();
+      const readFile = fs.promises.readFile;
+      const spy = vi.spyOn(fs.promises, 'readFile').mockImplementation((async (file: fs.PathLike, ...rest: unknown[]) => {
+        const name = path.relative(productionAbs, String(file));
+        if (!name.startsWith('..')) loads.set(name, (loads.get(name) ?? 0) + 1);
+        return (readFile as (...args: unknown[]) => Promise<unknown>).call(fs.promises, file, ...rest);
+      }) as typeof readFile);
+      syncBuiltinESMExports();
+      try {
+        return { value: await work(), loads };
+      } finally {
+        spy.mockRestore();
+        syncBuiltinESMExports();
+      }
+    };
+    const desktop = await counted(() => read());
+    for (const { loads } of [desktop]) {
+      // The spy sees the reads (the signal can fail), and none is repeated.
+      expect(loads.get('product.json')).toBe(1);
+      expect(loads.get(path.join('videos', 'main', 'index.html'))).toBe(1);
+      expect([...loads].filter(([, count]) => count > 1)).toEqual([]);
+    }
+    const [production] = desktop.value;
+    expect(production.revision).toBe(revision);
+    // The read shows the change since delivery and the scene taken out, as before.
+    expect(Object.fromEntries(production.videos.map((video) => [video.id, video.product_changes]))).toEqual({
+      main: [{ before: '$29', after: '$19' }], plain: [{ before: '$29', after: '$19' }] });
+    expect(production.videos.find((video) => video.id === 'main')!.removed_scenes).toHaveLength(1);
+  });
 
   // On 2026-11-09 a price change flagged a video that does not show the price: every video
   // counted the whole product.json, so the flag could not say which videos to update.
@@ -1515,6 +2132,8 @@ describe('changing a scene\'s picture', () => {
   });
 });
 
+// Asked for 2026-12-23: a picture swapped on the canvas had no way back, and one the page draws
+// is on no list to pick it from.
 describe('what a changed picture does to sound and scene ids', () => {
   function keptSoundVideo(): void {
     writeLedger([
@@ -1545,15 +2164,7 @@ describe('what a changed picture does to sound and scene ids', () => {
   });
 
   it('keeps sound when the new clip has its own', async () => {
-    const { ffmpeg } = bundledFfmpegPaths();
-    const file = path.join(workspace, 'ad/media/loud.mp4');
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    execFileSync(ffmpeg as string, [
-      '-y', '-hide_banner', '-loglevel', 'error',
-      '-f', 'lavfi', '-i', 'testsrc=size=64x64:rate=10:duration=3',
-      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=3',
-      '-pix_fmt', 'yuv420p', '-shortest', file,
-    ]);
+    writeClipWithSound('ad/media/loud.mp4', 3);
     write('ad/assets.json', JSON.stringify({ assets: [
       { id: 'other', kind: 'image', label: 'Other', path: 'media/other.png', origin: 'upload' },
       { id: 'loud', kind: 'video', label: 'Loud', path: 'media/loud.mp4', origin: 'upload' },
@@ -1723,6 +2334,63 @@ describe('using another take of a shot', () => {
   });
 });
 
+// A clip is silent in the film unless it says otherwise. Until 2026-12-23 nothing on the canvas said
+// so: a shot made with sound, as its note said, played silent in the next version.
+describe('the sound a shot was made with', () => {
+  const take = (id: string, generate_audio?: boolean) => ({
+    id, kind: 'video', label: id, path: `gen/${id}.mp4`, origin: 'generated', shot: 'shot',
+    request: { prompt: id, ...(generate_audio === undefined ? {} : { generate_audio }) },
+  });
+  const clipOf = (at = 0) => manifestOf().scenes.at(at).clips[0];
+  const VOICE = { id: 'voice', kind: 'audio', label: 'Voice', path: 'media/voice.mp3', origin: 'generated' };
+
+  beforeEach(() => {
+    // Every file has sound: a service may return it where none was asked for.
+    for (const file of ['gen/loud.mp4', 'gen/louder.mp4', 'gen/quiet.mp4', 'media/phone.mp4']) writeClipWithSound(`ad/${file}`, 2);
+    writeSound('ad/media/voice.mp3', 1);
+    write('ad/assets.json', JSON.stringify({ assets: [
+      take('loud', true), take('louder', true), take('quiet', false), VOICE,
+      { id: 'phone', kind: 'video', label: 'Phone', path: 'media/phone.mp4', origin: 'upload' },
+    ] }));
+    writeVideo('main', { scenes: [{ id: 'one', duration: 2 }] });
+  });
+
+  it('is heard where a new shot goes into the film, and only when it was asked for', async () => {
+    for (const asset of ['loud', 'quiet', 'phone']) expect(await edit({ kind: 'add_scene', video: 'main', asset })).toMatchObject({ ok: true });
+
+    expect(manifestOf().scenes.slice(1).map((scene: { clips: unknown[] }) => scene.clips[0])).toEqual([
+      expect.objectContaining({ asset: 'loud', audio: 'keep' }),
+      expect.not.objectContaining({ audio: expect.anything() }),
+      expect.not.objectContaining({ audio: expect.anything() }),
+    ]);
+    expect(clipOf(1)).not.toHaveProperty('volume');
+  });
+
+  it('comes and goes with a take made with it or without', async () => {
+    writeVideo('main', { scenes: [{ id: 'one', clips: [{ id: 'c1', asset: 'quiet', in: 0, dur: 2 }] }] });
+    await edit({ kind: 'use_result', asset: 'loud' });
+    expect(clipOf()).toEqual({ id: 'c1', asset: 'loud', in: 0, dur: expect.any(Number), audio: 'keep' });
+    await edit({ kind: 'use_result', asset: 'quiet' });
+    expect(clipOf()).toEqual({ id: 'c1', asset: 'quiet', in: 0, dur: expect.any(Number) });
+  });
+
+  it('stays as the Agent left it between takes that both have it', async () => {
+    writeVideo('main', { scenes: [{ id: 'one', clips: [{ id: 'c1', asset: 'loud', in: 0, dur: 2 }] }] });
+    await edit({ kind: 'use_result', asset: 'louder' });
+    expect(clipOf()).not.toHaveProperty('audio');
+
+    writeVideo('main', { scenes: [{ id: 'one', clips: [{ id: 'c1', asset: 'loud', in: 0, dur: 2, audio: 'keep', volume: 0.5 }] }] });
+    await edit({ kind: 'use_result', asset: 'louder' });
+    expect(clipOf()).toMatchObject({ asset: 'louder', audio: 'keep', volume: 0.5 });
+  });
+
+  it('is kept under the voice of a scene that is narrated', async () => {
+    writeVideo('main', { scenes: [{ id: 'one', clips: [{ id: 'c1', asset: 'quiet', in: 0, dur: 2 }], narration: { text: 'Hello', asset: 'voice' } }] });
+    await edit({ kind: 'use_result', asset: 'loud' });
+    expect(clipOf()).toMatchObject({ audio: 'keep', volume: 0.3 });
+  });
+});
+
 describe('removing and replacing assets', () => {
   beforeEach(() => {
     writeLedger([
@@ -1763,6 +2431,12 @@ describe('removing and replacing assets', () => {
   it('replaces a picture in every video that uses it, and drops the old upload', async () => {
     expect(await edit({ kind: 'replace_asset', asset: 'a', with: 'b' })).toEqual({ ok: true, changed_videos: ['one', 'two'] });
 
+    for (const video of ['one', 'two']) {
+      expect(manifestOf(video).schema_version).toBe(4);
+      const history = path.join(workspace, 'ad/videos', video, '.history');
+      expect(fs.readdirSync(history)).toHaveLength(1);
+      expect(JSON.parse(fs.readFileSync(path.join(history, fs.readdirSync(history)[0]), 'utf8')).schema_version).toBe(3);
+    }
     expect(manifestOf('one').scenes[0].clips[0].asset).toBe('b');
     expect(manifestOf('two').scenes[0].clips[0].asset).toBe('b');
     expect(ledger()).not.toContain('a');
@@ -1844,6 +2518,8 @@ describe('pictures a video\'s page places by file', () => {
     const [video] = (await read())[0].videos;
     expect([...video.uses].sort()).toEqual(['asset:logo', 'asset:photo', 'asset:site']);
     expect([...video.placed_by_page].sort()).toEqual(['logo', 'site']);
+    // Each scene names its own, so the canvas can say what a drawn shot is made with.
+    expect(video.scenes.map((scene) => scene.placed)).toEqual([undefined, ['site']]);
   });
 
   it('keeps a picture the page shows, and lets one go that only a scene off the timeline held', async () => {
@@ -1918,6 +2594,17 @@ describe('dropping files on the canvas', () => {
   it('skips what is not a picture, clip or sound', async () => {
     expect(await drop([[outside('notes.txt'), 'notes.txt']])).toEqual({ ok: true, files: [{ name: 'notes.txt', ok: false, reason: 'unsupported' }] });
     expect(fs.existsSync(path.join(workspace, 'ad/media/notes.txt'))).toBe(false);
+  });
+
+  it('takes 32 at a time and names the ones it left out', async () => {
+    const files = Array.from({ length: 35 }, (_, index): [string, string] => [outside(`box-${index}.png`), `box-${index}.png`]);
+    const result = await drop(files);
+
+    if (!result.ok) throw new Error(result.code);
+    expect(result.files.slice(0, 32).every((file) => file.ok)).toBe(true);
+    expect(result.files.slice(32)).toEqual(['box-32.png', 'box-33.png', 'box-34.png'].map((name) => ({ name, ok: false, reason: 'limit' })));
+    expect(readJson('ad/assets.json').assets).toHaveLength(32);
+    expect(fs.existsSync(path.join(workspace, 'ad/media/box-32.png'))).toBe(false);
   });
 
   it('does not change an asset in use when another file arrives under its name', async () => {

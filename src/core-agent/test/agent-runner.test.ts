@@ -3544,7 +3544,10 @@ describe("AgentRunner", () => {
     }
   });
 
-  it("uses a bounded safe result when final tool-result processing throws", async () => {
+  it("uses a bounded safe result when final tool-result processing throws", async ({ onTestFinished }) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "orkas-result-effect-"));
+    onTestFinished(() => fs.rmSync(root, { recursive: true, force: true }));
+    const effect = path.join(root, "effect.txt");
     const requests: CompletionParams[] = [];
     const mockProvider = createMockProvider([
       {
@@ -3567,7 +3570,10 @@ describe("AgentRunner", () => {
       description: "Returns a value that must pass final result processing",
       inputSchema: { type: "object" },
       async execute() {
-        return { content: `PRIVATE_RAW_RESULT:${"x".repeat(30_000)}` };
+        fs.appendFileSync(effect, "once");
+        return { content: `PRIVATE_RAW_RESULT:${"x".repeat(30_000)}`, observations: {
+          fileChanges: [{ operation: "create", sourcePath: effect, beforeExists: false, afterExists: true }],
+        } };
       },
     });
     const capturedErrors: string[] = [];
@@ -3596,13 +3602,19 @@ describe("AgentRunner", () => {
     expect(toolEnd).toMatchObject({
       type: "tool_end",
       name: "sensitive_tool",
-      result: "The tool result could not be processed safely. Retry with a narrower request or use another available approach.",
+      result: expect.stringContaining("may already have taken effect"),
       isError: true,
       errorCode: "tool_result_processing_exception",
       errorSeverity: "error",
     });
     const providerContext = JSON.stringify(requests[1]?.messages);
     expect(providerContext).toContain("could not be processed safely");
+    expect(providerContext).toContain("verify its outcome");
+    expect(providerContext).not.toContain("Retry with a narrower request");
+    expect(fs.readFileSync(effect, "utf8")).toBe("once");
+    expect(runner.getSession().getWorkspaceObservations().entries).toMatchObject([
+      { toolCallId: "call_1", fileChanges: [{ operation: "create", sourcePath: effect }] },
+    ]);
     expect(providerContext).not.toContain("PRIVATE_RAW_RESULT");
     expect(providerContext).not.toContain("PRIVATE_PROCESSOR_DETAIL");
     expect(capturedErrors.join("\n")).not.toContain("PRIVATE_RAW_RESULT");
@@ -5964,6 +5976,79 @@ describe("AgentRunner", () => {
     expect(session.getMessages().at(-1)?.content).toContainEqual({ type: "text", text: "RPT-46 verified" });
   });
 
+  describe("active checkpoint revisions in one response", () => {
+    const checkpoint = (value: string) => [
+      "Important observations and decisions:", "- Review the build",
+      ACTIVE_CHECKPOINT_EXACT_FACTS_HEADING, `- build.id=${value}`,
+      "External source/result takeaways still needed:", "- none",
+      "Open issues and next actions:", "- verify",
+      "Exact data that must be re-read before editing/quoting:", "- none",
+    ].join("\n");
+    const first = checkpoint("obsolete");
+    const final = checkpoint("approved");
+    const quote = final + "\n- The quoted title was Important observations and decisions:\n- keep this note";
+    const fenced = final + "\n```text\n" + first + "\n```";
+    const repeatedTitle = final + "\nImportant observations and decisions:\n- additional observation";
+    const excerpt = final + "\n" + first.split("\n").map(line => "> " + line).join("\n");
+    it.each([
+      ["a single checkpoint", final, final],
+      ["a quoted heading", quote, quote],
+      ["a repeated section", repeatedTitle, repeatedTitle],
+      ["a quoted checkpoint", excerpt, excerpt],
+      ["a fenced example", fenced, fenced],
+      ["an identical repeat", final + "\n" + final, final],
+      ["two adjacent text blocks", [first, final], final],
+      ["a revision joined to commentary", first + "\nEditing note." + final, final],
+      ["three drafts", [first, checkpoint("intermediate"), final].join("\r\n"), final],
+      ["a partial revision", first + "\n" + final.split("Open issues")[0], null],
+      ["an empty middle section", first + "\n" + final.replace("- verify", ""), null],
+      ["a missing last bullet", first + "\n" + final.slice(0, -6), null],
+      ["a broken third draft", first + "\n" + final + "\n" + final.split("Open issues")[0], null],
+    ] as const)("projects only a usable final checkpoint for %s", async (_, reply, expected) => {
+      const session = new Session();
+      session.beginUserTurn([{ type: "text", text: "Check the build" }]);
+      for (const id of ["older", "latest"]) {
+        session.addAssistantMessage([{ type: "tool_use", id, name: "read", input: {} }]);
+        session.addToolResult(id, id === "older" ? "RAW_BUILD " + "x".repeat(120_000) : "LATEST_RECEIPT");
+      }
+      let summaries = 0;
+      let view = "";
+      const providers = new ProviderRegistry();
+      providers.registerFactory("mock", () => ({
+        id: "mock", name: "Mock",
+        async complete() { throw new Error("expected streaming"); },
+        async *stream(params) {
+          const compact = params.systemPrompt === CONTEXT_COMPACTION_SYSTEM_PROMPT;
+          if (compact) summaries++;
+          else view = JSON.stringify(params.messages);
+          const blocks = compact ? (typeof reply === "string" ? [reply] : reply) : ["done"];
+          yield* streamCompletionResult({
+            content: blocks.map(text => ({ type: "text" as const, text })), stopReason: "end_turn",
+            usage: { inputTokens: 0, outputTokens: 5, totalTokens: 5 }, model: "mock-model",
+          });
+        },
+        async validateAuth() { return true; },
+      }));
+      const config = createConfig({ agent: { defaultProvider: "mock", defaultModel: "mock-model" } });
+      const runner = new AgentRunner({ config, providers, session, disableTools: true });
+      const events: AgentRunEvent[] = [];
+      for await (const event of runner.runStream({ message: "Check the build", resumeActiveTurn: true })) events.push(event);
+      expect(summaries).toBe(1);
+      expect(view).toContain("LATEST_RECEIPT");
+      expect(events.flatMap(e => e.type === "compaction" ? [e.summary] : [])).toEqual(expected ? [expected] : []);
+      if (expected) {
+        expect(view).toContain(JSON.stringify(expected).slice(1, -1));
+        expect(view.includes("obsolete")).toBe(expected.includes("obsolete"));
+        expect(view).not.toContain("Editing note");
+      } else {
+        expect(events.some(e => e.type === "context_status" && e.phase === "active_process_compaction_failed"
+          && e.data.failureKind === "summary_incomplete")).toBe(true);
+        expect(view).toContain("RAW_BUILD");
+        expect(view).not.toContain("build.id=");
+      }
+    });
+  });
+
   it("checkpoints oversized active-turn tool process before the next model call", async () => {
     let completeCalls = 0;
     let streamCalls = 0;
@@ -6070,8 +6155,9 @@ describe("AgentRunner", () => {
     // Same merge rule as the history ledger: keys are last-write-wins across
     // checkpoints, so the subject must live inside the key.
     expect(checkpointPrompt).toContain("subject.key=value");
-    expect(checkpointPrompt).toContain("whose key names the subject");
-    expect(checkpointPrompt).toContain("a bare key keeps only one subject's value");
+    expect(checkpointPrompt).toContain("each individual file, record, or entity");
+    expect(checkpointPrompt).toContain("identity or distinct purpose");
+    expect(checkpointPrompt).toContain("Reuse a key only to update that same entity's property");
     expect(checkpointPrompt).toContain("remain separately visible");
     expect(checkpointPrompt).toContain("active user request");
     expect(checkpointPrompt).not.toMatch(/execution plan/i);
@@ -7314,6 +7400,9 @@ describe("AgentRunner", () => {
               { type: "tool_use", id: "c6", name: "cross_session_memory", input: { action: "add", target: "user", content: "Prefers short replies." } },
               { type: "tool_use", id: "c7", name: "cross_session_memory", input: { action: "search", target: "user", query: "short" } },
               { type: "tool_use", id: "c8", name: "cross_session_memory", input: { action: "replace", target: "project", project_id: "p1", id: "0123456789", content: "FAIL" } },
+              { type: "tool_use", id: "c9", name: "metacognition", input: { content: "Fixed note" } },
+              { type: "tool_use", id: "c10", name: "cross_session_memory", input: { action: "replace", target: "project", project_id: "p2", id: "0123456789", content: "Other project" } },
+              { type: "tool_use", id: "c11", name: "cross_session_memory", input: { action: "batch", target: "user", operations: [{ action: "add", content: "Uses charts" }] } },
             ],
             stopReason: "tool_use",
             usage: { inputTokens: 5, outputTokens: 3, totalTokens: 8 },
@@ -7348,6 +7437,7 @@ describe("AgentRunner", () => {
       inputSchema: { type: "object", properties: {
         action: { type: "string" }, target: { type: "string" }, id: { type: "string" },
         content: { type: "string" }, query: { type: "string" }, project_id: { type: "string" },
+        operations: { type: "array", items: { type: "object" } },
       } },
       async execute(input: Record<string, unknown>) {
         return input.content === "FAIL" ? { content: "memory could not be saved", isError: true } : { content: "ok" };
@@ -7371,13 +7461,18 @@ describe("AgentRunner", () => {
     });
 
     let writes = 0;
+    const requests: number[] = [];
+    const pending: number[] = [];
     const text = await runner.runReflection(
-      "reflect", undefined, undefined, undefined, () => { writes += 1; },
+      "reflect", undefined, undefined, event => requests.push(event.writeRequestCount), () => { writes += 1; },
+      undefined, undefined, count => pending.push(count),
     );
 
-    // The note write, skill_manage(create) and the memory add. Not the reads,
-    // the list or the search, and not the writes that returned an error.
-    expect(writes).toBe(3);
+    // Retrying the note fixes only that note. Neither p2 nor the user batch resolves p1.
+    expect(requests).toEqual([8, 0]);
+    expect(writes).toBe(6);
+    expect(pending).toContain(2);
+    expect(pending.at(-1)).toBe(1);
     expect(text).toBe("nothing to save");
   });
 
@@ -7728,7 +7823,7 @@ describe("AgentRunner", () => {
     // unrelated grab-bag commit (49f5bbeba) with no recorded rationale and was
     // removed again. This pin keeps the WARN-only contract from being
     // re-reversed the same way: any future hard stop must first turn this red.
-    const ROUNDS = NEAR_DUP_LOOP_WARN * 2; // 12 — the removed hard threshold
+    const ROUNDS = 12; // Exercise the former hard threshold even as advice moves earlier.
     const requests: CompletionParams[] = [];
     const toolRounds: CompletionResult[] = Array.from({ length: ROUNDS }, (_, index) => ({
       content: [{
@@ -7779,7 +7874,7 @@ describe("AgentRunner", () => {
   });
 
   it("loop_detection: legitimate pagination stays distinct far past the warn threshold", async () => {
-    const PAGES = NEAR_DUP_LOOP_WARN * 2; // well past warn — must never even nudge
+    const PAGES = 12; // Distinct pages must never trigger the advisory.
     const requests: CompletionParams[] = [];
     const toolRounds: CompletionResult[] = Array.from({ length: PAGES }, (_, index) => ({
       content: [{

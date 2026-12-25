@@ -17,7 +17,7 @@ test('project navigation restores separate drafts before detail loading and cann
     await page.evaluate(id => (window as any).setView('project', id), ids[0]);
     await expect(page.locator('#project-detail-title')).toHaveText('Draft project A');
     const input = page.locator('#project-chat-input');
-    await input.fill('中文 A\nunsent draft');
+    await input.fill('@unknown 中文 A\nunsent draft');
     const immediate = await page.evaluate(id => {
       const w = window as any;
       w.setView('project', id);
@@ -31,21 +31,25 @@ test('project navigation restores separate drafts before detail loading and cann
     await page.evaluate(async id => { await (window as any).loadProjectDetail(id); }, ids[1]);
     expect(await page.evaluate(() => (window as any).composerText('project-chat-input'))).toBe('B draft');
     await page.evaluate(id => (window as any).setView('project', id), ids[0]);
-    await expect.poll(() => page.evaluate(() => (window as any).composerText('project-chat-input'))).toBe('中文 A\nunsent draft');
+    await expect.poll(() => page.evaluate(() => (window as any).composerText('project-chat-input'))).toBe('@unknown 中文 A\nunsent draft');
     await input.press(`${modifier}+z`);
-    expect(await page.evaluate(() => (window as any).composerText('project-chat-input'))).toBe('中文 A\nunsent draft');
+    expect(await page.evaluate(() => (window as any).composerText('project-chat-input'))).toBe('@unknown 中文 A\nunsent draft');
     await page.locator('#new-chat-btn').click();
     await page.evaluate(id => (window as any).setView('project', id), ids[1]);
     await expect.poll(() => page.evaluate(() => (window as any).composerText('project-chat-input'))).toBe('B draft');
+    // Reopen on the home surface so the next project draft is bound before
+    // the project view loads, as on the first visit after startup.
+    await page.locator('#new-chat-btn').click();
     const reopened = await app.relaunch();
     for (const [id, title, draft] of [
-      [ids[0], 'Draft project A', '中文 A\nunsent draft'],
+      [ids[0], 'Draft project A', '@unknown 中文 A\nunsent draft'],
       [ids[1], 'Draft project B', 'B draft'],
     ]) {
       await reopened.evaluate(pid => (window as any).setView('project', pid), id);
       await expect(reopened.locator('#project-detail-title')).toHaveText(title);
       expect(await reopened.evaluate(() => (window as any).composerText('project-chat-input'))).toBe(draft);
     }
+    await reopened.screenshot({ path: info.outputPath('project-draft.png') });
   } finally { await app.dispose(); }
 });
 
@@ -124,38 +128,43 @@ test.afterEach(async ({}, info) => {
 });
 
 
-for (const locale of ['zh', 'en', 'de', 'ar'] as const) test(`ellipsizes empty composer guidance on one line and preserves authored text wrapping (${locale})`, async ({}, info) => {
+for (const locale of ['zh', 'en', 'de', 'ar'] as const) test(`shows consistent @ guidance on one line and preserves authored text wrapping (${locale})`, async ({}, info) => {
   const app = new OrkasTestApp(info, { configuredModel: false });
   try {
     await app.launch();
     const page = app.page!;
-    const created = await app.invoke<any>('conversations.create', { title: 'Execution guidance' });
-    const project = await app.invoke<any>('projects.create', { name: 'Execution guidance' });
+    const created = await app.invoke<any>('conversations.create', { title: 'Resource selection' });
+    const project = await app.invoke<any>('projects.create', { name: 'Resource selection' });
     await page.evaluate(async () => { await (window as any).loadConversations(); });
     await openSidebarEntry(page, '#auto-btn');
     await page.evaluate(async lang => { await (window as any).setLang(lang); }, locale);
+    const expectedByLocale = {
+      zh: '输入 @ 选择智能体、技能、连接器或资料库，支持多选。',
+      en: 'Type @ to choose agents, skills, connectors, or Library items. You can select more than one.',
+      de: 'Geben Sie @ ein, um Agenten, Skills, Konnektoren oder Bibliothekseinträge auszuwählen. Mehrfachauswahl ist möglich.',
+      ar: 'اكتب @ لاختيار وكلاء أو مهارات أو موصّلات أو عناصر من المكتبة. يمكنك تحديد أكثر من عنصر.',
+    };
+    const surfaces = [
+      { view: 'new-chat', id: 'new-chat-input' },
+      { view: 'conversation', id: 'chat-input', key: created.conversation.conversation_id },
+      { view: 'project', id: 'project-chat-input', key: project.project.project_id },
+      { view: 'auto', id: 'auto-task-input' },
+    ];
     for (const width of [1280, 600]) {
       await page.setViewportSize({ width, height: width === 1280 ? 720 : 800 });
-      for (const surface of ['chat', 'project', 'auto']) {
-        await page.evaluate(({ surface, cid, pid }) => {
+      for (const { view, id, key } of surfaces) {
+        await page.evaluate(({ view, key }) => {
           const w = window as any;
-          if (surface === 'auto') w.openAutoTaskDialog();
-          else w.setView(surface === 'project' ? 'project' : 'conversation', surface === 'project' ? pid : cid);
-        }, { surface, cid: created.conversation.conversation_id, pid: project.project.project_id });
-        const id = surface === 'auto' ? 'auto-task-input' : surface === 'project' ? 'project-chat-input' : 'chat-input';
+          if (view === 'auto') w.openAutoTaskDialog();
+          else w.setView(view, key);
+        }, { view, key });
         const input = page.locator(`#${id}`);
         await expect(input).toBeVisible();
         await input.click();
-        if (surface === 'chat') await expect.poll(() => page.evaluate(() =>
+        if (view === 'conversation') await expect.poll(() => page.evaluate(() =>
           (window as any).ConversationTurnNav.init().indexReady)).toBe(true);
         await expect(input).toHaveClass(/\bis-empty\b/);
-        const hint = await input.getAttribute('placeholder');
-        if (locale === 'zh') expect(hint).toBe((surface === 'auto'
-          ? '输入 @ 选择智能体、技能、连接器或资料库文件。'
-          : '输入 @ 选择智能体、技能、连接器或资料库。')
-          + '智能体支持并发执行：@A @B 分析数据；顺序执行：@A 分析数据 @B 撰写报告。');
-        expect(hint).not.toMatch(/[\r\n]/);
-        expect(hint).toContain('@A @B');
+        await expect(input).toHaveAttribute('placeholder', expectedByLocale[locale]);
         // Measure the hint independently of clipping, using its real typography.
         const geometry = await input.evaluate(el => {
           const editor = el as HTMLElement;
@@ -173,30 +182,28 @@ for (const locale of ['zh', 'en', 'de', 'ar'] as const) test(`ellipsizes empty c
             lineHeight: parseFloat(css.lineHeight), height: rect.height,
             padding: parseFloat(css.paddingTop) + parseFloat(css.paddingBottom),
             ellipsis: pseudo.textOverflow,
-            overflowsWidth: probe.scrollWidth > probe.clientWidth + 1,
             availableHeight: editor.clientHeight - parseFloat(css.paddingTop) - parseFloat(css.paddingBottom),
             noScroll: editor.scrollHeight <= editor.clientHeight + 1 && editor.scrollWidth <= editor.clientWidth + 1,
             onScreen: rect.left >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight };
           probe.remove(); return result;
         });
-        expect(geometry.textHeight, `${surface}/${locale}/${width}`).toBeLessThanOrEqual(geometry.lineHeight + 1);
+        expect(geometry.textHeight, `${view}/${locale}/${width}`).toBeLessThanOrEqual(geometry.lineHeight + 1);
         expect(geometry.ellipsis).toBe('ellipsis');
-        if (surface === 'chat') {
+        if (view === 'conversation') {
           expect(geometry.height, 'Keep the original single-line editor height')
             .toBeLessThan(2 * geometry.lineHeight + geometry.padding);
-          if (width === 600) expect(geometry.overflowsWidth).toBe(true);
         }
-        expect(geometry.textHeight, `${surface}/${locale}/${width}`).toBeLessThanOrEqual(geometry.availableHeight + 1);
+        expect(geometry.textHeight, `${view}/${locale}/${width}`).toBeLessThanOrEqual(geometry.availableHeight + 1);
         expect(geometry.noScroll).toBe(true);
         expect(geometry.onScreen).toBe(true);
-        await input.screenshot({ path: info.outputPath(`hint-${surface}-${locale}-${width}.png`) });
+        await input.screenshot({ path: info.outputPath(`hint-${view}-${locale}-${width}.png`) });
         if (locale === 'zh' || locale === 'en') {
-          await page.screenshot({ path: info.outputPath(`surface-${surface}-${locale}-${width}.png`) });
+          await page.screenshot({ path: info.outputPath(`surface-${view}-${locale}-${width}.png`) });
         }
         expect(await page.evaluate(id => (window as any).composerText(id), id)).toBe('');
         await input.fill('中文 draft');
         await expect(input).not.toHaveClass(/\bis-empty\b/);
-        if (surface === 'chat') {
+        if (view === 'conversation') {
           const typing = await input.boundingBox();
           expect(Math.abs(typing!.height - geometry.height), `Keep height stable when typing: ${locale}/${width}`)
             .toBeLessThanOrEqual(1);
@@ -232,7 +239,7 @@ for (const locale of ['zh', 'en', 'de', 'ar'] as const) test(`ellipsizes empty c
         await input.press('Backspace');
         expect(await page.evaluate(id => (window as any).composerText(id), id)).toBe('');
         await expect(input).toHaveClass(/\bis-empty\b/);
-        if (surface === 'auto') {
+        if (view === 'auto') {
           await page.locator('#auto-dialog-cancel-btn').click();
           await expect(page.locator('#auto-task-dialog-overlay')).toBeHidden();
         }
@@ -760,5 +767,83 @@ test('Home immediately after refocus crosses an atomic recipient without restori
       await expect.poll(() => page.evaluate(() => (window as any).composerText('new-chat-input')))
         .toBe('@commander 你好，Xcheck the request');
     }
+  } finally { await app.dispose(); }
+});
+
+test('returning before a queue receipt consumes the original draft and only its references', async ({}, info) => {
+  const app = new OrkasTestApp(info, { modelStub: true });
+  try {
+    await app.launch();
+    const a = (await app.invoke<any>('conversations.create', { title: 'Receipt A' })).conversation.conversation_id;
+    const b = (await app.invoke<any>('conversations.create', { title: 'Receipt B' })).conversation.conversation_id;
+    const page = app.page!;
+    await page.evaluate(async cid => {
+      const w = window as any;
+      await w.loadConversations();
+      w.setView('conversation', cid);
+    }, a);
+    await page.locator('#chat-input').fill('first submission');
+    const result = await page.evaluate(async ([a, b]) => {
+      const w = window as any;
+      const pending = w.isConvPending, admit = w._admitQueuedComposerSend;
+      const requests: any[] = [];
+      let release!: () => void, entered!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const ready = new Promise<void>(resolve => { entered = resolve; });
+      try {
+        w.isConvPending = () => true;
+        w._admitQueuedComposerSend = async (_cid: string, submission: any) => {
+          requests.push(submission.payload);
+          entered();
+          await gate;
+          return { status: 'accepted' };
+        };
+        w._addQuote(a, { sourceCid: b, msgId: 'original', text: 'old reference' });
+        const sending = w.handleChatSubmit();
+        await ready;
+        w.setView('conversation', b);
+        w.setView('conversation', a);
+        w._addQuote(a, { sourceCid: b, msgId: 'later', text: 'next reference' });
+        release();
+        await sending;
+        const text = w.composerText('chat-input');
+        w.composerSetText('chat-input', 'next submission');
+        await w.handleChatSubmit();
+        return { text, sent: requests.map(r => r.references?.map((ref: any) => ref.source_msg_id)) };
+      } finally {
+        w.isConvPending = pending;
+        w._admitQueuedComposerSend = admit;
+      }
+    }, [a, b]);
+    expect(result).toEqual({ text: '', sent: [['original'], ['later']] });
+  } finally { await app.dispose(); }
+});
+
+test('restores forwarded references separately for home and project drafts after restart', async ({}, info) => {
+  test.setTimeout(120_000);
+  const app = new OrkasTestApp(info, { configuredModel: false });
+  try {
+    await app.launch();
+    const pid = (await app.invoke<any>('projects.create', { name: 'Quote destination' })).project.project_id;
+    let page = app.page!;
+    await page.evaluate(() => (window as any)._stageReferencesForNewTask([
+      { sourceCid: 'source', msgId: 'home', text: 'home reference' },
+    ]));
+    await page.locator('#new-chat-input').fill('home draft');
+    await page.evaluate(id => (window as any)._stageReferencesForNewTask([
+      { sourceCid: 'source', msgId: 'project', text: 'project reference' },
+    ], id), pid);
+    await expect(page.locator('#project-detail-title')).toHaveText('Quote destination');
+    await expect(page.locator('#project-chat-quote-preview')).toContainText('project reference');
+    await page.locator('#project-chat-input').fill('project draft');
+    await page.locator('#new-chat-btn').click();
+    await expect(page.locator('#new-chat-quote-preview')).toContainText('home reference');
+    page = await app.relaunch();
+    await expect(page.locator('#new-chat-input')).toHaveText('home draft');
+    expect.soft(await page.locator('#new-chat-quote-preview .chat-quote-body').allTextContents()).toEqual(['home reference']);
+    await page.evaluate(id => (window as any).setView('project', id), pid);
+    await expect(page.locator('#project-detail-title')).toHaveText('Quote destination');
+    await expect(page.locator('#project-chat-input')).toHaveText('project draft');
+    await expect(page.locator('#project-chat-quote-preview .chat-quote-item')).toContainText(['project reference']);
   } finally { await app.dispose(); }
 });

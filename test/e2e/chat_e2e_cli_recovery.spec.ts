@@ -433,7 +433,10 @@ test.describe('CLI Agent runtime settings', () => {
     await expect(model.locator('.ai-select-trigger'))
       .toContainText('GPT E2E Default', { timeout: 30_000 });
     await expect(page.locator('#agents-detail-cli-settings-section .agents-detail-section-desc')).toHaveCount(0);
-    await expect(page.locator('#agents-detail-cli-settings .agents-detail-cli-note')).toHaveCount(0);
+    const updateHint = page.locator('#agents-detail-cli-settings #agents-detail-cli-model-update-hint');
+    await expect(updateHint).toHaveText('If the latest models are missing from the list, click “Upgrade CLI” above.');
+    await expect(model.locator('.ai-select-trigger')).toHaveAttribute('aria-describedby', 'agents-detail-cli-model-update-hint');
+    await expect(page.locator('#agents-detail-cli-settings .agents-detail-cli-note')).toHaveCount(1);
     await expect(page.locator('#agents-detail-project-dir-section')).toBeVisible();
     await expect.poll(() => cliOrkas.readCliState().modelListResponses).toBe(1);
 
@@ -486,7 +489,20 @@ test.describe('CLI Agent runtime settings', () => {
     )).toBeVisible();
     await page.locator('#agents-detail-cli-settings-section .agents-detail-label').click();
 
-    await selectAiOption(page, '#agents-detail-cli-settings [data-role="model"]', 'gpt-e2e-deep');
+    const persistedRuntime = async () => (await cliOrkas.invoke<{ agent: { runtime: Record<string, unknown> } }>(
+      'agents.get', { agent_id: agentId },
+    )).agent.runtime;
+    // Choose both settings before the first IPC acknowledgement can redraw the form.
+    await page.evaluate(() => {
+      for (const [role, value] of [['model', 'gpt-e2e-deep'], ['permission', 'ask']]) {
+        document.querySelector<HTMLButtonElement>(`#agents-detail-cli-settings [data-role="${role}"] .ai-select-trigger`)!.click();
+        const option = document.querySelector(`.ai-select-popover:not([hidden]) .ai-select-item[data-value="${value}"]`)!;
+        option.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+      }
+    });
+    await expect.poll(persistedRuntime).toEqual({
+      kind: 'cli', cli: 'codex', model_override: 'gpt-e2e-deep', permission_policy: 'ask',
+    });
     await expect(page.locator('#agents-detail-cli-settings [data-role="model"]'))
       .toHaveAttribute('data-value', 'gpt-e2e-deep');
 
@@ -495,6 +511,8 @@ test.describe('CLI Agent runtime settings', () => {
     await expect(thinking.locator('.ai-select-trigger')).toHaveText('high');
     await expect(savedMemory).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath('cli-memory-after-model-change.png') });
+    await selectAiOption(page, '#agents-detail-cli-settings [data-role="permission"]', '');
+    await expect.poll(persistedRuntime).toEqual({ kind: 'cli', cli: 'codex', model_override: 'gpt-e2e-deep' });
 
     await selectAiOption(page, '#agents-detail-cli-settings [data-role="thinking"]', 'low');
     await expect(page.locator('#agents-detail-cli-settings [data-role="thinking"]'))
@@ -509,9 +527,6 @@ test.describe('CLI Agent runtime settings', () => {
       .toHaveAttribute('data-value', '');
     // The selector updates optimistically; its data-value does not acknowledge
     // the asynchronous agents.update persistence boundary.
-    const persistedRuntime = async () => (await cliOrkas.invoke<{ agent: { runtime: Record<string, unknown> } }>(
-      'agents.get', { agent_id: agentId },
-    )).agent.runtime;
     await expect.poll(persistedRuntime).toEqual({ kind: 'cli', cli: 'codex' });
     await expect(savedMemory).toBeVisible();
 
@@ -1064,7 +1079,7 @@ test.describe('CLI failed-turn recovery', () => {
     expect(codexRuns[1].prompt).not.toContain('E2E_CODEX_DEFAULT_OK');
   });
 
-  test('continues a hung Codex resume in a fresh process with canonical recovery context and saves its replacement session', async ({ cliOrkas }, testInfo) => {
+  test('continues a hung Codex resume in a fresh process with the same native session', async ({ cliOrkas }, testInfo) => {
     const agentName = 'CodexBootstrapRecoveryE2E';
     const { page, agentId } = await createCliAgent(cliOrkas, agentName, 'codex');
     const cid = await sendNewChat(page, `@${agentName} Earlier requirement: use amber-field.`);
@@ -1085,11 +1100,11 @@ test.describe('CLI failed-turn recovery', () => {
     const state = cliOrkas.readCliState();
     const runs = state.invocations.filter(run => run.cli === 'codex');
     expect(runs).toHaveLength(2); // The hung child never received the task.
-    expect(state.codexThreadRequests?.map(request => request.method)).toEqual(['thread/start', 'thread/resume', 'thread/start']);
+    expect(state.codexThreadRequests?.map(request => request.method)).toEqual(['thread/start', 'thread/resume', 'thread/resume']);
     expect(state.codexThreadRequests?.[1].pid).not.toBe(state.codexThreadRequests?.[2].pid);
-    expect(runs[1].resumeSessionId).toBeNull();
-    expect(runs[1].sessionId).not.toBe(runs[0].sessionId);
-    expect(runs[1].prompt).toContain('Earlier requirement: use amber-field.');
+    expect(runs[1].resumeSessionId).toBe(runs[0].sessionId);
+    expect(runs[1].sessionId).toBe(runs[0].sessionId);
+    expect(runs[1].prompt).not.toContain('Earlier requirement: use amber-field.');
     expect(runs[1].prompt).toContain('Continue the earlier requirement.');
     await expect.poll(() => JSON.parse(readFileSync(cliSessionFile(cliOrkas, cid), 'utf8'))[agentId]?.sessionId)
       .toBe(runs[1].sessionId);
@@ -1101,6 +1116,35 @@ test.describe('CLI failed-turn recovery', () => {
       hasText: 'E2E_CODEX_DEFAULT_OK',
     })).toHaveCount(3, { timeout: 30_000 });
     expect(cliOrkas.readCliState().invocations[2].resumeSessionId).toBe(runs[1].sessionId);
+  });
+
+  test('shows that a Codex startup timeout never submitted this attempt and keeps the prior session', async ({ cliOrkas }, testInfo) => {
+    const agentName = 'CodexStartupTimeoutE2E';
+    const { page, agentId } = await createCliAgent(cliOrkas, agentName, 'codex');
+    const cid = await sendNewChat(page, `@${agentName} Save the earlier requirement.`);
+    const history = page.locator('#chat-history');
+    await expect(history.getByText('E2E_CODEX_DEFAULT_OK', { exact: true })).toBeVisible({ timeout: 30_000 });
+    const sessionId = cliOrkas.readCliState().invocations[0].sessionId;
+    const binding = () => {
+      try { return JSON.parse(readFileSync(cliSessionFile(cliOrkas, cid), 'utf8'))[agentId]?.sessionId; }
+      catch { return null; }
+    };
+    await expect.poll(binding).toBe(sessionId);
+    await page.evaluate(async () => { await (window as any).setLang('zh'); });
+    await page.setViewportSize({ width: 900, height: 650 });
+    writeFileSync(cliOrkas.cliStatePath, JSON.stringify({ ...cliOrkas.readCliState(), codexResumeHangs: 2 }));
+    await cliOrkas.electronApp!.evaluate(() => { process.env.ORKAS_CODEX_BOOTSTRAP_TIMEOUT_MS = '1500'; });
+    await sendFollowUp(page, `@${agentName} Continue the earlier requirement.`);
+    const failure = history.getByText(/本次执行尚未开始，可以重试/);
+    await expect(failure).toBeVisible({ timeout: 30_000 });
+    await failure.scrollIntoViewIfNeeded();
+    await expect(failure).toBeInViewport();
+    await expect(history.locator('.bubble-retry-btn')).toBeVisible();
+    const state = cliOrkas.readCliState();
+    expect(state.invocations.filter(run => run.cli === 'codex')).toHaveLength(1);
+    expect(state.codexThreadRequests?.map(request => request.method)).toEqual(['thread/start', 'thread/resume', 'thread/resume']);
+    expect(binding()).toBe(sessionId);
+    await page.screenshot({ path: testInfo.outputPath('codex-startup-timeout-zh.png'), fullPage: true });
   });
 
   test('sends a queued update during Codex startup and steers it once the turn is ready', async ({ cliOrkas }, testInfo) => {

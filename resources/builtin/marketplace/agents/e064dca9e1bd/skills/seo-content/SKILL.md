@@ -50,6 +50,6 @@ Findings use `dimension: "content"` and feed `seo-report --add`. Failure: `{"ok"
 
 - **ai_tone**: ≥3 filler/cliché phrases (delve, leverage the power, cutting-edge, …).
 - **uncited_claims**: ≥3 statistic/quantity/authority/year claims with 0 outbound links.
-- **no_answer_first**: ≥150 words but the opening paragraph is <60 chars (answer not front-loaded — GEO).
+- **no_answer_first**: ≥150 words but the opening paragraph (the first body text that is not navigation, a short label, a date or number, or an overlay) is <60 chars (answer not front-loaded — GEO); with no such text the check is not assessed.
 - **long_sentences**: average >30 words/sentence.
 - **title_body_mismatch**: no significant title term appears in the H1/opening.

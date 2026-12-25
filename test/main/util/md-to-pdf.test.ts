@@ -204,6 +204,36 @@ afterEach(() => {
 });
 
 describe('htmlToPdf › behaviour', () => {
+  it('keeps the document data URL out of a rejected load and releases the window', async () => {
+    const { htmlToPdf } = await import('../../../src/main/util/md-to-pdf');
+    loadURL.mockImplementationOnce(async url => { throw new Error('ERR_FAILED loading ' + url); });
+    const file = path.join(tmpDir, 'private.pdf');
+    await expect(htmlToPdf('<p>Private</p>', file)).rejects.toThrow(/^Could not load the PDF source document\.$/);
+    expect(printToPDF).not.toHaveBeenCalled();
+    expect(fs.existsSync(file)).toBe(false);
+    expect(destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it('prints custom stock in inches, corrects sub-point rounding and rejects a wrong page before replacing a file', async () => {
+    const { PDFDocument } = await import('pdf-lib');
+    const { htmlToPdf, markdownToPdf } = await import('../../../src/main/util/md-to-pdf');
+    const out = path.join(tmpDir, 'imposition.pdf');
+    const opts = { customSize: { widthPt: 660, heightPt: 320 } };
+    const doc = await PDFDocument.create();
+    doc.addPage([660, 319.92]);
+    printToPDF.mockResolvedValueOnce(Buffer.from(await doc.save()));
+    await htmlToPdf('<p>print</p>', out, opts);
+    expect(printToPDF).toHaveBeenCalledWith(expect.objectContaining({
+      pageSize: { width: 660 / 72, height: 320 / 72 }, landscape: false,
+    }));
+    const before = fs.readFileSync(out);
+    expect((await PDFDocument.load(before)).getPage(0).getSize()).toEqual({ width: 660, height: 320 });
+    doc.addPage([842, 596]);
+    printToPDF.mockResolvedValueOnce(Buffer.from(await doc.save()));
+    await expect(markdownToPdf('body', out, { ...opts, footerText: 'footer' })).rejects.toThrow(/page 2/i);
+    expect(fs.readFileSync(out)).toEqual(before);
+  });
+
   it('writes the returned PDF buffer to the output path', async () => {
     const { htmlToPdf } = await import('../../../src/main/util/md-to-pdf');
     const out = path.join(tmpDir, 'sub', 'doc.pdf');

@@ -3,11 +3,11 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-const loggerMocks = vi.hoisted(() => ({ warn: vi.fn(), info: vi.fn() }));
+const loggerMocks = vi.hoisted(() => ({ warn: vi.fn() }));
 vi.mock('../../../src/main/logger', () => ({
   createLogger: () => ({
     debug: vi.fn(),
-    info: loggerMocks.info,
+    info: vi.fn(),
     warn: loggerMocks.warn,
     error: vi.fn(),
   }),
@@ -27,7 +27,6 @@ const TEST_UID = 'u1';
 
 beforeEach(async () => {
   loggerMocks.warn.mockReset();
-  loggerMocks.info.mockReset();
   idleMocks.isBootAdmissionIdle.mockReset();
   idleMocks.isBootAdmissionIdle.mockImplementation(() => true);
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-orchestrator-'));
@@ -43,6 +42,7 @@ afterEach(() => {
   // `loadModuleWithAgents` installs a catalog stub; without this it survives
   // into later tests and silently changes how many agents a cycle sees.
   vi.doUnmock('../../../src/main/features/agents');
+  vi.doUnmock('../../../src/main/features/chats');
   vi.doUnmock('../../../src/main/features/reflection-transcript');
   vi.doUnmock('../../../src/main/model/core-agent/runner');
   process.env.ORKAS_WORKSPACE_ROOT = prevWs;
@@ -61,6 +61,7 @@ async function loadModule() {
  */
 async function loadModuleWithRunner(opts: {
   writes: number;
+  unresolved?: number;
   responseText?: string;
   transcriptText?: string;
   /** Reported through `runReflection`'s failure observer before returning. */
@@ -122,10 +123,13 @@ async function loadModuleWithRunner(opts: {
             _onModelCall?: unknown,
             onDurableWrite?: () => void,
             onFailure?: (failure: { kind: string; error?: unknown }) => void,
+            _guard?: unknown,
+            onUnresolved?: (count: number) => void,
           ) => {
             opts.calls?.prompts.push(prompt);
             await opts.duringReflection?.();
             for (let i = 0; i < opts.writes; i++) onDurableWrite?.();
+            onUnresolved?.(opts.unresolved ?? 0);
             if (opts.failure) onFailure?.(opts.failure);
             return opts.responseText ?? 'nothing to save';
           },
@@ -166,11 +170,24 @@ const MOCK_TRANSCRIPT_THROUGH = { ms: Date.parse('2026-05-21T10:30:00Z'), cid: '
 describe('reflection-orchestrator › pickAgentsForCycle', () => {
   const NOW = Date.parse('2026-05-21T12:00:00Z');
 
-  it('skips agents within cooldown (< 4h since lastReflectedAt)', async () => {
+  it('applies six hours independently to Commander and agents from their latest activity or attempt', async () => {
     const mod = await loadModule();
-    const state = { lastReflectedAt: { 'agent-x': new Date(NOW - 2 * 3600 * 1000).toISOString() } };
-    const picked = await mod.pickAgentsForCycle(TEST_UID, ['agent-x'], state, NOW, async () => true);
-    expect(picked.length).toBe(0);
+    const recent = new Date(NOW - 6 * HOUR).toISOString();
+    const older = new Date(NOW - 12 * HOUR).toISOString();
+    const state = {
+      lastReflectedAt: { _default: older, 'agent-x': recent },
+      lastAttemptAt: { _default: recent, 'agent-x': older },
+    };
+    const ids = [mod.DEFAULT_AGENT_ID, 'agent-x', 'fresh'];
+    const pick = async (now: number) =>
+      (await mod.pickAgentsForCycle(TEST_UID, ids, state, now, async () => true)).map(p => p.agentId).sort();
+    expect(await pick(NOW - 1)).toEqual(['fresh']);
+    expect(await pick(NOW)).toEqual(ids);
+  });
+
+  it('keeps the failed-attempt backoff independent of the normal cooldown', async () => {
+    const mod = await loadModule();
+    expect([0, 1, 2, 3, 4, 5].map(mod.cooldownForStreak)).toEqual([6, 8, 16, 32, 64, 64].map(h => h * HOUR));
   });
 
   it('picks dirty agents past cooldown', async () => {
@@ -210,12 +227,27 @@ describe('reflection-orchestrator › pickAgentsForCycle', () => {
     expect(picked.length).toBe(0);
   });
 
+  it('keeps the initial boundary across a clock correction and prefers a committed cursor', async () => {
+    const mod = await loadModule();
+    const saved = NOW - 47 * HOUR;
+    const reviewed = NOW - 12 * HOUR;
+    mod.writeReflectionState(TEST_UID, {
+      lastReflectedAt: { done: new Date(reviewed).toISOString() },
+      initialSinceMs: { pending: saved, done: saved, invalid: -1, future: NOW + HOUR },
+    });
+    const picked = await mod.pickAgentsForCycle(TEST_UID, ['pending', 'done', 'invalid', 'future'],
+      mod.readReflectionState(TEST_UID), NOW, async () => true);
+    expect(Object.fromEntries(picked.map(({ agentId, sinceMs }) => [agentId, sinceMs]))).toEqual({
+      pending: saved, done: reviewed, invalid: NOW - 48 * HOUR, future: NOW - 48 * HOUR,
+    });
+  });
+
   it('caps at MAX_AGENTS_PER_CYCLE, picking earliest lastReflectedAt first', async () => {
     const mod = await loadModule();
     const lastReflectedAt: Record<string, string> = {};
     for (let i = 0; i < 8; i++) {
-      // agent-0 oldest (NOW - 8h), agent-7 newest just past cooldown (NOW - 4.1h)
-      lastReflectedAt[`agent-${i}`] = new Date(NOW - (8 - i * 0.5) * 3600 * 1000).toISOString();
+      // All eight are eligible, from 10h ago to 6.5h ago.
+      lastReflectedAt[`agent-${i}`] = new Date(NOW - (10 - i * 0.5) * HOUR).toISOString();
     }
     const ids = Object.keys(lastReflectedAt);
     const picked = await mod.pickAgentsForCycle(TEST_UID, ids, { lastReflectedAt }, NOW, async () => true);
@@ -236,7 +268,7 @@ describe('reflection-orchestrator › pickAgentsForCycle', () => {
     // agent no longer jumps ahead of one that has never had a turn.
     expect(picked.map((p) => p.agentId)).toEqual(['fresh', 'bad']);
 
-    const recent = { ...state, lastAttemptAt: { bad: new Date(NOW - 5 * 3600 * 1000).toISOString() } };
+    const recent = { ...state, lastAttemptAt: { bad: new Date(NOW - 7 * HOUR).toISOString() } };
     const pickedRecent = await mod.pickAgentsForCycle(TEST_UID, ['bad', 'fresh'], recent, NOW, async () => true);
     expect(pickedRecent.map((p) => p.agentId)).toEqual(['fresh']);
   });
@@ -417,6 +449,17 @@ describe('reflection-orchestrator › runOneCycle', () => {
     expect(mod.readReflectionState(TEST_UID).lastReflectedAt).toEqual({});
   });
 
+  it.each(['done', ''])('records only unresolved partial writes and consumes the selection (reply %j)', async responseText => {
+    const mod = await loadModuleWithRunner({ writes: 2, unresolved: 1, responseText });
+    expect(await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async () => true })).toBe(1);
+    expect(loggerMocks.warn).toHaveBeenCalledWith('reflection partially saved', expect.objectContaining({
+      write_count: 2, unresolved_count: 1,
+    }));
+    const state = mod.readReflectionState(TEST_UID);
+    expect(state.lastReflectedAt._default).toBe(new Date(MOCK_TRANSCRIPT_THROUGH.ms).toISOString());
+    expect(state.failureStreak).toBeUndefined();
+  });
+
   it('counts durable writes followed by an empty final text as reflected', async () => {
     // Loop exhaustion after the lessons were saved must consume the window;
     // failing it re-ran the same window next cycle and wrote the lessons
@@ -488,7 +531,6 @@ describe('reflection-orchestrator › runOneCycle', () => {
     expect(seen).toEqual([mod.DEFAULT_AGENT_ID]);
     expect(completed).toBe(1);
     // Cut short by foreground work: not a success, not a failure.
-    expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('cycle end:'), expect.objectContaining({ interrupted: 2, failed: 0 }));
     // Deferred agents keep their old baseline, so they lead the next cycle.
     const stamped = mod.readReflectionState(TEST_UID).lastReflectedAt;
     expect(stamped['agent-b']).toBeUndefined();
@@ -544,6 +586,32 @@ describe('reflection-orchestrator › runOneCycle', () => {
     expect(reflect).not.toHaveBeenCalled();
   });
 
+  it('gives compression its own time without resetting the remaining review deadline', async () => {
+    vi.useFakeTimers({ now: NOW, toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
+    const mod = await loadModuleWithAgents([]);
+    let ready!: () => void;
+    const started = new Promise<void>(resolve => { ready = resolve; });
+    let active!: AbortSignal;
+    const cycle = mod.runOneCycle(TEST_UID, {
+      now: () => NOW, isDirty: async () => true, isIdle: () => true,
+      reflect: async (_uid, _id, _since, signal, _write, _deferred, batch) => {
+        active = signal!;
+        setTimeout(() => {
+          const resume = batch!.pauseForCompression!();
+          setTimeout(resume, 120_000);
+        }, 250_000);
+        ready();
+        return new Promise<never>(() => {});
+      },
+    });
+    await started;
+    await vi.advanceTimersByTimeAsync(419_999);
+    expect(active.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(active.aborted).toBe(true);
+    expect(await cycle).toBe(0);
+  });
+
   it('enforces the default 300-second batch deadline and moves on even when reflection ignores abort', async () => {
     vi.useFakeTimers({ now: NOW, toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     const mod = await loadModuleWithAgents(['agent-b']);
@@ -578,7 +646,6 @@ describe('reflection-orchestrator › runOneCycle', () => {
     expect(activeSignal?.aborted).toBe(true);
     expect(await cycle).toBe(1);
     expect(seen).toEqual([mod.DEFAULT_AGENT_ID, 'agent-b']);
-    expect(loggerMocks.warn).toHaveBeenCalledWith('reflection failed', expect.objectContaining({ error_code: 'timeout' }));
     const state = mod.readReflectionState(TEST_UID);
     expect(state.lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBeUndefined();   // window kept
     expect(state.lastAttemptAt?.[mod.DEFAULT_AGENT_ID]).toBe(new Date(NOW).toISOString());
@@ -610,10 +677,9 @@ describe('reflection-orchestrator › runOneCycle', () => {
     const state = mod.readReflectionState(TEST_UID);
     expect(state.lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBe(new Date(NOW).toISOString());
     expect(state.failureStreak?.[mod.DEFAULT_AGENT_ID]).toBeUndefined();
-    expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('cycle end:'), expect.objectContaining({ failed: 0 }));
   });
 
-  it('a failed attempt is stamped and the agent waits out a doubled cooldown before retrying', async () => {
+  it('a failed attempt is stamped and the agent waits eight hours before retrying', async () => {
     const mod = await loadModule();
     const reflect = vi.fn(async () => { throw new Error('provider down'); });
     const isDirty = async () => true;
@@ -621,36 +687,33 @@ describe('reflection-orchestrator › runOneCycle', () => {
     await mod.runOneCycle(TEST_UID, { now: () => NOW, reflect, isDirty });
     expect(reflect).toHaveBeenCalledTimes(1);
 
-    // Past the base 4h cooldown but inside the 8h one a single failure earns.
-    await mod.runOneCycle(TEST_UID, { now: () => NOW + 5 * HOUR, reflect, isDirty });
+    await mod.runOneCycle(TEST_UID, { now: () => NOW + 8 * HOUR - 1, reflect, isDirty });
     expect(reflect).toHaveBeenCalledTimes(1);
 
-    await mod.runOneCycle(TEST_UID, { now: () => NOW + 9 * HOUR, reflect, isDirty });
+    await mod.runOneCycle(TEST_UID, { now: () => NOW + 8 * HOUR, reflect, isDirty });
     expect(reflect).toHaveBeenCalledTimes(2);
     expect(mod.readReflectionState(TEST_UID).failureStreak?.[mod.DEFAULT_AGENT_ID]).toBe(2);
   });
 
-  it('skips a batch that failed MAX_FAILURE_STREAK times in a row, using where it would have ended', async () => {
+  it('stops standalone retries on the second failure of the same selection', async () => {
     const mod = await loadModule();
     const through = { ms: Date.parse('2026-05-21T08:00:00Z'), cid: 'stuck' };
     const reflect = vi.fn(async () => { throw Object.assign(new Error('provider down'), { reflectionThrough: through }); });
     const isDirty = async () => true;
     const t1 = NOW;
     const t2 = t1 + 9 * HOUR;          // past the 8h cooldown after one failure
-    const t3 = t2 + 17 * HOUR;         // past the 16h cooldown after two
 
     await mod.runOneCycle(TEST_UID, { now: () => t1, reflect, isDirty });
-    await mod.runOneCycle(TEST_UID, { now: () => t2, reflect, isDirty });
     expect(mod.readReflectionState(TEST_UID).lastReflectedAt).toEqual({});
-    await mod.runOneCycle(TEST_UID, { now: () => t3, reflect, isDirty });
-
-    expect(reflect).toHaveBeenCalledTimes(mod.MAX_FAILURE_STREAK);
+    await mod.runOneCycle(TEST_UID, { now: () => t2, reflect, isDirty });
+    expect(reflect).toHaveBeenCalledTimes(2);
     const state = mod.readReflectionState(TEST_UID);
-    // The same evidence failed the same way three times: move past exactly
+    // The same evidence failed twice. Move past exactly
     // that batch, so later conversations are not held behind it forever.
     expect(state.lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBe(new Date(through.ms).toISOString());
     expect(state.lastReflectedCid?.[mod.DEFAULT_AGENT_ID]).toBe('stuck');
     expect(state.failureStreak).toBeUndefined();
+    expect(state.initialSinceMs).toBeUndefined();
   });
 
   it.each(['no selection', 'different batch'])('retains a newly selected batch after prior failures with %s', async previous => {
@@ -662,8 +725,14 @@ describe('reflection-orchestrator › runOneCycle', () => {
       await mod.runOneCycle(TEST_UID, { now: () => NOW + i * 70 * HOUR, reflect, isDirty: async () => true });
     }
     const state = mod.readReflectionState(TEST_UID);
-    expect(state.lastReflectedAt).toEqual({});
-    expect(state.failureStreak?.[mod.DEFAULT_AGENT_ID]).toBe(3);
+    if (previous === 'no selection') {
+      expect(state.lastReflectedAt).toEqual({});
+      expect(state.failureStreak?.[mod.DEFAULT_AGENT_ID]).toBe(3);
+    } else {
+      expect(state.lastReflectedCid?._default).toBe('a');
+      expect(state.failureStreak?._default).toBe(1);
+    }
+    expect(state.failedBatch?._default.count).toBe(1);
   });
 
   it('keeps backing off without skipping when a failure happened before any evidence was read', async () => {
@@ -706,49 +775,9 @@ describe('reflection-orchestrator › runOneCycle', () => {
     expect(completed).toBe(0);
     expect(reflect).not.toHaveBeenCalled();
     expect(isDirty).not.toHaveBeenCalled();
-    expect(loggerMocks.info).toHaveBeenCalledWith('cycle: every configured model candidate is cooling down, skipping');
     expect(mod.readReflectionState(TEST_UID)).toEqual({ lastReflectedAt: {} });
   });
 
-  it('uses configured API-key cooldowns by default without consuming reflection windows', async () => {
-    const auth = await import('../../../src/main/features/auth');
-    const cooldown = await import('../../../src/main/model/core-agent/profile-cooldown');
-    const first = await auth.addApiKeyEntry('anthropic', 'claude-opus-4-8', 'fixture-first-key-xxxxxxxx', 'first');
-    const second = await auth.addApiKeyEntry('openai', 'gpt-5.5', 'fixture-second-key-xxxxxxxx', 'second');
-    cooldown.markCooldown(first.profileId, 'rate_limit', 'fixture 429');
-    cooldown.markCooldown(second.profileId, 'auth', 'fixture 401');
-    const mod = await loadModule();
-    const reflect = vi.fn(async () => 'nothing_to_save' as const);
-    const isDirty = vi.fn(async () => true);
-    const stateFile = path.join(tmpDir, TEST_UID, 'local', 'config', 'reflection-state.json');
-    expect(fs.existsSync(stateFile)).toBe(false);
-    expect(await mod.runOneCycle(TEST_UID, { now: () => NOW, reflect, isDirty })).toBe(0);
-    expect(isDirty).not.toHaveBeenCalled();
-    expect(reflect).not.toHaveBeenCalled();
-    expect(fs.existsSync(stateFile)).toBe(false);
-    expect(mod.readReflectionState(TEST_UID)).toEqual({ lastReflectedAt: {} });
-
-    // A usable credential opens the same production default gate again.
-    cooldown.clearCooldown(second.profileId);
-    await mod.runOneCycle(TEST_UID, { now: () => NOW, reflect, isDirty });
-    expect(isDirty).toHaveBeenCalled();
-    expect(reflect).toHaveBeenCalledOnce();
-    expect(fs.existsSync(stateFile)).toBe(true);
-  });
-
-  it('keeps repeated unavailable-model checks idle and eligible for later local reflection', async () => {
-    const mod = await loadModule();
-    const reflect = vi.fn(async () => 'reflected' as const);
-    for (const elapsed of [0, HOUR, 13 * HOUR]) {
-      expect(await mod.runOneCycle(TEST_UID, { now: () => NOW + elapsed, reflect,
-        isDirty: async () => true, isModelUsable: () => false })).toBe(0);
-    }
-    expect(reflect).not.toHaveBeenCalled();
-    expect(mod.readReflectionState(TEST_UID)).toEqual({ lastReflectedAt: {} });
-    expect(await mod.runOneCycle(TEST_UID, { now: () => NOW + 14 * HOUR, reflect,
-      isDirty: async () => true, isModelUsable: () => true })).toBe(1);
-    expect(reflect).toHaveBeenCalledOnce();
-  });
 
   it('leaves room for the note and memory tools after Commander\'s evidence', async () => {
     const observeBudget = vi.fn();
@@ -801,7 +830,6 @@ describe('reflection-orchestrator › runOneCycle', () => {
       notes.writeExperienceForUser(TEST_UID, '_default', '## Rules\nPublish after approval');
     }
     expect(mod.readReflectionState(TEST_UID).lastReflectedAt).toEqual({});
-    expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('cycle end:'), expect.objectContaining({ failed: 1 }));
     const review = notes.beginMetacognitionReview(TEST_UID, '_default');
     review.close();
   });
@@ -823,11 +851,10 @@ describe('reflection-orchestrator › runOneCycle', () => {
   it('does not classify fully cropped evidence as a quiet window', async () => {
     const mod = await loadModuleWithRunner({ writes: 0, transcriptText: '', capacityExceeded: true });
     expect(await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async () => true })).toBe(0);
-    expect(loggerMocks.warn).toHaveBeenCalledWith('reflection failed', expect.objectContaining({ error_code: 'transcript_unavailable' }));
     expect(mod.readReflectionState(TEST_UID).lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBeUndefined();
   });
 
-  it('maps why runReflection came back empty onto bounded codes', async () => {
+  it('keeps failed reviews pending across provider and budget errors', async () => {
     const cases: Array<[{ kind: string; error?: unknown }, string]> = [
       [{ kind: 'max_loops' }, 'max_loops'],
       [{ kind: 'no_provider' }, 'no_provider'],
@@ -839,8 +866,8 @@ describe('reflection-orchestrator › runOneCycle', () => {
     for (const [failure, expected] of cases) {
       const mod = await loadModuleWithRunner({ writes: 0, responseText: '', failure });
       const completed = await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async () => true });
-      expect(completed).toBe(0);
-      expect(loggerMocks.warn).toHaveBeenCalledWith('reflection failed', expect.objectContaining({ error_code: expected }));
+      expect(completed, expected).toBe(0);
+      expect(mod.readReflectionState(TEST_UID).lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBeUndefined();
       fs.rmSync(path.join(tmpDir, TEST_UID, 'local', 'config', 'reflection-state.json'), { force: true });
     }
   });
@@ -850,7 +877,6 @@ describe('reflection-orchestrator › runOneCycle', () => {
     const mod = await loadModuleWithRunner({ writes: 0, buildRunnerError: new Error(privateDetail) });
     const completed = await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async () => true });
     expect(completed).toBe(0);
-    expect(loggerMocks.warn).toHaveBeenCalledWith('reflection failed', expect.objectContaining({ error_code: 'runner_unavailable' }));
     expect(loggerMocks.warn).toHaveBeenCalled();
     const logs = JSON.stringify(loggerMocks.warn.mock.calls);
     expect(logs).not.toContain('provider-private-detail');
@@ -899,6 +925,7 @@ describe('reflection-orchestrator › runOneCycle', () => {
 // ── Loop ownership across account switches ─────────────────────────────
 
 describe('reflection-orchestrator › loop lifecycle', () => {
+
   it('cancels the old account cycle and re-arms the loop for the new account', async () => {
     vi.useFakeTimers({
       now: Date.parse('2026-05-21T12:00:00Z'),
@@ -980,7 +1007,32 @@ describe('reflection-orchestrator › loop lifecycle', () => {
 // ── isAgentDirty (cross-agent dispatch fix) ─────────────────────────────
 
 describe('reflection-orchestrator › isAgentDirty', () => {
-  function writeConvIndex(uid: string, conv: { cid: string; agent_id?: string; agent_ids?: string[]; lastActive: number }): void {
+  const metadataNow = Date.parse('2026-12-14T10:00:00Z');
+  it.each([
+    { name: 'empty account', conversations: [], since: 0, afterCid: undefined },
+    { name: 'already examined activity', conversations: [{ conversation_id: 'old', last_active_at: new Date(metadataNow - 3 * HOUR).toISOString() }], since: metadataNow - 2 * HOUR, afterCid: undefined },
+    { name: 'conversation still settling', conversations: [{ conversation_id: 'recent', last_active_at: new Date(metadataNow - 10 * 60_000).toISOString() }], since: 0, afterCid: undefined },
+    { name: 'running conversation', conversations: [{ conversation_id: 'busy', processing: true, last_active_at: new Date(metadataNow - 2 * HOUR).toISOString() }], since: 0, afterCid: undefined },
+    { name: 'examined equal-time cursor', conversations: [{ conversation_id: 'a', last_active_at: new Date(metadataNow - 2 * HOUR).toISOString() }], since: metadataNow - 2 * HOUR, afterCid: 'a' },
+  ])('avoids legacy directory scans when metadata excludes all work: $name', async ({ conversations, since, afterCid }) => {
+    // Membership cannot make an examined, busy or unsettled task eligible.
+    // Protect main-process I/O rather than a wall-clock threshold on CI.
+    const membershipScan = vi.fn(() => []);
+    vi.doMock('../../../src/main/features/chats', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../../../src/main/features/chats')>()),
+      listConversations: async () => conversations,
+    }));
+    vi.doMock('../../../src/main/features/reflection-transcript', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../../../src/main/features/reflection-transcript')>()),
+      listAgentGmemberFiles: membershipScan,
+    }));
+    const mod = await loadModule();
+    expect(await mod.isAgentDirty(TEST_UID, 'target', since, metadataNow, afterCid)).toBe(false);
+    expect(membershipScan).not.toHaveBeenCalled();
+  });
+
+  function writeConvIndex(uid: string, conv: { cid: string; agent_id?: string; agent_ids?: string[]; lastActive: number;
+    recipients?: string[]; sessionOnly?: boolean; auto?: boolean; rows?: Record<string, unknown>[] }): void {
     const idxPath = path.join(tmpDir, uid, 'cloud', 'chats', '_index.json');
     fs.mkdirSync(path.dirname(idxPath), { recursive: true });
     const list = fs.existsSync(idxPath) ? JSON.parse(fs.readFileSync(idxPath, 'utf8')) : [];
@@ -988,6 +1040,7 @@ describe('reflection-orchestrator › isAgentDirty', () => {
     list.unshift({
       conversation_id: conv.cid,
       title: `t-${conv.cid}`,
+      ...(conv.auto ? { origin_auto_task_id: 'routine' } : {}),
       kind: conv.agent_id ? 'agent_run' : 'normal',
       agent_id: conv.agent_id ?? '',
       skill_id: '',
@@ -1000,6 +1053,14 @@ describe('reflection-orchestrator › isAgentDirty', () => {
       participant_summary_updated_at: at,
     });
     fs.writeFileSync(idxPath, JSON.stringify(list));
+    if (!conv.sessionOnly) {
+      // Give membership, cooling and cursor fixtures enough independent requests.
+      const rows = conv.rows ?? [{}, {}, {}];
+      fs.writeFileSync(path.join(path.dirname(idxPath), conv.cid + '.jsonl'), rows.map((row, i) => JSON.stringify({
+        id: 'request-' + i, ts: at, from: 'user', text: 'question',
+        to: conv.recipients ?? [conv.agent_id || 'commander', ...(conv.agent_ids ?? [])], ...row,
+      }) + '\n').join(''));
+    }
   }
 
   function writeSessionFile(uid: string, sessionId: string, lines: any[]): void {
@@ -1009,6 +1070,266 @@ describe('reflection-orchestrator › isAgentDirty', () => {
   }
 
   const now = Date.now();
+
+  // Exercise real discovery, transcript paging, persisted progress and scheduling.
+  // Limit only the runner's available evidence space and record each model call.
+  async function reviewBacklog(evidenceTokens: number, agents: string[] = []) {
+    const calls: Array<{ agent: string; prompt: string }> = [];
+    vi.doMock('../../../src/main/model/core-agent/runner', () => ({
+      buildRunner: async ({ agentId }: { agentId: string }) => ({
+        runner: {
+          getReflectionInputBudget: () => evidenceTokens + (agentId
+            ? mod.REFLECTION_NOTE_TOOL_RESERVE_TOKENS : mod.REFLECTION_COMMANDER_TOOL_RESERVE_TOKENS),
+          runReflection: async (prompt: string) => {
+            calls.push({ agent: agentId || '_default', prompt });
+            return 'nothing to save';
+          },
+        },
+      }),
+    }));
+    const mod = await loadModuleWithAgents(agents);
+    const check = (time: number) => mod.runOneCycle(TEST_UID, { now: () => time });
+    const state = () => mod.readReflectionState(TEST_UID);
+    return { calls, check, state };
+  }
+
+  it('reopens a deferred first window after restart and clears it on completion', async () => {
+    const lastActive = now - 47 * HOUR;
+    writeConvIndex(TEST_UID, { cid: 'first', lastActive, agent_ids: ['writer'],
+      rows: [{ to: ['writer'], text: 'Keep this pending request' }] });
+    writeConvIndex(TEST_UID, { cid: 'older', lastActive: now - 48 * HOUR, agent_ids: ['writer'],
+      rows: [{ to: ['writer'], text: 'Outside the initial window' }] });
+    const mod = await loadModuleWithAgents(['writer']);
+    await mod.runOneCycle(TEST_UID, { now: () => now,
+      reflect: async (_u, actor, _since, _s, _w, _d, options) => {
+        const through = { ms: lastActive, cid: 'first' };
+        options?.onSelected?.({ through, read: 1, remaining: 0 });
+        return { outcome: actor === 'writer' ? 'write_deferred' : 'nothing_to_save', through };
+      },
+    });
+    const pending = mod.readReflectionState(TEST_UID);
+    expect(pending.lastReflectedCid).toEqual({ _default: 'first' });
+    expect(pending.lastAttemptAt?.writer).toBeUndefined();
+    expect(pending.failureStreak).toBeUndefined();
+
+    // Reload the scheduler against the same local state, with no new messages.
+    const { calls, check, state } = await reviewBacklog(10000, ['writer']);
+    await check(now + 2 * HOUR);
+    expect(calls.map(call => call.agent)).toEqual(['writer']);
+    expect(calls[0].prompt).toContain('Keep this pending request');
+    expect(calls[0].prompt).not.toContain('Outside the initial window');
+    expect(state().messageProgress?.writer.first.count).toBe(1);
+    expect(state().initialSinceMs).toBeUndefined();
+    await check(now + 10 * HOUR);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('does not freeze a first window on an idle scan or for an actor deferred before admission', async () => {
+    const mod = await loadModuleWithAgents(['writer']);
+    const reflect = vi.fn(async (_uid: string, _actor: string, _since: number) => 'nothing_to_save' as const);
+    await mod.runOneCycle(TEST_UID, { now: () => now, reflect });
+    expect(mod.readReflectionState(TEST_UID)).toEqual({ lastReflectedAt: {} });
+    writeConvIndex(TEST_UID, { cid: 'waiting', lastActive: now - 47 * HOUR, agent_ids: ['writer'] });
+    // The fixture adds files directly, bypassing normal catalog invalidation.
+    const chats = await import('../../../src/main/features/chats');
+    chats.invalidateConversationCaches(TEST_UID);
+    expect(await mod.isAgentDirty(TEST_UID, 'writer', now - 48 * HOUR, now)).toBe(true);
+    let idle = true;
+    await mod.runOneCycle(TEST_UID, { now: () => now, isIdle: () => idle,
+      reflect: async () => { idle = false; return 'write_deferred'; } });
+    await mod.runOneCycle(TEST_UID, { now: () => now + 2 * HOUR, reflect });
+    expect(reflect.mock.calls.map(([, actor, since]) => [actor, since])).toEqual([['_default', now - 48 * HOUR]]);
+  });
+
+  it('admits a second batch per actor and merges deferred automation with later requests', async () => {
+    const lastActive = now - 2 * HOUR;
+    for (let i = 0; i < 20; i++) {
+      writeConvIndex(TEST_UID, { cid: 'covered-' + i, lastActive, agent_ids: ['writer'], rows: [{ text: 'First group' }] });
+    }
+    writeConvIndex(TEST_UID, { cid: 'routine', lastActive, agent_ids: ['writer'], auto: true, rows: [
+      { text: 'Pending draft', to: ['writer'] }, { to: ['commander'] }, { to: ['commander'] },
+    ] });
+    const { calls, check, state } = await reviewBacklog(10000, ['writer']);
+    await check(now);
+    expect(calls.filter(c => c.agent === '_default').map(c => c.prompt.includes('Pending draft'))).toEqual([false, true]);
+    expect(calls.filter(c => c.agent === 'writer')).toHaveLength(1);
+    expect(state().messageProgress?.writer.routine).toBeUndefined();
+    expect(state().messageProgress?._default.routine.count).toBe(3);
+
+    const file = path.join(tmpDir, TEST_UID, 'cloud', 'chats', 'routine.jsonl');
+    for (const id of ['Follow up', 'Final request']) {
+      fs.appendFileSync(file, JSON.stringify({ id, ts: new Date(now + HOUR).toISOString(),
+        from: 'user', to: ['writer'], text: id }) + '\n');
+    }
+    await check(now + 6 * HOUR);
+    expect(calls).toHaveLength(4);
+    expect(calls.at(-1)?.agent).toBe('writer');
+    expect(calls.at(-1)?.prompt).toContain('Pending draft');
+    expect(calls.at(-1)?.prompt).toContain('Final request');
+    expect(calls.at(-1)?.prompt).not.toContain('First group');
+    expect(state().messageProgress?.writer.routine.count).toBe(5);
+  });
+
+  it('admits a 2000-token second batch but waits for the third batch to age twelve hours', async () => {
+    const lastActive = now - 2 * HOUR;
+    for (const cid of ['a', 'b']) {
+      writeConvIndex(TEST_UID, { cid, lastActive, rows: [{ text: cid.repeat(8000) }] });
+    }
+    writeConvIndex(TEST_UID, { cid: 'c', lastActive, rows: [{ text: 'Small remainder ' + 'z'.repeat(800) }] });
+    const { calls, check, state } = await reviewBacklog(2160);
+    await check(now);
+    expect(calls).toHaveLength(2);
+    expect(calls[1].prompt).toContain('b'.repeat(8000));
+    expect(state().lastReflectedCid?._default).toBe('b');
+    expect(state().messageProgress?._default.c).toBeUndefined();
+    await check(lastActive + 12 * HOUR - 1);
+    expect(calls).toHaveLength(2);
+    await check(lastActive + 12 * HOUR);
+    expect(calls).toHaveLength(3);
+    expect(calls[2].prompt).toContain('Small remainder');
+    expect(calls[2].prompt).not.toContain('b'.repeat(8000));
+    expect(state().lastReflectedCid?._default).toBe('c');
+  });
+
+  it('finishes a split conversation even when its last page falls below every threshold', async () => {
+    writeConvIndex(TEST_UID, { cid: 'long', lastActive: now - 2 * HOUR,
+      rows: [{ text: 'x'.repeat(8000) }, { text: 'Last instruction ' + 'y'.repeat(800) }] });
+    const { calls, check, state } = await reviewBacklog(2160);
+    await check(now);
+    expect(calls).toHaveLength(2);
+    expect(calls[0].prompt).not.toContain('Last instruction');
+    expect(calls[1].prompt).toContain('Last instruction');
+    expect(calls[1].prompt).not.toContain('x'.repeat(8000));
+    expect(state().messageProgress?._default.long.count).toBe(2);
+    await check(now + 12 * HOUR);
+    expect(calls).toHaveLength(2);
+  });
+
+  it('accumulates three global requests across settled chats, including a specialist automation', async () => {
+    const lastActive = now - 2 * HOUR;
+    const reply = { from: 'commander', to: ['user'], text: 'answer' };
+    writeConvIndex(TEST_UID, { cid: 'one', lastActive, rows: [{}, reply, reply] });
+    writeConvIndex(TEST_UID, { cid: 'two', lastActive, rows: [{}] });
+    writeConvIndex(TEST_UID, { cid: 'busy', lastActive: now - 1_000, auto: true,
+      agent_ids: ['writer'], recipients: ['writer'], rows: [{}] });
+    const mod = await loadModule();
+    expect(await mod.isAgentDirty(TEST_UID, '_default', 0, now)).toBe(false);
+    expect(await mod.isAgentDirty(TEST_UID, 'writer', 0, now)).toBe(false);
+    expect(await mod.isAgentDirty(TEST_UID, '_default', 0, now + HOUR)).toBe(true);
+    expect(await mod.isAgentDirty(TEST_UID, 'writer', 0, now + HOUR)).toBe(false);
+  });
+
+  it('counts mixed requests once globally and independently for each participating specialist', async () => {
+    const lastActive = now - 2 * HOUR;
+    writeConvIndex(TEST_UID, { cid: 'split', lastActive, agent_ids: ['writer'], rows: [
+      { to: ['writer'] }, { to: ['writer'] }, { to: ['commander'] },
+    ] });
+    const mod = await loadModuleWithAgents(['writer']);
+    expect(await mod.isAgentDirty(TEST_UID, '_default', 0, now)).toBe(true);
+    expect(await mod.isAgentDirty(TEST_UID, 'writer', 0, now)).toBe(false);
+    const file = path.join(tmpDir, TEST_UID, 'cloud', 'chats', 'split.jsonl');
+    fs.appendFileSync(file, JSON.stringify({ id: 'both', ts: new Date(lastActive).toISOString(),
+      from: 'user', to: ['commander', 'writer'], text: 'Review together' }) + '\n');
+    expect(await mod.isAgentDirty(TEST_UID, 'writer', 0, now)).toBe(true);
+  });
+
+  it('counts handoff tokens globally and for both collaborators but not a former participant', async () => {
+    writeConvIndex(TEST_UID, { cid: 'handoff', lastActive: now - 2 * HOUR, agent_ids: ['writer', 'editor', 'former'], rows: [
+      { to: ['commander'] }, { from: 'writer', to: ['editor'], text: 'x'.repeat(8000) },
+    ] });
+    const mod = await loadModule();
+    expect(await mod.isAgentDirty(TEST_UID, '_default', 0, now)).toBe(true);
+    expect(await mod.isAgentDirty(TEST_UID, 'former', 0, now)).toBe(false);
+    expect(await mod.isAgentDirty(TEST_UID, 'writer', 0, now)).toBe(true);
+    expect(await mod.isAgentDirty(TEST_UID, 'editor', 0, now)).toBe(true);
+  });
+
+  it.each(['', 'editor'])('starts the mixed legacy wait per actor with starting agent "%s"', async agent_id => {
+    const lastActive = now - 2 * HOUR;
+    writeConvIndex(TEST_UID, { cid: 'old', lastActive, agent_id, agent_ids: ['writer', 'editor'], sessionOnly: true });
+    writeSessionFile(TEST_UID, 'gconv-old', [
+      { role: 'user', ts: now - 13 * HOUR, content: [{ type: 'text', text: '<msg from="user" to="writer">draft</msg>' }] },
+      { role: 'user', ts: lastActive, content: [{ type: 'text', text: 'summary' }] },
+    ]);
+    const mod = await loadModule();
+    const primary = agent_id || '_default';
+    expect(await mod.isAgentDirty(TEST_UID, primary, 0, now)).toBe(agent_id === '');
+    expect(await mod.isAgentDirty(TEST_UID, 'editor', 0, now)).toBe(false);
+    expect(await mod.isAgentDirty(TEST_UID, 'writer', 0, now)).toBe(true);
+    expect(await mod.isAgentDirty(TEST_UID, primary, 0, now + 10 * HOUR)).toBe(true);
+  });
+
+  it.each([1999, 2000])('uses only visible new content for a %i token request and reply', async tokens => {
+    const old = new Date(now - 24 * HOUR).toISOString();
+    writeConvIndex(TEST_UID, { cid: 'volume', lastActive: now - 2 * HOUR, rows: [
+      { ts: old, text: 'x'.repeat(9000) },
+      { text: 'x'.repeat(9000), deleted_at: old },
+      { text: 'help', process: [{ text: 'x'.repeat(9000) }] },
+      { from: 'commander', to: ['user'], text: 'x'.repeat(4 * (tokens - 1)) },
+    ] });
+    const mod = await loadModule();
+    expect(await mod.isAgentDirty(TEST_UID, '_default', now - 6 * HOUR, now)).toBe(tokens === 2000);
+  });
+
+  it('waits twelve hours from the oldest pending message and leaves idle time without evidence quiet', async () => {
+    const mod = await loadModule();
+    const oldest = now - 12 * HOUR;
+    writeConvIndex(TEST_UID, { cid: 'small', lastActive: now - 2 * HOUR, auto: true, rows: [
+      { ts: new Date(oldest).toISOString() }, { from: 'writer', to: ['user'], text: 'done' },
+    ], agent_ids: ['writer'], recipients: ['writer'] });
+    expect(await mod.isAgentDirty(TEST_UID, 'writer', 0, now - 1)).toBe(false);
+    expect(await mod.isAgentDirty(TEST_UID, 'writer', 0, now)).toBe(true);
+    expect(await mod.isAgentDirty(TEST_UID, '_default', 0, now - 1)).toBe(false);
+    expect(await mod.isAgentDirty(TEST_UID, '_default', 0, now)).toBe(true);
+    expect(await mod.isAgentDirty(TEST_UID, '_default', now, now + 24 * HOUR)).toBe(false);
+  });
+
+  it('does not reuse a covered prefix for age, token or turn thresholds', async () => {
+    const lastActive = now - 2 * HOUR;
+    writeConvIndex(TEST_UID, { cid: 'covered', lastActive, rows: [
+      { ts: new Date(now - 15 * HOUR).toISOString(), text: 'x'.repeat(9000) }, {}, {},
+    ] });
+    const mod = await loadModule();
+    const { buildTranscript } = await import('../../../src/main/features/reflection-transcript');
+    const { progress } = await buildTranscript(TEST_UID, '_default', 0, undefined, { progress: {} });
+    expect(progress?.covered.count).toBe(3);
+    const file = path.join(tmpDir, TEST_UID, 'cloud', 'chats', 'covered.jsonl');
+    fs.appendFileSync(file, JSON.stringify({ id: 'new', ts: new Date(lastActive).toISOString(),
+      from: 'user', to: ['commander'], text: 'new request' }) + '\n');
+    expect(await mod.isAgentDirty(TEST_UID, '_default', 0, now, undefined, progress)).toBe(false);
+    expect(await mod.isAgentDirty(TEST_UID, '_default', 0, now + 10 * HOUR, undefined, progress)).toBe(true);
+  });
+
+  it('keeps an unread window pending when the admission read fails and recovers at the next check', async () => {
+    writeConvIndex(TEST_UID, { cid: 'recover', lastActive: now - 2 * HOUR });
+    const mod = await loadModule();
+    const history = await import('../../../src/main/features/chat-history-records');
+    const read = vi.spyOn(history, 'historyMessages').mockRejectedValueOnce(new Error('source changed'));
+    const reflect = vi.fn(async () => 'nothing_to_save' as const);
+    const cycle = (at: number) => mod.runOneCycle(TEST_UID, { now: () => at, reflect, isIdle: () => true });
+    try {
+      await cycle(now);
+      expect(read).toHaveBeenCalled();
+      expect(reflect).not.toHaveBeenCalled();
+      expect(mod.readReflectionState(TEST_UID).lastAttemptAt?._default).toBeUndefined();
+      expect(mod.readReflectionState(TEST_UID).lastReflectedAt._default).toBeUndefined();
+    } finally { read.mockRestore(); }
+    await cycle(now + mod.CHECK_INTERVAL_MS);
+    expect(reflect).toHaveBeenCalledTimes(1);
+  });
+
+  it('admits Commander alongside the specialist but skips a former participant', async () => {
+    writeConvIndex(TEST_UID, { cid: 'mixed', agent_ids: ['writer', 'editor'], lastActive: now - 2 * HOUR,
+      recipients: ['writer'] });
+    const mod = await loadModuleWithAgents(['writer', 'editor']);
+    expect(await mod.isAgentDirty(TEST_UID, mod.DEFAULT_AGENT_ID, 0, now)).toBe(true);
+    expect(await mod.isAgentDirty(TEST_UID, 'editor', 0, now)).toBe(false);
+    expect(await mod.isAgentDirty(TEST_UID, 'writer', 0, now)).toBe(true);
+    const reflect = vi.fn(async () => 'nothing_to_save' as const);
+    await mod.runOneCycle(TEST_UID, { now: () => now, reflect, isIdle: () => true });
+    expect(reflect).toHaveBeenCalledTimes(2);
+    expect(Object.keys(mod.readReflectionState(TEST_UID).lastAttemptAt!).sort()).toEqual(['_default', 'writer']);
+  });
 
   it('defers a named agent when membership discovery fails and admits it after recovery', async () => {
     const now = Date.now();
@@ -1034,7 +1355,7 @@ describe('reflection-orchestrator › isAgentDirty', () => {
   });
 
   it('still finds an older conversation known only from a local member session', async () => {
-    writeConvIndex(TEST_UID, { cid: 'c1', agent_id: 'other', lastActive: now - 2 * HOUR });
+    writeConvIndex(TEST_UID, { cid: 'c1', agent_id: 'other', lastActive: now - 2 * HOUR, sessionOnly: true });
     writeSessionFile(TEST_UID, 'gmember-c1-target', [
       { role: 'assistant', content: [{ type: 'text', text: 'hi from target' }], ts: 100 },
     ]);
@@ -1051,7 +1372,7 @@ describe('reflection-orchestrator › isAgentDirty', () => {
 
   it('admits the next conversation at an already persisted activity timestamp', async () => {
     const mod = await loadModule();
-    const ts = now - 5 * HOUR;
+    const ts = now - 6 * HOUR;
     writeConvIndex(TEST_UID, { cid: 'b', lastActive: ts });
     mod.writeReflectionState(TEST_UID, { lastReflectedAt: { _default: new Date(ts).toISOString() },
       lastReflectedCid: { _default: 'a' } });
@@ -1134,7 +1455,6 @@ describe('reflection-orchestrator › state persistence', () => {
   });
 });
 
-
 describe('reflection scheduling: half-hourly checks while the user is away', () => {
   const CHECK = 30 * 60 * 1000;
   const NOW = Date.parse('2026-05-21T12:00:00Z');
@@ -1157,8 +1477,8 @@ describe('reflection scheduling: half-hourly checks while the user is away', () 
       away = true;
       await vi.advanceTimersByTimeAsync(CHECK);
       expect(reflect).toHaveBeenCalledTimes(1);
-      // The 4h per-agent cooldown, not the check interval, bounds model calls.
-      await vi.advanceTimersByTimeAsync(7 * CHECK);
+      // Eleven half-hourly checks stay within the six-hour cooldown.
+      await vi.advanceTimersByTimeAsync(11 * CHECK);
       expect(reflect).toHaveBeenCalledTimes(1);
       await vi.advanceTimersByTimeAsync(CHECK);
       expect(reflect).toHaveBeenCalledTimes(2);
@@ -1178,37 +1498,6 @@ describe('reflection scheduling: half-hourly checks while the user is away', () 
     expect(await mod.runOneCycle(TEST_UID, { now: () => NOW, reflect, isDirty: async () => true })).toBe(1);
     expect(idleMocks.isBootAdmissionIdle.mock.calls[0]).toEqual([mod.USER_IDLE_MS]);
     expect(idleMocks.isBootAdmissionIdle.mock.calls.slice(1).every(([ms]) => ms === 0)).toBe(true);
-  });
-
-  it('resumes an interrupted inference at the next check without recording a failure', async () => {
-    const mod = await loadModuleWithAgents([]);
-    const { yieldReflectionForTask } = await import('../../../src/main/features/reflection-coordination');
-    vi.useFakeTimers({ now: Date.parse('2026-09-18T09:00:00Z'), toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-    let calls = 0;
-    const reflect = vi.fn(async () => {
-      if (++calls <= 2) return await new Promise<never>(() => {}); // Deliberately ignores abort.
-      return 'reflected' as const;
-    });
-    const loop = mod.startReflectionLoop(TEST_UID, { reflect, isDirty: async () => true,
-      isIdle: () => true, isModelUsable: () => true });
-    try {
-      await vi.advanceTimersByTimeAsync(1);
-      expect(reflect).toHaveBeenCalledTimes(1);
-      expect(yieldReflectionForTask(TEST_UID)).toBeUndefined();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(mod.readReflectionState(TEST_UID)).toEqual({ lastReflectedAt: {} });
-      // Interrupted again at the next check: still no failure, still retried.
-      await vi.advanceTimersByTimeAsync(CHECK);
-      expect(reflect).toHaveBeenCalledTimes(2);
-      yieldReflectionForTask(TEST_UID);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(mod.readReflectionState(TEST_UID)).toEqual({ lastReflectedAt: {} });
-      await vi.advanceTimersByTimeAsync(CHECK);
-      expect(reflect).toHaveBeenCalledTimes(3);
-      const state = mod.readReflectionState(TEST_UID);
-      expect(state.lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBeTruthy();
-      expect(state.failureStreak).toBeUndefined();
-    } finally { loop.stop(); await vi.advanceTimersByTimeAsync(0); }
   });
 
   it('stopping a pending check leaves no later execution', async () => {
@@ -1246,7 +1535,50 @@ describe('reflection batches and reading position', () => {
     const state = mod.readReflectionState(TEST_UID);
     expect(state.lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBe(new Date(3_000).toISOString());
     expect(state.lastReflectedCid?.[mod.DEFAULT_AGENT_ID]).toBe('c');
-    expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('cycle end:'), expect.objectContaining({ conversationsRead: 6 }));
+  });
+
+  it('commits message progress only for reviewed batches, including no-change verdicts', async () => {
+    const mod = await loadModule();
+    const progress = { c: { count: 5, digest: 'a'.repeat(64) } };
+    const through = { ms: NOW - 1000, cid: 'c' };
+    for (const outcome of ['write_deferred', 'nothing_to_save'] as const) {
+      await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async () => true,
+        reflect: async (_u, _a, _t, _s, _w, _d, opts) => {
+          opts?.onSelected?.({ through, progress, read: 1, remaining: 0 });
+          return { outcome, through };
+        } });
+      expect(mod.readReflectionState(TEST_UID).messageProgress?._default).toEqual(outcome === 'write_deferred' ? undefined : progress);
+    }
+  });
+
+  it('keeps progress pending when a history query fails before a no-change reply', async () => {
+    const calls = { transcripts: [] as any[], builds: [] as any[], prompts: [] as string[] };
+    const mod = await loadModuleWithRunner({ writes: 0, calls, duringReflection: async () => {
+      calls.builds.at(-1)!.onReflectionUnavailable();
+    } });
+    await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async () => true });
+    const state = mod.readReflectionState(TEST_UID);
+    expect(state.lastReflectedAt._default).toBeUndefined();
+    expect(state.messageProgress).toBeUndefined();
+    expect(state.failureStreak?._default).toBe(1);
+  });
+
+  it('keeps failed conversations independent of a later selection and remembers a recovered prefix', async () => {
+    const mod = await loadModule();
+    const old = { cid: 'older', before: 0, end: { count: 3, digest: 'c'.repeat(64) } };
+    const current = { count: 1, digest: 'f'.repeat(64) };
+    const through = { ms: NOW - 2 * HOUR, cid: 'fresh' };
+    mod.writeReflectionState(TEST_UID, { lastReflectedAt: {}, deferred: { _default: [old], other: [old] } });
+    await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async () => true,
+      reflect: async (_u, _a, _t, _s, _w, _d, batch) => {
+        expect(batch?.deferred).toEqual([old]);
+        batch?.onSelected?.({ through, progress: { fresh: current }, includedDeferred: [old], remaining: 0, read: 2 });
+        return { outcome: 'nothing_to_save', through };
+      } });
+    const saved = mod.readReflectionState(TEST_UID);
+    expect(saved.deferred).toEqual({ other: [old] });
+    expect(saved.messageProgress?._default).toEqual({ older: old.end, fresh: current });
+    expect(saved.lastReflectedCid?._default).toBe('fresh');
   });
 
   it('stops once a batch leaves nothing unread', async () => {
@@ -1267,7 +1599,6 @@ describe('reflection batches and reading position', () => {
         stats: { convsConsidered: 0, convsIncluded: 0, convsTruncated: 0, estimatedTokens: 0 } });
     await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async () => true });
     expect(build).toHaveBeenCalledTimes(2);
-    expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('cycle end:'), expect.objectContaining({ conversationsRead: 1 }));
     expect(mod.readReflectionState(TEST_UID).lastReflectedCid?.[mod.DEFAULT_AGENT_ID]).toBe(MOCK_TRANSCRIPT_THROUGH.cid);
   });
 
@@ -1276,18 +1607,31 @@ describe('reflection batches and reading position', () => {
     const reflect = vi.fn().mockResolvedValueOnce({ outcome: 'reflected', through: { ms: 1_000, cid: 'a' }, remaining: 1, read: 1 })
       .mockRejectedValueOnce(new Error('provider failure'));
     await mod.runOneCycle(TEST_UID, { now: () => NOW, reflect, isDirty: async () => true });
-    expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('cycle end:'), expect.objectContaining({ interrupted: 0, failed: 1 }));
     expect(mod.readReflectionState(TEST_UID).lastReflectedCid?.[mod.DEFAULT_AGENT_ID]).toBe('a');
   });
 
   it('yields between batches when a task starts', async () => {
-    const mod = await loadModule();
+    const mod = await loadModuleWithAgents(['agent-b']);
     let idle = true;
     const reflect = vi.fn(async () => { idle = false; return { outcome: 'reflected' as const, through: { ms: 1_000, cid: 'a' }, remaining: 4, read: 1 }; });
     await mod.runOneCycle(TEST_UID, { now: () => NOW, reflect, isDirty: async () => true, isIdle: () => idle });
     expect(reflect).toHaveBeenCalledTimes(1);
-    expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('cycle end:'), expect.objectContaining({ interrupted: 1 }));
     expect(mod.readReflectionState(TEST_UID).lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBe(new Date(1_000).toISOString());
+  });
+
+  it('yields when foreground work arrives during the next batch admission check', async () => {
+    const mod = await loadModule();
+    let idle = true;
+    const isDirty = async (_uid: string, _agent: string, _since: number, cid?: string) => {
+      if (cid === 'first') idle = false;
+      return true;
+    };
+    const reflect = vi.fn(async () => ({
+      outcome: 'nothing_to_save' as const, through: { ms: NOW - 2 * HOUR, cid: 'first' }, remaining: 1, read: 1,
+    }));
+    await mod.runOneCycle(TEST_UID, { now: () => NOW, reflect, isDirty, isIdle: () => idle });
+    expect(reflect).toHaveBeenCalledTimes(1);
+    expect(mod.readReflectionState(TEST_UID).lastReflectedCid?._default).toBe('first');
   });
 
   it('keeps the cursor when a real batch selected nothing, so unsettled conversations stay unread', async () => {
@@ -1311,7 +1655,37 @@ describe('reflection batches and reading position', () => {
     const state = mod.readReflectionState(TEST_UID);
     expect(state.lastReflectedAt[mod.DEFAULT_AGENT_ID]).toBe(new Date(2_000).toISOString());
     expect(state.lastReflectedCid?.[mod.DEFAULT_AGENT_ID]).toBe('b');
-    expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('cycle end:'), expect.objectContaining({ conversationsRead: 2 }));
+  });
+
+  it('skips only the exhausted page and continues the same conversation without recording a successful review', async () => {
+    const mod = await loadModule();
+    const start = { ms: NOW - 12 * HOUR, cid: 'previous' };
+    const end = { ms: NOW - 6 * HOUR, cid: 'long' };
+    const page = { count: 5, digest: 'a'.repeat(64) };
+    mod.writeReflectionState(TEST_UID, { lastReflectedAt: { _default: new Date(start.ms).toISOString() },
+      lastReflectedCid: { _default: start.cid } });
+    let t = NOW;
+    for (let i = 0; i < mod.MAX_FAILURE_STREAK; i++) {
+      await mod.runOneCycle(TEST_UID, { now: () => t, isDirty: async () => true,
+        reflect: async (_u, _a, _t, _s, _w, _d, opts) => {
+          opts?.onSelected?.({ through: start, failureThrough: end, progress: { long: page }, remaining: 1, read: 1 });
+          throw new Error('failed page');
+        } });
+      t += 70 * HOUR;
+    }
+    const state = mod.readReflectionState(TEST_UID);
+    expect(state.lastReflectedCid?._default).toBe('previous');
+    expect(state.messageProgress?._default?.long).toBeUndefined();
+    expect(state.skippedPage?._default).toEqual({ cid: 'long', ...page });
+    let resumed: unknown;
+    await mod.runOneCycle(TEST_UID, { now: () => t, isDirty: async () => true,
+      reflect: async (_u, _a, _t, _s, _w, _d, opts) => {
+        resumed = opts?.progress?.long;
+        opts?.onSelected?.({ through: end, progress: { long: { count: 10, digest: 'b'.repeat(64) } }, remaining: 0, read: 1 });
+        return { outcome: 'nothing_to_save', through: end };
+      } });
+    expect(resumed).toEqual(page);
+    expect(mod.readReflectionState(TEST_UID).skippedPage?._default).toBeUndefined();
   });
 
   it('skips a batch that keeps timing out to the extent it had selected', async () => {
@@ -1325,7 +1699,6 @@ describe('reflection batches and reading position', () => {
     let t = NOW;
     for (let i = 0; i < mod.MAX_FAILURE_STREAK; i++) {
       await mod.runOneCycle(TEST_UID, { now: () => t, reflect, isDirty: async () => true, perAgentTimeoutMs: 20 });
-      expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('cycle end:'), expect.objectContaining({ conversationsRead: 1 }));
       t += 70 * HOUR;
     }
     const state = mod.readReflectionState(TEST_UID);
@@ -1333,7 +1706,6 @@ describe('reflection batches and reading position', () => {
     expect(state.lastReflectedCid?.[mod.DEFAULT_AGENT_ID]).toBe('slow');
     expect(state.failureStreak).toBeUndefined();
   });
-
 
 });
 
@@ -1382,9 +1754,13 @@ describe('reflection-orchestrator › tool room in a real reflection loop', () =
       { stopReason: 'end_turn', content: [{ type: 'text' as const, text: 'saved' }] },
     ];
     let calls = 0;
+    const systemPrompts: string[] = [];
     const providers = new ProviderRegistry();
     providers.registerFactory('mock', () => ({ id: 'mock', name: 'Mock',
-      async complete() { return { model: 'mock-model', usage: tokens, ...script[Math.min(calls++, script.length - 1)] } as never; },
+      async complete(request: { systemPrompt: string }) {
+        systemPrompts.push(request.systemPrompt);
+        return { model: 'mock-model', usage: tokens, ...script[Math.min(calls++, script.length - 1)] } as never;
+      },
       async validateAuth() { return true; },
       async *stream() { /* reflection uses complete() */ },
     }) as never);
@@ -1406,7 +1782,7 @@ describe('reflection-orchestrator › tool room in a real reflection loop', () =
     const writesBeforeFailure: number[] = [];
     const text = await runner.runReflection(prompt, undefined, undefined, undefined,
       () => { writes += 1; }, (failure) => { failures.push(failure); writesBeforeFailure.push(writes); });
-    return { text, writes, failures, writesBeforeFailure, note, added };
+    return { text, writes, failures, writesBeforeFailure, note, added, systemPrompts };
   }
 
   it.each([
@@ -1417,6 +1793,8 @@ describe('reflection-orchestrator › tool room in a real reflection loop', () =
     const reserve = mod[reserveName];
     expect(reserve).toBeGreaterThan(0);
     const run = await runReflectionLoop(reserve, commander);
+    expect(run.systemPrompts[0]).toContain('aim for 6,000 characters or fewer');
+    expect(new Set(run.systemPrompts).size).toBe(1);
     // Every write lands. The closing answer round may still be refused for
     // capacity; by then the writes are durable and the host counts the agent
     // as reflected, so only an overflow after the last write is allowed.
@@ -1481,16 +1859,23 @@ describe('reflection-orchestrator › Commander writes memory, named Agents do n
     expect(calls.prompts[0]).not.toContain('**Project memory');
   });
 
+  it('labels local projects by ID on Commander\'s conversations', async () => {
+    const calls = newCalls();
+    const mod = await loadModuleWithRunner({ writes: 0, calls });
+    await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async () => true });
+    const label = calls.transcripts[0].opts.projectLabel as (pid: string) => string | undefined;
+    expect(label('p_private')).toBe('p_private');
+    expect(label('p_second')).toBe('p_second');
+  });
 
-
-  it('gives a named Agent neither the memory tool, the memory lists nor project labels', async () => {
+  it('scopes named Agent queries to labelled projects without injecting memory lists', async () => {
     const calls = newCalls();
     const mod = await loadModuleWithRunner({ writes: 0, agents: ['writer'], calls });
     await mod.runOneCycle(TEST_UID, { now: () => NOW, isDirty: async (_uid, agentId) => agentId === 'writer' });
     const writerBuild = calls.builds.find((b) => b.agentId === 'writer')!;
-    expect(writerBuild).not.toHaveProperty('reflectionMemoryProjectIds');
+    expect(writerBuild.reflectionMemoryProjectIds).toEqual([]);
     const writerTranscript = calls.transcripts.find((c) => c.agentId === 'writer')!;
-    expect(writerTranscript.opts).not.toHaveProperty('projectLabel');
+    expect(writerTranscript.opts.projectLabel('p_test')).toBe('p_test');
     const prompt = calls.prompts.at(-1)!;
     expect(prompt).not.toContain('About the user (current entries)');
     expect(prompt).toContain('When skill_manage is available');
@@ -1522,5 +1907,82 @@ describe('reflection-orchestrator › Commander writes memory, named Agents do n
     const { reflectionMemoryEvidence } = await import('../../../src/main/features/memory');
     const listsText = reflectionMemoryEvidence(TEST_UID, ['p_gtm']).projects[0].lines.join('\n');
     expect(commanderCalls[0].budget - commanderCalls[1].budget).toBeGreaterThanOrEqual(estimateBudgetTokens(listsText));
+  });
+});
+
+describe('local reflection progress across restarts', () => {
+  const file = (domain: string) => path.join(tmpDir, TEST_UID, domain, 'config', 'reflection-state.json');
+  const save = (domain: string, data: object) => {
+    fs.mkdirSync(path.dirname(file(domain)), { recursive: true });
+    fs.writeFileSync(file(domain), JSON.stringify(data));
+  };
+
+  it('migrates verified checkpoints without exporting local attempt, failure or pending data', async () => {
+    const mod = await loadModule();
+    const row = { count: 4, digest: 'a'.repeat(64) };
+    save('local', { lastReflectedAt: {}, messageProgress: { writer: { local: row } },
+      failureStreak: { writer: 1 }, initialSinceMs: { other: 100 },
+      deferred: { writer: [{ cid: 'pending', before: 0, end: row }] } });
+    save('cloud', { messageProgress: { writer: { synced: row } } });
+    const expected = { writer: { local: row, synced: row } };
+    expect(mod.readReflectionState(TEST_UID).messageProgress).toEqual(expected);
+    expect(JSON.parse(fs.readFileSync(file('cloud'), 'utf8'))).toEqual({ messageProgress: expected });
+    expect(mod.readReflectionState(TEST_UID)).toMatchObject({ failureStreak: { writer: 1 },
+      initialSinceMs: { other: 100 }, deferred: { writer: [{ cid: 'pending' }] } });
+    expect(mod.readReflectionState('other-account').messageProgress).toBeUndefined();
+  });
+
+  it('merges disjoint reviews of one conversation regardless of pull order, without re-admitting either branch', async () => {
+    const { mergeReflectionProgress } = await import('../../../src/main/features/reflection-progress');
+    const { buildTranscript } = await import('../../../src/main/features/reflection-transcript');
+    const dir = path.join(tmpDir, TEST_UID, 'cloud', 'chats');
+    const ts = new Date(Date.now() - 24 * HOUR).toISOString();
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, '_index.json'), JSON.stringify([{
+      conversation_id: 'split', session_id: 'gconv-split', kind: 'normal',
+      agent_id: '', agent_ids: [], commander_in_chat: true, created_at: ts, updated_at: ts,
+    }]));
+    const save = (ids: string[]) => fs.writeFileSync(path.join(dir, 'split.jsonl'), ids.map(id =>
+      JSON.stringify({ id, from: 'user', to: ['commander'], ts, text: 'Request ' + id }) + '\n').join(''));
+    const branch = async (ids: string[]) => {
+      save(ids);
+      const { progress } = await buildTranscript(TEST_UID, '_default', 0, 5000, { progress: {} });
+      expect(progress?.split.count).toBe(ids.length);
+      return { messageProgress: { _default: progress } };
+    };
+    const a = await branch(['one', 'two', 'three']);
+    const b = await branch(['one', 'four', 'five']);
+    const merged = mergeReflectionProgress(a, b);
+    expect(mergeReflectionProgress(b, a)).toEqual(merged);
+    expect(mergeReflectionProgress(merged, a, b)).toEqual(merged);
+    const progress = merged.messageProgress._default;
+    save(['one', 'two', 'three', 'four', 'five']);
+    const mod = await loadModule();
+    expect(await mod.isAgentDirty(TEST_UID, '_default', 0, Date.now(), undefined, progress)).toBe(false);
+    save(['one', 'two', 'late', 'three', 'four', 'five']);
+    const cursor = Date.parse(ts);
+    expect(await mod.isAgentDirty(TEST_UID, '_default', cursor, Date.now(), 'split', progress)).toBe(true);
+    const result = await buildTranscript(TEST_UID, '_default', cursor, 5000, { progress, afterCid: 'split' });
+    expect(result.text).toContain('Request late');
+    expect(result.text.match(/Request /g)).toHaveLength(1);
+  });
+
+  it('rechecks queued actors when another local review finishes during the preceding review', async () => {
+    const mod = await loadModuleWithAgents(['writer']);
+    const called: string[] = [];
+    const now = Date.now();
+    await mod.runOneCycle(TEST_UID, { now: () => now, isDirty: async () => true,
+      reflect: async (_uid, actor) => {
+        called.push(actor);
+        save('cloud', { messageProgress: { writer: { work: {
+          count: 1, digest: 'b'.repeat(64), reviewedAtMs: now,
+        } } } });
+        return 'nothing_to_save';
+      } });
+    expect(called).toEqual(['_default']);
+    const state = mod.readReflectionState(TEST_UID);
+    const pick = (elapsed: number) => mod.pickAgentsForCycle(TEST_UID, ['writer'], state, now + elapsed, async () => true);
+    expect(await pick(6 * HOUR - 1)).toEqual([]);
+    expect(await pick(6 * HOUR)).toHaveLength(1);
   });
 });

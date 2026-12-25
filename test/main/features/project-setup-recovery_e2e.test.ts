@@ -25,7 +25,9 @@ afterEach(async () => {
 });
 
 for (const api of ['openai-completions', 'openai-responses'] as const) {
-  for (const [kind, invalidTarget] of [['destination', 'existing-target'], ['empty', ''], ['null', null]] as const) {
+  // Only a destination naming an existing project may mean a move; blank, null
+  // and unmatched values are ignored on create (project-setup-tool.test.ts).
+  for (const [kind, invalidTarget] of [['existing destination', 'existing-target']] as const) {
     it(`preserves rejected create input and error before one durable correction (${api}/${kind})`, async () => {
       const chats = await import('../../../src/main/features/chats');
       const projects = await import('../../../src/main/features/projects');
@@ -33,6 +35,8 @@ for (const api of ['openai-completions', 'openai-responses'] as const) {
       const filing = await import('../../../src/main/features/conversation_filing');
       const { createProjectSetupTool } = await import('../../../src/main/features/project_setup_tool');
       const conv = await chats.createConversation(uid, { title: 'Project recovery' });
+      const existing = await projects.createProject(uid, invalidTarget);
+      if (!existing.ok) throw new Error('project fixture failed');
       const tool = createProjectSetupTool({ userId: uid, cid: conv.conversation_id });
       const wire: any[] = [];
       const observed: { input: unknown; result: any }[] = [];
@@ -52,7 +56,7 @@ for (const api of ['openai-completions', 'openai-responses'] as const) {
         const round = wire.length;
         expect(round).toBeLessThanOrEqual(3);
         if (round === 2) {
-          expect(await projects.listProjects(uid)).toEqual([]);
+          expect((await projects.listProjects(uid)).map(project => project.name)).toEqual([invalidTarget]);
           expect(await tasks.listTasks(uid, '')).toEqual([]);
           expect((await chats.getConversationMetadata(uid, conv.conversation_id))?.project_id).toBeFalsy();
           expect(filing.hasPendingConversationFiling(uid, conv.conversation_id)).toBe(false);
@@ -66,7 +70,7 @@ for (const api of ['openai-completions', 'openai-responses'] as const) {
           expect(text).not.toContain('existing-target');
         }
         if (round === 3) {
-          expect(await projects.listProjects(uid)).toHaveLength(1);
+          expect(await projects.listProjects(uid)).toHaveLength(2);
           expect(JSON.stringify(body)).toContain('todos_created');
         }
         const args = round === 1 ? bad : good;
@@ -108,7 +112,8 @@ for (const api of ['openai-completions', 'openai-responses'] as const) {
       expect(await tasks.listTasks(uid, '')).toEqual([]);
       await filing.drainConversationFiling(uid, conv.conversation_id);
       expect((await chats.getConversationMetadata(uid, conv.conversation_id))?.project_id).toBe(receipt.project_id);
-      expect((await projects.listProjects(uid)).map(project => project.project_id)).toEqual([receipt.project_id]);
+      expect((await projects.listProjects(uid)).map(project => project.project_id).sort())
+        .toEqual([existing.project.project_id, receipt.project_id].sort());
       const declared = wire[0].tools.map((entry: any) => entry.function ?? entry).find((entry: any) => entry.name === tool.name);
       // Unsupported strict-sampling metadata may be omitted. The contract is
       // that optional destination fields are not forced into nullable inputs.

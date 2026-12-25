@@ -37,9 +37,9 @@ const LONG_CLIP_ONLY_SCENE_SEC = 60;
 const MEDIA_LENGTH_TOLERANCE_SEC = 0.05;
 /** Footage repeated across a cut for less than this passes unnoticed. */
 const REPEATED_FOOTAGE_MIN_SEC = 0.5;
-// Old segments did not record their compositor. Some macOS software captures
-// held the preceding frame, so every reader must miss those old keys.
-const SCENE_KEY_VERSION = 2;
+// Earlier segments can contain a preceding frame from a macOS software or
+// Windows GPU capture. They did not record the compositor, so retire those keys.
+const SCENE_KEY_VERSION = 3;
 
 const IdSchema = z.string().trim().min(1).regex(
   /^[A-Za-z0-9][A-Za-z0-9_-]*$/,
@@ -106,7 +106,79 @@ export const VideoManifestV3Schema = z.object({
 }).strict();
 
 export type VideoManifestV3 = z.infer<typeof VideoManifestV3Schema>;
-export type VideoScene = VideoManifestV3['scenes'][number];
+// Editable scene notes stay with the stable scene id. They never enter the
+// page template or the renderer's cache key, and cannot authorize a purchase.
+const prose = z.string().max(1600);
+const frame = z.number().int().min(0).max(72000);
+const color = z.string().regex(/^#[0-9a-f]{6}$/i);
+const credits = z.number().finite().min(0).max(1e9);
+const anchor = z.object({
+  asset: IdSchema.optional(),
+  box: z.tuple([z.number(), z.number(), z.number(), z.number()]).optional(),
+}).strict();
+
+// Only creative context and the immutable document reference belong here. In particular,
+// this record cannot contain another sequence, a review decision or a service receipt.
+const StoryboardSchema = z.object({
+  number: z.number().int().positive().max(999999),
+  revision: z.string().regex(/^[0-9a-f]{64}$/),
+  title: prose, language: z.string().max(32), aspect: z.string().regex(/^[1-9]\d{0,4}:[1-9]\d{0,4}$/),
+  scope: z.enum(['single', 'sequence', 'shot-control', 'continuity']),
+  mode: z.enum(['quick', 'smart', 'director']), model: z.string().max(80),
+  look: IdSchema,
+  looks: z.array(z.object({
+    id: IdSchema, name: prose.optional(), light: prose, palette: z.array(color).min(2).max(5), still: IdSchema.optional(),
+  }).strict()).min(1).max(4),
+  subjects: z.array(z.object({
+    id: IdSchema, kind: z.enum(['product', 'character', 'place']), look: prose, asset: IdSchema.optional(),
+  }).strict()).max(100),
+  creative: z.object({
+    goal: prose, audience: prose, concept: prose, story: prose, art: prose, music: prose,
+    voice: prose, materials: prose, edit: prose, notes: prose,
+  }).strict().partial().optional(),
+  production: z.object({ video: z.enum(['off', 'auto', 'hybrid']), limit: credits.optional() }).strict().optional(),
+}).strict();
+
+const DesignSchema = z.object({
+  action: z.string().max(1600).optional(),
+  camera: prose.optional(),
+  subject: z.string().max(600).optional(),
+  need: z.enum(['motion', 'graphics', 'still', 'edit']).optional(),
+  carry: z.enum(['auto', 'first_frame', 'reference', 'none', 'motion']).optional(),
+  join: z.string().max(80).optional(),
+  purpose: prose.optional(), scene: prose.optional(), start: prose.optional(), end: prose.optional(),
+  subjects: z.array(IdSchema).max(12).optional(), prompt_override: prose.optional(),
+  sound: prose.optional(), bridge: prose.optional(), accept: prose.optional(),
+  feedback: prose.optional(), voice: prose.optional(), dialogue: z.boolean().optional(),
+  dialogue_line: prose.optional(), screen_summary: prose.optional(),
+  motion: z.enum(['still', 'left', 'right', 'in', 'out', 'up', 'down']).optional(),
+  focus: z.enum(['left', 'center', 'right']).optional(), still: IdSchema.optional(),
+  align: z.enum(['center', 'top', 'bottom']).optional(), anchor: anchor.optional(), end_anchor: anchor.optional(),
+  transition_frames: frame.optional(), cue_in: frame.optional(), cue_out: frame.optional(),
+  framing: z.object({
+    asset: IdSchema, frame, key: z.string().regex(/^[0-9a-f]{64}$/).optional(), scene: prose.optional(),
+  }).strict().optional(),
+  style: z.object({ name: prose.optional(), brief: prose, palette: z.array(color).length(3).optional() }).strict().optional(),
+  // The source timing itself lives only on the base clip. Generated takes are not supplied footage.
+  use_source: z.boolean().optional(),
+  redo: z.boolean().optional(), locked: z.boolean().optional(),
+  retries: z.number().int().min(0).max(2).optional(), limit: credits.optional(), estimate: credits.optional(),
+  pending: z.boolean().optional(),
+  scene3d: z.union([z.boolean(), z.record(z.string(), z.unknown())]).optional(),
+}).strict();
+const EditableSceneSchema = SceneSchema.extend({ design: DesignSchema.optional() });
+export const VideoManifestV4Schema = VideoManifestV3Schema.extend({
+  schema_version: z.literal(4),
+  storyboard: StoryboardSchema.optional(),
+  scenes: z.array(EditableSceneSchema),
+}).refine(m => new Set(m.scenes.map(s => s.id)).size === m.scenes.length, 'Duplicate scene ID');
+
+export type VideoScene = z.infer<typeof EditableSceneSchema>;
+export type EditableVideoManifest = Omit<VideoManifestV3, 'schema_version' | 'scenes'> & {
+  schema_version: 3 | 4;
+  storyboard?: z.infer<typeof StoryboardSchema>;
+  scenes: VideoScene[];
+};
 export type VideoClip = NonNullable<VideoScene['clips']>[number];
 
 // Ledger rows are also written by hand for files a model made itself, so an extra
@@ -178,15 +250,32 @@ function schemaIssues(error: z.ZodError): ContractIssue[] {
 }
 
 export function parseVideoManifest(raw: unknown): { manifest: VideoManifestV3 | null; issues: ContractIssue[] } {
+  if ((raw as { schema_version?: unknown } | null)?.schema_version === 4) {
+    const result = VideoManifestV4Schema.safeParse(raw);
+    if (!result.success) return { manifest: null, issues: schemaIssues(result.error) };
+    if (result.data.scenes.some(scene => scene.design?.pending)) {
+      return { manifest: null, issues: [{ code: 'SHOT_PENDING', severity: 'error',
+        message: 'Finish pending shots before rendering the timeline.' }] };
+    }
+    const { storyboard, ...cut } = result.data;
+    raw = { ...cut, schema_version: 3, scenes: cut.scenes.map(({ design, ...scene }) => scene) };
+  }
   const parsed = VideoManifestV3Schema.safeParse(raw);
   return parsed.success
     ? { manifest: parsed.data, issues: [] }
     : { manifest: null, issues: schemaIssues(parsed.error) };
 }
 
+export function editableManifest(raw: unknown): EditableVideoManifest | null {
+  if ((raw as { schema_version?: unknown } | null)?.schema_version === 4) {
+    return VideoManifestV4Schema.safeParse(raw).data ?? null;
+  }
+  return VideoManifestV3Schema.safeParse(raw).data ?? null;
+}
+
 /** One scene as a manifest holds it, or null. */
 export function parseVideoScene(raw: unknown): VideoScene | null {
-  const parsed = SceneSchema.safeParse(raw);
+  const parsed = EditableSceneSchema.safeParse(raw);
   return parsed.success ? parsed.data : null;
 }
 
@@ -231,7 +320,7 @@ function sceneNominalSec(scene: VideoScene): number {
  *  of the video was usually made for several scenes (2026-11-17: a tutorial's whole 19.7s
  *  voice-over went on its 3s first scene, and "lengthen the scene" did not help). A track
  *  plays from 0s, so it is offered only from the start and when no other scene is voiced. */
-function narrationOverrunRepair(manifest: VideoManifestV3, sceneIndex: number, sceneStartSec: number, measuredSec: number): string {
+function narrationOverrunRepair(manifest: EditableVideoManifest, sceneIndex: number, sceneStartSec: number, measuredSec: number): string {
   const scene = manifest.scenes[sceneIndex];
   const restSec = manifest.scenes.slice(sceneIndex).reduce((sum, later) => sum + sceneNominalSec(later), 0);
   if (measuredSec > restSec + MEDIA_LENGTH_TOLERANCE_SEC) return 'Lengthen the scene or shorten the line.';
@@ -249,7 +338,7 @@ function narrationOverrunRepair(manifest: VideoManifestV3, sceneIndex: number, s
  *  112, 168 … (2026-11-17: rounding each scene on its own put the sixth cut of a
  *  128 BPM montage more than a frame before its beat). A scene shorter than a
  *  frame still gets one; the next edge stays where its seconds put it. */
-export function deriveVideoTimeline(manifest: VideoManifestV3, fpsOverride?: number): DerivedTimeline {
+export function deriveVideoTimeline(manifest: EditableVideoManifest, fpsOverride?: number): DerivedTimeline {
   const fps = fpsOverride ?? manifest.canvas.fps;
   let cursor = 0;
   let sceneStartSec = 0;
@@ -308,7 +397,7 @@ export function deriveVideoTimeline(manifest: VideoManifestV3, fpsOverride?: num
 }
 
 export function validateVideoTimeline(input: {
-  manifest: VideoManifestV3;
+  manifest: EditableVideoManifest;
   assets: readonly VideoAssetRecord[];
   product: VideoProduct | null;
   /** Measured lengths by asset id, when the files have been probed. */
@@ -381,7 +470,10 @@ export function validateVideoTimeline(input: {
     if (scene.narration?.asset) {
       const voice = assetsById.get(scene.narration.asset);
       if (!voice) {
-        add('TIMELINE_ASSET_UNKNOWN', `Narration in scene "${scene.id}" uses asset "${scene.narration.asset}", which is not in assets.json.`, sceneExtra);
+        const hint = manifest.schema_version === 4
+          ? ' Save narration.text without narration.asset until the audio exists. Then set narration.asset to the returned asset_id.'
+          : '';
+        add('TIMELINE_ASSET_UNKNOWN', `Narration in scene "${scene.id}" uses asset "${scene.narration.asset}", which is not in assets.json.` + hint, sceneExtra);
       } else if (voice.kind !== 'audio') {
         add('TIMELINE_AUDIO_ASSET_NOT_AUDIO', `Narration in scene "${scene.id}" uses ${voice.kind} asset "${voice.id}".`, sceneExtra);
       }
@@ -576,7 +668,7 @@ function rewriteSceneSubtree(input: {
   return applyEdits(subtree, edits);
 }
 
-function defaultPage(manifest: VideoManifestV3): string {
+function defaultPage(manifest: EditableVideoManifest): string {
   const { width, height, language } = manifest.canvas;
   return `<!doctype html>
 <html lang="${escapeHtmlAttr(language || 'en')}">
@@ -591,7 +683,7 @@ function defaultPage(manifest: VideoManifestV3): string {
 `;
 }
 
-function hostStyle(manifest: VideoManifestV3): string {
+function hostStyle(manifest: EditableVideoManifest): string {
   const unit = Math.min(manifest.canvas.width, manifest.canvas.height);
   return `<style data-orkas-host>
 [data-orkas-hidden] { display: none !important; }
@@ -620,7 +712,7 @@ export type CompiledVideoPage = {
  */
 export function compileVideoPage(input: {
   html: string | null;
-  manifest: VideoManifestV3;
+  manifest: EditableVideoManifest;
   product: VideoProduct | null;
   /** File URL of the video directory, ending in a slash. */
   baseHref: string;
@@ -785,7 +877,9 @@ export const SILENT_SCENES_MIN_SEC = 3;
  *  no music or narration track under the video play as silence (2026-11-17: explainers made
  *  without a requested length voiced their first one or two scenes and went silent for the
  *  remaining 16-24 s). Checked before rendering, so the fix is a line per scene. */
-export function silentSceneIssues(manifest: VideoManifestV3, fps?: number): ContractIssue[] {
+export function silentSceneIssues(
+  manifest: EditableVideoManifest, fps?: number, assets: readonly VideoAssetRecord[] = [],
+): ContractIssue[] {
   if ((manifest.tracks ?? []).some((track) => track.kind === 'music' || track.kind === 'narration')) return [];
   const timeline = deriveVideoTimeline(manifest, fps);
   const clipSound = (scene: VideoScene) => (scene.clips ?? []).some((clip) => clip.audio === 'keep');
@@ -800,13 +894,19 @@ export function silentSceneIssues(manifest: VideoManifestV3, fps?: number): Cont
     const names = scripted.map((scene) => scene.id);
     const one = names.length === 1;
     const listed = one ? names[0] : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+    // The ledger proves a recording exists, but only the editor knows which line it belongs to.
+    const voices = assets.filter(asset => asset.kind === 'audio' && asset.origin === 'generated'
+      && typeof asset.request?.voice_ref === 'string' && asset.id.length <= 100).slice(-5);
+    const remedy = voices.length
+      ? `Check voice IDs in assets.json (${voices.map(asset => asset.id).join(', ')}). If one matches, set narration.asset to its ID or add a narration track for the whole cut, then save with video.import.`
+      : 'Voice each line with generate_speech, or put music under the video.';
     return [{
       code: 'TIMELINE_NARRATION_UNVOICED',
       severity: 'error',
       source: SOURCE,
       selector: `manifest.json#scenes.${scripted[0].index}`,
       sceneId: names[0],
-      message: `${one ? 'Scene' : 'Scenes'} ${listed} (${sec.toFixed(1)}s) ${one ? 'has' : 'have'} narration text but no voice, and nothing else plays under ${one ? 'it' : 'them'}, so the video would be silent. Voice each line with generate_speech, or put music under the video. If the user asked for no sound, put the lines on screen as text instead of narration. Then check again.`,
+      message: `${one ? 'Scene' : 'Scenes'} ${listed} (${sec.toFixed(1)}s) ${one ? 'has' : 'have'} narration text but no voice, and nothing else plays under ${one ? 'it' : 'them'}, so the video would be silent. ${remedy} If the user asked for no sound, put the lines on screen as text instead of narration. Then check again.`,
     }];
   }
   const issues: ContractIssue[] = [];
@@ -841,7 +941,7 @@ export function silentSceneIssues(manifest: VideoManifestV3, fps?: number): Cont
 
 /** A scene that places ledger pictures by file keeps them off the canvas, which reads a
  *  scene's pictures from its clips. Markup shared by every scene has no clip to move into. */
-export function pagePictureIssues(manifest: VideoManifestV3, refs: PagePictureRefs): ContractIssue[] {
+export function pagePictureIssues(manifest: EditableVideoManifest, refs: PagePictureRefs): ContractIssue[] {
   return manifest.scenes.flatMap((scene) => {
     const ids = refs.scenes[scene.id] ?? [];
     if (!ids.length) return [];
@@ -1202,6 +1302,8 @@ export type TimelineAudioTrack = {
   startSec: number;
   volume: number;
   loop?: boolean;
+  /** Repeats too when it runs under most of the video. */
+  bed?: boolean;
   inSec?: number;
   durSec?: number;
   fadeInSec?: number;
@@ -1214,7 +1316,7 @@ export type TimelineAudioTrack = {
 /** Every sound in the video, positioned from the derived timeline so a moved
  *  scene takes its narration and kept clip sound with it. */
 export function timelineAudioTracks(input: {
-  manifest: VideoManifestV3;
+  manifest: EditableVideoManifest;
   timeline: DerivedTimeline;
   resolve: (assetId: string) => string;
 }): TimelineAudioTrack[] {
@@ -1223,7 +1325,7 @@ export function timelineAudioTracks(input: {
     absPath: resolve(track.asset),
     startSec: 0,
     volume: track.volume,
-    ...(track.kind === 'music' ? { loop: true } : {}),
+    ...(track.kind === 'music' ? { loop: true } : track.kind === 'sfx' ? { bed: true } : {}),
     ...(track.fade_in ? { fadeInSec: track.fade_in } : {}),
     ...(track.fade_out ? { fadeOutSec: track.fade_out } : {}),
     ...(track.duck ? { duck: true } : {}),
@@ -1261,6 +1363,8 @@ export function buildVideoTimelineAdapterScript(absolutePage?: VideoManifestV3['
   const absolutePage = ${JSON.stringify(absolutePage ?? null)};
   const pageStartOf = (sceneId) => (absolutePage ? absolutePage.scene_starts[sceneId] : undefined);
   const timelines = () => window.__timelines || {};
+  // A scene drawn by code, such as a three.js canvas, draws its picture for a time here.
+  const sceneFrames = () => window.__sceneFrames || {};
   const sections = () => Array.from(document.querySelectorAll('[data-scene-id]'));
   function seekTimeline(id, t) {
     const tl = timelines()[id];
@@ -1325,6 +1429,7 @@ export function buildVideoTimelineAdapterScript(absolutePage?: VideoManifestV3['
   }
   window.__ORKAS_VIDEO__ = {
     timelineKeys: () => Object.keys(timelines()),
+    frameKeys: () => Object.keys(sceneFrames()),
     renderFrame: async (sceneId, t, clips, caption) => {
       const all = sections();
       const active = all.find((section) => section.getAttribute('data-scene-id') === sceneId);
@@ -1355,6 +1460,9 @@ export function buildVideoTimelineAdapterScript(absolutePage?: VideoManifestV3['
       } else {
         seekTimeline(sceneId, t);
         seekWebAnimations(t);
+        // After the seek, so it draws what the timeline set for this time.
+        const draw = sceneFrames()[sceneId];
+        if (typeof draw === 'function') await draw(t);
       }
       const captionEl = active.querySelector('[data-orkas-caption]');
       if (captionEl) captionEl.textContent = caption || '';

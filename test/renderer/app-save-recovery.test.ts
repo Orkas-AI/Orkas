@@ -4,6 +4,45 @@ import vm from 'node:vm';
 import {expect,it,vi} from 'vitest';
 
 const source=readFileSync(resolve(__dirname,'../../src/renderer/modules/app-save-recovery.js'),'utf8');
+
+it('presents manifest failures with an actionable error toast', () => {
+  const uiToast = vi.fn();
+  const context = { window: { OrkasAppSave: undefined as any }, uiToast };
+  const label = vi.fn((_key: string, fallback: string) => fallback);
+  vm.runInNewContext(source, context);
+  const { showValidationError } = context.window.OrkasAppSave;
+
+  expect(showValidationError({ ok: false, code: 'app_invalid_manifest', manifestField: 'data' }, label)).toBe(true);
+  expect(label).toHaveBeenLastCalledWith('apps.save_manifest_fix_field', expect.any(String), { field: 'data' });
+  expect(uiToast).toHaveBeenLastCalledWith(expect.stringContaining('data in orkas-app.json'), { variant: 'error' });
+
+  expect(showValidationError({ ok: false, code: 'app_invalid_manifest' }, label)).toBe(true);
+  expect(uiToast).toHaveBeenLastCalledWith('App not saved. Fix orkas-app.json and try again.', { variant: 'error' });
+
+  expect(showValidationError({ ok: false, code: 'app_edit_data_migration' }, label)).toBe(false);
+  expect(uiToast).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  ['app_edit_entry_missing', 'apps.save_entry_missing'],
+  ['app_edit_entry_mismatch', 'apps.save_entry_mismatch'],
+])('shows the localized %s reason without recovery prompts', async (code, key) => {
+  const response = { ok: false, code };
+  const invoke = vi.fn().mockResolvedValue(response);
+  const uiToast = vi.fn();
+  const context: any = { window: { orkas: { invoke } }, uiToast, uiConfirm: vi.fn(), uiConfirmDanger: vi.fn() };
+  vm.runInNewContext(source, context);
+  const { save, showValidationError } = context.window.OrkasAppSave;
+  const label = (messageKey: string) => messageKey;
+
+  const result = await save('savedApps.saveFromPath', { path: 'quote/index.html' }, label);
+  expect(showValidationError(result, label)).toBe(true);
+  expect(uiToast).toHaveBeenCalledExactlyOnceWith(key, { variant: 'error' });
+  expect(invoke).toHaveBeenCalledTimes(1);
+  expect(context.uiConfirm).not.toHaveBeenCalled();
+  expect(context.uiConfirmDanger).not.toHaveBeenCalled();
+});
+
 for(const artifact of [true,false]) {
   const channel=artifact?'conversations.artifacts.save':'savedApps.saveFromPath';
   const args=artifact?{cid:'task',artifactId:'artifact',mode:'auto'}:{path:'/workspace/app/index.html',cid:'task',mode:'auto'};

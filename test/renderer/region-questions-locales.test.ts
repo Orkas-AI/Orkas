@@ -78,7 +78,8 @@ it('renders an explicit image-capability failure and failed-item retry from the 
   const row = { dataset: {}, isConnected: true, querySelectorAll: () => [],
     querySelector: (selector: string) => selector === '.chat-bubble' ? bubble : null };
   const window: any = { orkas: { invoke: async () => ({ ok: true, canResume: false, batch: {
-    cancelled: false, items: [{ region: { id: 'region', page: 1, hasText: false }, status: 'failed', errorCode: 'unsupported_image' }],
+    cancelled: false, items: [{ region: { id: 'region', page: 1, hasText: false }, status: 'failed',
+      errorCode: 'unsupported_image', failedAttemptId: 'failed-attempt' }],
   } }) } };
   vm.runInNewContext(fs.readFileSync(path.join(root, 'modules/region-questions.js'), 'utf8'), {
     window, document: { createElement: makeNode }, currentCid: 'source',

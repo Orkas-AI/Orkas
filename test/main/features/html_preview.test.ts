@@ -906,6 +906,20 @@ describe('file viewer check', () => {
     return handler(new Request(chatMediaLocalUrl(absPath)));
   }
 
+  it('identifies the adjacent SDK manifest and the plain preview alternative', async () => {
+    const runtime = fakeRuntime();
+    fs.writeFileSync(path.join(root, 'orkas-app.json'), JSON.stringify({ sdkVersion: 1, capabilities: [] }));
+    for (const options of [
+      { steps: [{ action: 'click' as const, selector: 'button' }] },
+      { downloadCheck: { filename: 'demo.csv' } },
+    ]) {
+      await expect(renderResponsiveHtmlPreview(
+        path.join(root, 'index.html'), desktop, runtime.deps, { fileViewer: true, ...options },
+      )).rejects.toThrow(/E_BAD_INPUT:.*orkas-app.json.*omit.*steps.*download_check/i);
+    }
+    expect(runtime.registeredProtocolHandlers).toHaveLength(0);
+  });
+
   it('loads a plain page through chat-media under the file viewer sandbox and releases the handler', async () => {
     const runtime = fakeRuntime();
     const result = await renderResponsiveHtmlPreview(

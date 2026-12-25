@@ -1,8 +1,7 @@
 import { hasHistoryProcess, historyProcessEntries, historyRecordTextParts } from '../chat-history-records';
 
-export function* chatSearchTextParts(message: Parameters<typeof historyRecordTextParts>[0] & {
-}): Generator<string> {
-  yield* historyRecordTextParts(message, true);
+export function* chatSearchTextParts(message: Parameters<typeof historyRecordTextParts>[0], includeProcess = true): Generator<string> {
+  yield* historyRecordTextParts(message, includeProcess);
 }
 
 /** Preserve the first-token snippet without projecting the rest of a large

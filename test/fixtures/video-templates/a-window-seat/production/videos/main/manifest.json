@@ -1,0 +1,118 @@
+{
+  "schema_version": 4,
+  "id": "main",
+  "label": "A Window Seat",
+  "canvas": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30,
+    "language": "en-US"
+  },
+  "scenes": [
+    {
+      "id": "s01",
+      "clips": [
+        {
+          "id": "v-s01",
+          "asset": "shot-s01",
+          "in": 0,
+          "dur": 15
+        }
+      ],
+      "text": {
+        "screen": {
+          "value": "Just beyond the glass"
+        },
+        "payoff": {
+          "value": "A seat by the window"
+        },
+        "context": {
+          "value": "Sample"
+        }
+      },
+      "design": {
+        "action": "Pull back from the glass to reveal a bench under the window.",
+        "camera": "28mm eye level slow dolly out, straight verticals",
+        "need": "edit",
+        "carry": "none",
+        "purpose": "Reveal the window seat",
+        "scene": "Pull back from the glass to reveal a bench under the window.",
+        "start": "Reveal the window seat",
+        "end": "Pull back from the glass to reveal a bench under the window.",
+        "subjects": [
+          "main"
+        ],
+        "prompt_override": "15-second 9:16 shot. Begin close to the glass of a tall window with leafy branches moving outside. Dolly straight back at eye height on a 28 mm lens in one continuous move. Reveal the open shutters, deep sill and wooden bench below. Keep the verticals straight and detail in both panes under overcast light. Finish with the full seat in frame and a faint rustle of leaves. Keep titles and music separate. No spoken dialogue.",
+        "sound": "gentle branch rustle",
+        "accept": "Keep the entire seat visible in the final composition. Use one continuous move.",
+        "motion": "still",
+        "focus": "center",
+        "still": "frame-01",
+        "use_source": true,
+        "retries": 0
+      }
+    }
+  ],
+  "tracks": [
+    {
+      "kind": "sfx",
+      "asset": "ambient",
+      "volume": 1
+    },
+    {
+      "kind": "music",
+      "asset": "bed",
+      "volume": 1,
+      "fade_out": 0.1
+    }
+  ],
+  "captions": {
+    "enabled": false
+  },
+  "storyboard": {
+    "number": 2,
+    "revision": "66beb7e1d37318075420f6e8c348ff498a479ccfeafaea84c78e63d32b47bf7e",
+    "title": "A Window Seat",
+    "language": "en",
+    "aspect": "9:16",
+    "scope": "sequence",
+    "mode": "smart",
+    "model": "generic",
+    "look": "primary",
+    "looks": [
+      {
+        "id": "primary",
+        "name": "Room and daylight",
+        "light": "Overcast bounce, highlight detail held in both panes.",
+        "palette": [
+          "#163C3A",
+          "#D9EADC",
+          "#C8A26E"
+        ]
+      }
+    ],
+    "subjects": [
+      {
+        "id": "main",
+        "kind": "product",
+        "look": "Reference frames from A Window Seat. Keep the entire seat visible in the final composition. Use one continuous move.",
+        "asset": "frame-01"
+      }
+    ],
+    "creative": {
+      "goal": "Keep the entire seat visible in the final composition. Use one continuous move.",
+      "audience": "English-speaking viewers of The Corner Window",
+      "concept": "A Window Seat · Continuous take",
+      "story": "Pull back from the glass to reveal a bench under the window.",
+      "art": "Overcast bounce, highlight detail held in both panes. Use the framing and colors of the supplied stills.",
+      "music": "Forget Me Not / Kistol",
+      "voice": "No spoken dialogue.",
+      "materials": "Illustrative sample. Created in VideoStudio with MiniMax H3 Lite 768p footage. The example does not document a real event, product claim or endorsement. Keep the “Sample” disclosure on illustrative shots. Replace the sample material with verified footage and facts for a real publication.",
+      "edit": "Reveal the window seat",
+      "notes": "Keep the entire seat visible in the final composition. Use one continuous move."
+    },
+    "production": {
+      "video": "off"
+    }
+  }
+}

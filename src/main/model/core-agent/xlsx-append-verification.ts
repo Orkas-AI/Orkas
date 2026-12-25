@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
-import * as os from 'node:os';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { closeOfficeFile, OfficeCliError, runOfficeCli } from '../../features/office/office_engine';
 import { buildXlsxCellProps, serializeOfficeBatch } from './office-batch';
@@ -186,7 +186,7 @@ function numericFormula(cell: NativeCell): number | null {
 }
 
 async function probeCopy(bytes: Buffer, probe: AppendProbe, signal: AbortSignal | undefined, deadline: number): Promise<Verdict> {
-  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'orkas-office-append-'));
+  const cwd = await fs.mkdtemp(path.join(tmpdir(), 'orkas-office-append-'));
   const file = path.join(cwd, 'verify.xlsx');
   let opened = false;
   const batch = async (operations: ReadonlyArray<Record<string, unknown>>) => {

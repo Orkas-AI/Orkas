@@ -18,6 +18,88 @@ async function waitForOutputPublication(app: OrkasTestApp): Promise<void> {
   }, cid), { timeout: 20_000 }).toBe(true);
 }
 
+// The audit append is known up front, but its content depends on the
+// read-back check. A mismatched control total must leave both drafts hidden.
+for (const control of [17, 18]) {
+  test(`batch reads with tool loading, then checks both files against control total ${control}`, async ({ modelOrkas: app }) => {
+    const file = (name: string) => path.join(app.userWorkspaceRoot, name);
+    writeFileSync(file('control.txt'), String(control));
+    writeFileSync(file('audit.txt'), 'start\n');
+    writeFileSync(file('units.json'), '[9,3,5]');
+    const rounds: boolean[] = [];
+    app.setModelRequestScript((request, tools) => {
+      if (!tools.size) return { text: 'Unit totals' };
+      rounds.push(tools.has('append_file'));
+      const messages = request.messages as Array<{ role: string; tool_call_id?: string; content: string }>;
+      const result = (id: string) => messages.find(m => m.role === 'tool' && m.tool_call_id === id)?.content;
+      const check = result('check-units');
+      if (check) {
+        // The host may append file observations after the program's JSON line.
+        const lines = check.split('\n');
+        if (lines.includes('{"delivered":2}')) return { text: 'Both files passed.' };
+        if (lines.includes('{"delivered":0}')) return { text: 'Control mismatch. No files delivered.' };
+        return { text: 'Incomplete selection.' };
+      }
+      const batch = result('read-controls');
+      if (!batch) return { calls: [
+        { callId: 'read-controls', name: 'read_files', args: { raw_text: true, paths: [
+          { path: file('control.txt') }, { path: file('audit.txt'), include_revision: true },
+        ] } },
+        { callId: 'load-append', name: 'tool_load', args: { groups: ['workspace.write.output'] } },
+      ] };
+      const [target, audit] = JSON.parse(batch).files;
+      return { calls: [{ callId: 'check-units', name: 'run_program', args: { code: `
+        const read = async paths => {
+          const data = await tools.read_files({ paths: paths.map(path => ({ path })), raw_text: true });
+          const files = JSON.parse(data.content).files;
+          if (!data.ok || files.length !== paths.length || files.some(f => !f.ok)) throw Error('Incomplete read');
+          return files.map(f => f.content);
+        };
+        const [source] = await read([${JSON.stringify(file('units.json'))}]);
+        const values = JSON.parse(source);
+        const total = values.reduce((a, b) => a + b, 0);
+        const paths = [];
+        for (const [path, content] of [
+          [${JSON.stringify(file('summary.json'))}, JSON.stringify({ total })],
+          [${JSON.stringify(file('rows.csv'))}, 'units\\n' + values.join('\\n')],
+        ]) {
+          const written = await tools.write_file({ path, content });
+          if (!written.ok) throw Error(written.content);
+          paths.push(written.artifacts[0].path);
+        }
+        const [summary, rows] = await read(paths);
+        const checked = rows.split('\\n').slice(1).reduce((n, row) => n + Number(row), 0);
+        const valid = checked === JSON.parse(summary).total && checked === ${Number(target.content)};
+        const logged = await tools.append_file({ path: ${JSON.stringify(file('audit.txt'))},
+          base_revision: ${JSON.stringify(audit.revision)}, content: valid ? 'pass\\n' : 'mismatch\\n' });
+        if (!logged.ok) throw Error(logged.content);
+        const receipt = await tools.publish_outputs({ paths: valid ? paths : [] });
+        const selection = JSON.parse(receipt.content);
+        if (!receipt.ok || !selection.selection_complete) throw Error('Incomplete selection');
+        json({ delivered: selection.published });
+      ` } }] };
+    });
+    const page = app.page!;
+    await page.locator('#new-chat-input').fill('Summarize units.json in summary.json and rows.csv. Check both against control.txt and append the verdict to audit.txt. Deliver both reports only if the total matches.');
+    await page.locator('#new-chat-send-btn').click();
+    await expect(page.locator('#chat-history .chat-message.assistant [data-role="final"]')).toContainText(
+      control === 17 ? 'Both files passed.' : 'Control mismatch. No files delivered.', { timeout: 60000 });
+    await waitForOutputPublication(app);
+    expect(rounds).toEqual([false, true, true]);
+    const messages = app.modelRequests.at(-1)!.messages as Array<{ role: string; content: unknown }>;
+    const system = messages.filter(m => m.role === 'system' || m.role === 'developer');
+    const guidance = system.map(message => JSON.stringify(message.content)).join('\n');
+    expect(guidance).toMatch(/`read_files` batches before any lookup/i);
+    expect(guidance).toMatch(/`run_program`[^.]*compute, write and verify outputs/i);
+    expect(readFileSync(file('audit.txt'), 'utf8')).toBe(control === 17 ? 'start\npass\n' : 'start\nmismatch\n');
+    expect(JSON.parse(readFileSync(file('summary.json'), 'utf8'))).toEqual({ total: 17 });
+    expect(readFileSync(file('rows.csv'), 'utf8')).toBe('units\n9\n3\n5');
+    const outputs = page.locator('#chat-history .chat-msg-produced-item');
+    await expect(outputs).toHaveCount(control === 17 ? 2 : 0);
+    if (control === 17) await expect(outputs).toHaveText([/summary\.json/, /rows\.csv/]);
+  });
+}
+
 for (const coverage of ['complete', 'partial'] as const) {
   test(`the delivered JSON holds the program's exact results with ${coverage} source coverage`, async ({ modelOrkas: app }) => {
     const input = path.join(app.userWorkspaceRoot, 'orders.json');

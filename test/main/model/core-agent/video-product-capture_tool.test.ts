@@ -184,6 +184,7 @@ describe('product.capture input normalization', () => {
   });
 });
 
+
 describe('product.capture through the real tool', () => {
   it('captures a scoped local HTML entry while blocking sibling files, symlink escapes and non-web schemes', async () => {
     const entryDir = path.join(workspace, 'site');

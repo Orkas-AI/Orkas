@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { retryProcessToolEvidence } from '../../../src/main/features/group_chat/recovery-evidence';
 import {
   mapCoreAgentEvents,
   friendlyRetryReason,
@@ -52,7 +53,7 @@ type AgentRunEvent =
         totalTokens: number;
       };
     }
-  | { type: 'retry'; attempt: number; reason: string }
+  | { type: 'retry'; attempt: number; reason: string; resetDraft?: boolean }
   | {
       type: 'provider_fallback';
       reason: 'auth' | 'balance' | 'permission' | 'rate_limit' | 'unavailable' | 'server_model_fallback';
@@ -73,7 +74,8 @@ type AgentRunEvent =
         | 'history_summary_failed'
         | 'active_process_compaction_start'
         | 'active_process_compaction_done'
-        | 'active_process_compaction_failed';
+        | 'active_process_compaction_failed'
+        | 'overflow_recovery';
       data?: Record<string, unknown>;
     }
   | {
@@ -105,6 +107,24 @@ type AgentRunEvent =
 async function* toAsync<T>(items: T[]): AsyncIterable<T> {
   for (const it of items) yield it;
 }
+
+it('clears unstarted proposals from retry evidence while retaining an interrupted tool', async () => {
+  const out = await collect([
+    { type: 'tool_delta', id: 'running', name: 'save_record', inputDelta: '{}' },
+    { type: 'tool_delta', id: 'waiting', name: 'publish_record', inputDelta: '{}' },
+    { type: 'tool_start', id: 'running', name: 'save_record', input: {} },
+    { type: 'done', result: { text: '', meta: { error: { kind: 'timeout', message: 'timeout' } } } },
+  ]);
+  const ends = out.filter(e => e.event?.stream === 'tool' && e.event.data.phase === 'end');
+  expect(ends.map(e => e.event.data)).toEqual([
+    { phase: 'end', execution_state: 'skipped', id: 'waiting', name: 'publish_record' },
+  ]);
+  expect(out.at(-1)?.type).toBe('error');
+  expect(retryProcessToolEvidence([{
+    id: 'failed-reply', from: 'commander', to: ['user'], text: '', ts: '2026-12-24T00:00:00Z',
+    process: out.filter(e => e.event?.stream === 'tool').map(({ event }) => ({ event })),
+  }])).toMatchObject({ uncertainOperations: ['save_record'], completedOperations: [] });
+});
 
 async function collect(
   events: AgentRunEvent[],
@@ -149,6 +169,77 @@ it('keeps provider-call diagnostics internal', async () => {
     { type: 'delta', text: 'visible', phase: 'final_answer' },
     { type: 'final', text: 'visible' },
   ]);
+});
+
+describe('context-overflow failure attribution', () => {
+  it.each([
+    { recovered: false, visible: false, phase: 'provider_wait' },
+    { recovered: false, visible: true, phase: 'model_text' },
+    { recovered: true, visible: false, phase: 'provider_wait' },
+    { recovered: true, visible: true, phase: 'model_text' },
+  ])('reports the main-call stage after overflow (recovered=$recovered, visible=$visible)', async ({ recovered, visible, phase }) => {
+    const events: AgentRunEvent[] = [];
+    if (recovered) {
+      events.push({ type: 'context_status', phase: 'overflow_recovery', data: { result: 'retried', foldedGroups: 1 } });
+      events.push({ type: 'compaction', tokensBefore: 20000, tokensAfter: 15000 });
+    }
+    if (visible) events.push({ type: 'text_delta', text: 'Partial answer' });
+    events.push({ type: 'done', result: { text: '', meta: {
+      error: { kind: 'context_overflow', code: 'CONTEXT_OVERFLOW', message: 'Context window exceeded' },
+    } } });
+
+    const out = await collect(events);
+    const errors = out.filter(event => event.type === 'error');
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ failureKind: 'model', failureCode: 'context_overflow', failurePhase: phase });
+    expect(errors[0]).not.toHaveProperty('retryExhausted');
+    expect(out.some(event => event.type === 'final')).toBe(false);
+    expect(out.filter(event => event.type === 'delta').map(event => event.text).join(''))
+      .toBe(visible ? 'Partial answer' : '');
+    expect(out.filter(event => event.event?.stream === 'compaction')).toHaveLength(recovered ? 1 : 0);
+    expect(out.filter(event => event.event?.stream === 'context').map(event => event.event.data))
+      .toEqual(recovered ? [{ phase: 'overflow_recovery', result: 'retried', foldedGroups: 1 }] : []);
+  });
+
+  it('presents local recovery guidance for a structured HTTP context rejection without a provider body', async () => {
+    const out = await collect([{ type: 'done', result: { text: '', meta: {
+      provider: 'custom', error: {
+        kind: 'context_overflow', code: 'CONTEXT_OVERFLOW', statusCode: 400,
+        providerCode: 'exceed_context_size_error', message: 'fixture-provider-detail',
+      },
+    } } }]);
+    const failure = out.find(event => event.type === 'error');
+    expect(failure).toMatchObject({ failureCode: 'context_overflow', text: expect.stringContaining("model's context window") });
+    expect(failure).not.toHaveProperty('detail');
+    expect(failure).not.toHaveProperty('providerResponse');
+    expect(JSON.stringify(out)).not.toContain('fixture-provider-detail');
+  });
+
+  it('keeps a summary failure separate from the later main-call overflow', async () => {
+    const out = await collect([
+      { type: 'context_status', phase: 'active_process_compaction_start', data: { groups: 2 } },
+      { type: 'context_status', phase: 'active_process_compaction_failed', data: { failureKind: 'total_timeout' } },
+      { type: 'done', result: { text: '', meta: {
+        error: { kind: 'context_overflow', message: 'Context window exceeded' },
+      } } },
+    ]);
+    expect(out.filter(event => event.type === 'error')).toEqual([expect.objectContaining({
+      failureCode: 'context_overflow', failurePhase: 'provider_wait',
+    })]);
+    expect(out.filter(event => event.event?.stream === 'context').map(event => event.event.data)).toEqual([
+      { phase: 'active_process_compaction_start', groups: 2 },
+      { phase: 'active_process_compaction_failed', failureKind: 'total_timeout' },
+    ]);
+  });
+
+  it('preserves the distinct local capacity preflight rejection', async () => {
+    const out = await collect([{ type: 'done', result: { text: '', meta: {
+      error: { kind: 'context_overflow', code: 'CONTEXT_CAPACITY_INSUFFICIENT', message: 'Insufficient input capacity' },
+    } } }]);
+    expect(out).toEqual([expect.objectContaining({
+      type: 'error', failureCode: 'context_capacity_insufficient', failurePhase: 'preflight',
+    })]);
+  });
 });
 
 it.each(['', '\n \t'])('keeps an earlier tool-round preamble as commentary with terminal text %j', async terminalText => {
@@ -1788,7 +1879,7 @@ describe('event-mapper › tool_start / tool_end emit a single structured event'
     [422, 'provider_http_422'],
     [499, 'provider_http_499'],
     [399, 'provider_retries_exhausted'],
-    [500, 'provider_retries_exhausted'],
+    [500, 'provider_http_500'],
     [undefined, 'provider_retries_exhausted'],
   ])('keeps an HTTP %s visible through an exhausted candidate chain', async (statusCode, failureCode) => {
     const out = await collect([{
@@ -1883,8 +1974,7 @@ describe('event-mapper › tool_start / tool_end emit a single structured event'
       expect(out).toEqual([expect.objectContaining({
         type: 'error',
         failureKind: 'model',
-        // The existing terminal taxonomy reserves provider_http_* for 4xx.
-        failureCode: status < 500 ? `provider_http_${status}` : 'provider_error',
+        failureCode: `provider_http_${status}`,
       })]);
       expect(String(out[0].text || '')).toContain(`HTTP ${status}`);
       expect(String(out[0].text || '')).not.toContain('internal-route-fixture');
@@ -2551,6 +2641,22 @@ describe('rejected requests', () => {
       failureCode: 'provider_permission', detail: expect.stringContaining('Model access was denied') });
   });
 
+  it('uses private recovery guidance for an explicit upstream model activation error', async () => {
+    setCurrentLang('en');
+    const [out] = await collect([{
+      type: 'done', result: { text: '', meta: { provider: 'custom', error: {
+        kind: 'provider_error', statusCode: 404, code: 'PROVIDER_RETRIES_EXHAUSTED',
+        providerCode: 'ModelNotOpen', message: 'Private account test-account, request id test-request',
+      } } },
+    }]);
+    expect(out).toMatchObject({
+      type: 'error', failureCode: 'provider_permission',
+      text: 'This account cannot use the selected model. Check account access or switch models in Settings.',
+    });
+    expect(out).not.toHaveProperty('providerResponse');
+    expect(out).not.toHaveProperty('detail');
+  });
+
   it('bounds a long upstream explanation', async () => {
     setCurrentLang('en');
     const [out] = await rejected(`400 cannot read /Users/test/private/plan.md with api_key=sk-proj-local-agent-secret-123456789 ${'x'.repeat(600)}`);
@@ -2650,4 +2756,76 @@ it('attributes a terminal balance error to the configured candidate that actuall
     expect(out[0].text).toContain('DeepSeek');
     expect(out[0].text).not.toContain('OpenAI');
   } finally { setCurrentLang('en'); }
+});
+
+
+it.each([undefined, 'final_answer'] as const)('silently replaces only the failed call draft (%s)', async phase => {
+  const out = await collect([
+    { type: 'text_delta', text: 'Earlier answer.', phase: 'final_answer' },
+    { type: 'provider_call', durationMs: 1, outcome: 'completed', stopReason: 'end_turn', model: 'test' },
+    { type: 'text_delta', text: 'Broken draft', phase },
+    { type: 'provider_call', durationMs: 1, outcome: 'failed', model: 'test' },
+    { type: 'retry', attempt: 1, reason: 'fetch failed', resetDraft: true },
+    { type: 'text_delta', text: 'Recovered.', phase: 'final_answer' },
+    { type: 'done', result: { text: 'Earlier answer.Recovered.', meta: { error: null } } },
+  ], { streamUnphasedText: true });
+  expect(out.filter(e => e.type === 'draft-discard')).toEqual([{ type: 'draft-discard', text: 'Broken draft', keepChars: 'Earlier answer.'.length }]);
+  expect(out.filter(e => e.type === 'progress')).toEqual([]);
+  expect(out.filter(e => e.type === 'commentary-finalized')).toEqual([]);
+  expect(out.filter(e => e.type === 'final')).toEqual([{ type: 'final', text: 'Earlier answer.Recovered.' }]);
+});
+
+it('preserves explicit process text and separates the next attempt by a newline', async () => {
+  const out = await collect([
+    { type: 'text_delta', text: 'Checking sources.', phase: 'commentary' },
+    { type: 'provider_call', durationMs: 1, outcome: 'failed', model: 'test' },
+    { type: 'retry', attempt: 1, reason: 'fetch failed', resetDraft: true },
+    { type: 'text_delta', text: 'Checking results.', phase: 'commentary' },
+    { type: 'text_delta', text: 'Done.', phase: 'final_answer' },
+    { type: 'done', result: { text: 'Done.', meta: { error: null } } },
+  ]);
+  expect(out.filter(e => e.type === 'delta' && e.phase === 'commentary').map(e => e.text).join(''))
+    .toBe('Checking sources.\nChecking results.');
+  expect(out.some(e => e.type === 'progress' || e.type === 'draft-discard')).toBe(false);
+});
+
+
+it.each([500, 503, 504])('keeps HTTP %s separate from a dropped connection after visible output', async statusCode => {
+  setCurrentLang('en');
+  const events = await collect([
+    { type: 'text_delta', text: 'Working' },
+    { type: 'done', result: { text: 'Working', meta: { provider: 'custom', error: {
+      kind: 'provider_error', code: 'PROVIDER_NETWORK_EXHAUSTED', statusCode,
+      message: 'transient network wrapper with private diagnostics',
+    } } } },
+  ], { outcomeProviderId: () => 'custom', outcomeModelLabel: () => 'My model' });
+  const failure = events.find(event => event.type === 'error');
+  expect(failure).toMatchObject({
+    type: 'error', providerResponse: true, failurePhase: 'model_text', retryExhausted: true,
+    failureCode: `provider_http_${statusCode}`,
+    text: `My model · HTTP ${statusCode} The service is temporarily unavailable. Try again later or switch models.`,
+  });
+});
+
+it('ends only abandoned tool preparation rows without fabricating execution receipts', async () => {
+  const out = await collect([
+    { type: 'tool_start', id: 'saved', name: 'save_record', input: {} },
+    { type: 'tool_end', id: 'saved', name: 'save_record', result: 'saved-once' },
+    { type: 'provider_call', outcome: 'completed', durationMs: 1, model: 'test', stopReason: 'tool_use' },
+    { type: 'tool_delta', id: 'running', name: 'save_record', inputDelta: '{' },
+    { type: 'tool_start', id: 'running', name: 'save_record', input: {} },
+    { type: 'tool_delta', id: 'unfinished', name: 'save_record', inputDelta: '{' },
+    { type: 'provider_call', outcome: 'failed', durationMs: 1, model: 'test' },
+    { type: 'retry', attempt: 1, reason: 'fetch failed', resetDraft: true },
+    { type: 'text_delta', text: 'Recovered.', phase: 'final_answer' },
+    { type: 'done', result: { text: 'Recovered.', meta: { error: null } } },
+  ]);
+  const tools = out.filter(e => e.type === 'event' && e.event?.stream === 'tool').map(e => e.event.data);
+  expect(tools.filter(e => e.id === 'saved' && e.phase === 'end')).toMatchObject([
+    { execution_state: 'completed', result_preview: 'saved-once' },
+  ]);
+  expect(tools.filter(e => e.id === 'unfinished' && e.phase === 'end')).toEqual([
+    { phase: 'end', execution_state: 'skipped', id: 'unfinished', name: 'save_record' },
+  ]);
+  expect(tools.filter(e => e.id === 'running' && e.phase === 'end')).toEqual([]);
 });

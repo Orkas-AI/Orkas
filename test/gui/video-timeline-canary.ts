@@ -193,9 +193,115 @@ async function fileBytes(file: string): Promise<Buffer> {
   return fs.readFile(file);
 }
 
-type Case = { name: string; run: () => Promise<string[]> };
+/** A red unit square as a binary glTF, unlit so its colour reaches the frame as written. */
+function unlitSquareGlb(): Buffer {
+  const positions = Buffer.from(new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]).buffer);
+  const indices = Buffer.from(new Uint16Array([0, 1, 2, 0, 2, 3]).buffer);
+  const bin = Buffer.concat([positions, indices]);
+  const json = Buffer.from(JSON.stringify({
+    asset: { version: '2.0' },
+    extensionsUsed: ['KHR_materials_unlit'],
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [{ mesh: 0 }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1, material: 0 }] }],
+    materials: [{ pbrMetallicRoughness: { baseColorFactor: [1, 0, 0, 1] }, extensions: { KHR_materials_unlit: {} } }],
+    buffers: [{ byteLength: bin.length }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: positions.length },
+      { buffer: 0, byteOffset: positions.length, byteLength: indices.length },
+    ],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 4, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] },
+      { bufferView: 1, componentType: 5123, count: 6, type: 'SCALAR' },
+    ],
+  }));
+  const pad = (bytes: Buffer, fill: number) => Buffer.concat([bytes, Buffer.alloc((4 - (bytes.length % 4)) % 4, fill)]);
+  const chunk = (bytes: Buffer, type: number) => {
+    const head = Buffer.alloc(8);
+    head.writeUInt32LE(bytes.length, 0);
+    head.writeUInt32LE(type, 4);
+    return Buffer.concat([head, bytes]);
+  };
+  const body = Buffer.concat([chunk(pad(json, 0x20), 0x4e4f534a), chunk(pad(bin, 0), 0x004e4942)]);
+  const header = Buffer.alloc(12);
+  header.writeUInt32LE(0x46546c67, 0);
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(12 + body.length, 8);
+  return Buffer.concat([header, body]);
+}
+
+/** A page whose scenes are drawn by three.js: each frame shows its scene-local frame
+ *  number (plus `offset`) in the same blocks the footage fixtures carry, over a red
+ *  square loaded from a .glb. The frame function waits on the model and a macrotask
+ *  before drawing, so a renderer that does not wait for it captures the wrong frame. */
+function threePage(scenes: Array<{ id: string; offset: number }>, frameKey = (id: string) => id): string {
+  const blockWidth = Math.floor(WIDTH / BLOCKS);
+  const blockHeight = Math.floor(HEIGHT / 8);
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<script type="importmap">{"imports":{"three":"./assets/vendor/three/three.module.min.js","three/addons/":"./assets/vendor/three/addons/"}}</script>
+<style>
+html, body { width: ${WIDTH}px; height: ${HEIGHT}px; margin: 0; overflow: hidden; background: #123; }
+main { position: relative; width: 100%; height: 100%; overflow: hidden; }
+section { position: absolute; inset: 0; }
+canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<main data-composition-id="main">
+${scenes.map((scene) => `<section data-scene-id="${scene.id}"><canvas></canvas></section>`).join('\n')}
+</main>
+<script>window.__timelines = {}; window.__sceneFrames = {};</script>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+const model = new GLTFLoader().loadAsync('./assets/models/square.glb');
+${scenes.map((scene) => `
+// ORKAS-SCENE-MOTION-BEGIN:${scene.id}
+{
+  const canvas = document.querySelector('[data-scene-id="${scene.id}"] canvas');
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: false });
+  renderer.setPixelRatio(1);
+  renderer.setSize(${WIDTH}, ${HEIGHT}, false);
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x404040);
+  const camera = new THREE.OrthographicCamera(0, ${WIDTH}, ${HEIGHT}, 0, -10, 10);
+  camera.position.z = 5;
+  const blocks = Array.from({ length: ${BLOCKS} }, (_, bit) => {
+    const block = new THREE.Mesh(new THREE.PlaneGeometry(${blockWidth}, ${blockHeight}), new THREE.MeshBasicMaterial());
+    block.position.set((bit + 0.5) * ${blockWidth}, ${HEIGHT} - ${blockHeight} / 2, 0);
+    scene.add(block);
+    return block;
+  });
+  // An object has one parent, so each scene places its own copy of the shared model.
+  const placed = model.then((gltf) => {
+    const square = gltf.scene.clone();
+    square.scale.set(200, 200, 1);
+    square.position.set(40, 40, 0);
+    scene.add(square);
+  });
+  window.__sceneFrames[${JSON.stringify(frameKey(scene.id))}] = async (t) => {
+    const index = Math.round(t * ${FPS}) + ${scene.offset};
+    blocks.forEach((block, bit) => block.material.color.setHex((index >> bit) & 1 ? 0xffffff : 0x000000));
+    await placed;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    renderer.render(scene, camera);
+  };
+}
+// ORKAS-SCENE-MOTION-END:${scene.id}`).join('\n')}
+</script>
+</body>
+</html>`;
+}
+
+/** `gpu` cases need WebGL, so they run only in the pass that keeps hardware acceleration on. */
+type Case = { name: string; gpu?: boolean; requiresDisabledWebgl?: boolean; run: () => Promise<string[]> };
 
 class NoWindow extends Error {}
+class NoWebGl extends Error {}
 
 function assertWindow(result: Result): void {
   const text = `${result.errorCode || ''} ${result.message || ''}`;
@@ -1067,6 +1173,112 @@ ${shades.map((_shade, index) => `<section data-scene-id="s${index}"><img data-cl
       },
     },
     {
+      name: 'hardware composition keeps the source frame under a text overlay on moving footage',
+      gpu: true,
+      run: async () => {
+        // Repeatedly repaint a full 720p picture. A text edit under load sometimes
+        // captured the prior frame even though the exported frame count was right.
+        const width = 1280, height = 720, frames = 90;
+        const source = path.join(root, 'numbered-motion.mp4');
+        const made = await run(ffmpeg, ['-y', '-hide_banner', '-loglevel', 'error', '-i', clipFile,
+          '-f', 'lavfi', '-i', `testsrc2=s=${width}x630:r=${FPS}:d=3`,
+          '-filter_complex', '[0:v]crop=iw:ih/8:0:0,scale=1280:90:flags=neighbor,setsar=1[bits];[bits][1:v]vstack=shortest=1[out]',
+          '-map', '[out]', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'veryfast', source]);
+        if (made.code !== 0) return [`fixture encode failed: ${made.stderr.slice(-300)}`];
+        const expected = range(0, frames);
+        const inputErrors = diff(await decodeFrameNumbers(source, width, height), expected);
+        if (inputErrors.length) return inputErrors.map(error => `fixture: ${error}`);
+        const p = await project(root, 'overlay-motion', [{ ...clipAssets[0], path: source }]);
+        await p.writePage(page('<section data-scene-id="turn"><h1 data-slot="title"></h1></section>', '',
+          `<style>html,body{width:${width}px!important;height:${height}px!important}</style>`));
+        await p.writeManifest(manifest([{ id: 'turn', text: { title: { value: 'Take off' } },
+          clips: [{ id: 'moving', asset: 'clip', in: 0, dur: frames / FPS }] }], { canvas: { width, height, fps: FPS } }));
+        const result = await timelineApi.renderVideoTimeline(p.renderOptions());
+        assertWindow(result);
+        if (!result.ok) return [`render failed: ${result.errorCode} ${result.message}`];
+        return diff(await decodeFrameNumbers(p.out, width, height), expected);
+      },
+    },
+    {
+      name: 'a three.js scene draws every frame from its own scene time, with the bundled kit and a model it loads',
+      gpu: true,
+      run: async () => {
+        const p = await project(root, 'three', []);
+        await fs.mkdir(path.join(p.video, 'assets', 'models'), { recursive: true });
+        await fs.writeFile(path.join(p.video, 'assets', 'models', 'square.glb'), unlitSquareGlb());
+        await p.writePage(threePage([{ id: 'a', offset: 0 }, { id: 'b', offset: 100 }]));
+        await p.writeManifest(manifest([{ id: 'a', duration: 1 }, { id: 'b', duration: 1 }]));
+        const result = await timelineApi.renderVideoTimeline(p.renderOptions());
+        assertWindow(result);
+        if (result.errorCode === 'E_WEBGL_UNAVAILABLE') throw new NoWebGl(String(result.message));
+        if (!result.ok) return [`render failed: ${result.errorCode} ${result.message}`];
+        const failures = diff(await decodeFrameNumbers(p.out), [...range(0, FPS), ...range(100, FPS)]);
+        if (!await fs.stat(path.join(p.video, 'assets', 'vendor', 'three', 'orkas-vendor.json')).then(() => true, () => false)) {
+          failures.push('the video folder did not get the three.js kit');
+        }
+        // The frame preview goes through the same frame function, in any order.
+        const sheet = await timelineApi.sheetVideoTimeline({
+          productionDirAbs: p.production,
+          videoDirAbs: p.video,
+          allowedRoots: [root],
+          segmentCacheDirAbs: p.cache,
+          outputDirAbs: path.join(p.production, 'sheet'),
+          times: [1.5, 0.5],
+        });
+        assertWindow(sheet);
+        if (!sheet.ok) return [...failures, `sheet failed: ${sheet.errorCode} ${sheet.message}`];
+        const samples = sheet.samples as Array<{ path: string }>;
+        const shown = await Promise.all(samples.map(async (sample) => readNumberFromPng(await fileBytes(sample.path))));
+        if (shown.join(',') !== '115,15') failures.push(`previews show ${shown.join(',')}, expected 115,15`);
+        const image = nativeImage.createFromBuffer(await fileBytes(samples[1].path));
+        const size = image.getSize();
+        const at = (Math.floor((HEIGHT - 140) * size.height / HEIGHT) * size.width + Math.floor(140 * size.width / WIDTH)) * 4;
+        const [blue, green, red] = image.toBitmap().subarray(at, at + 3);
+        if (!(red > 200 && green < 60 && blue < 60)) failures.push(`the loaded model is not drawn: pixel is rgb(${red},${green},${blue})`);
+        return failures;
+      },
+    },
+    {
+      name: 'a scene frame function under another name is refused, with the fix named',
+      gpu: true,
+      run: async () => {
+        const p = await project(root, 'three-stray', []);
+        await fs.mkdir(path.join(p.video, 'assets', 'models'), { recursive: true });
+        await fs.writeFile(path.join(p.video, 'assets', 'models', 'square.glb'), unlitSquareGlb());
+        await p.writePage(threePage([{ id: 'a', offset: 0 }], () => 'main'));
+        await p.writeManifest(manifest([{ id: 'a', duration: 1 }]));
+        const result = await timelineApi.renderVideoTimeline(p.renderOptions());
+        assertWindow(result);
+        const failures = result.errorCode === 'E_PAGE_TIMELINE_NOT_PER_SCENE' && /__sceneFrames has "main"/.test(String(result.message))
+          ? []
+          : [`expected E_PAGE_TIMELINE_NOT_PER_SCENE naming __sceneFrames, got ${result.errorCode}: ${result.message}`];
+        if (await fs.stat(p.out).then(() => true, () => false)) failures.push('a refused page published a file');
+        return failures;
+      },
+    },
+    {
+      name: 'without WebGL a three.js page is refused before a frame is captured, with the way out named',
+      requiresDisabledWebgl: true,
+      run: async () => {
+        const p = await project(root, 'three-no-webgl', []);
+        await fs.mkdir(path.join(p.video, 'assets', 'models'), { recursive: true });
+        await fs.writeFile(path.join(p.video, 'assets', 'models', 'square.glb'), unlitSquareGlb());
+        await p.writePage(threePage([{ id: 'a', offset: 0 }]));
+        await p.writeManifest(manifest([{ id: 'a', duration: 1 }]));
+        const failures: string[] = [];
+        const result = await timelineApi.renderVideoTimeline(p.renderOptions());
+        assertWindow(result);
+        if (result.errorCode !== 'E_WEBGL_UNAVAILABLE' || !/HTML, CSS, SVG or a 2D canvas/.test(String(result.message))) {
+          failures.push(`render: expected E_WEBGL_UNAVAILABLE naming the 2D way out, got ${result.errorCode}: ${result.message}`);
+        }
+        if (await fs.stat(p.out).then(() => true, () => false)) failures.push('a refused page published a file');
+        const checked = await timelineApi.checkVideoTimeline({ productionDirAbs: p.production, videoDirAbs: p.video, allowedRoots: [root], segmentCacheDirAbs: p.cache });
+        const codes = ((checked.issues ?? []) as Array<{ code: string }>).map((issue) => issue.code);
+        if (!codes.includes('E_WEBGL_UNAVAILABLE')) failures.push(`check: expected E_WEBGL_UNAVAILABLE, got ${codes.join(', ') || checked.errorCode}`);
+        return failures;
+      },
+    },
+    {
       name: 'a timeline on absolute time is refused, with the fix named',
       run: async () => {
         const p = await project(root, 'global-timeline', []);
@@ -1089,6 +1301,62 @@ ${shades.map((_shade, index) => `<section data-scene-id="s${index}"><img data-cl
         assertWindow(result);
         const failures = result.errorCode === 'E_PAGE_SCRIPT_ERROR' ? [] : [`expected E_PAGE_SCRIPT_ERROR, got ${result.errorCode}: ${result.message}`];
         if (await fs.stat(p.out).then(() => true, () => false)) failures.push('a broken page published a file');
+        return failures;
+      },
+    },
+    {
+      name: 'static title delivery needs explicit approval while layout findings stay advisory',
+      run: async () => {
+        const p = await project(root, 'check', []);
+        await p.writePage(page('<section data-scene-id="a"><h1 data-slot="line" style="font-size:12px">x</h1></section>'));
+        await p.writeManifest(manifest([{ id: 'a', duration: 2, text: { line: { value: 'Tiny words' } } }]));
+        const result = await timelineApi.checkVideoTimeline({
+          productionDirAbs: p.production,
+          videoDirAbs: p.video,
+          allowedRoots: [root],
+          segmentCacheDirAbs: p.cache,
+        });
+        assertWindow(result);
+        const failures: string[] = [];
+        const review = result.visual_review as { status?: string; advisory?: boolean; findings?: Array<{ code: string }> } | undefined;
+        const warnings = review?.findings ?? [];
+        if (!result.ok) failures.push(`expected warnings only, got ${result.errorCode}: ${result.message}`);
+        if (!warnings.some((issue) => issue.code === 'FONT_TOO_SMALL')) failures.push(`no FONT_TOO_SMALL in ${warnings.map((issue) => issue.code).join(',')}`);
+        if (!warnings.some((issue) => issue.code === 'SCENE_STATIC')) failures.push('a motionless two second scene went unmentioned');
+        if (!warnings.some((issue) => issue.code === 'SCENE_MOSTLY_EMPTY')) failures.push('a nearly blank frame went unmentioned');
+        if (!String(result.message).includes('too small to read')) failures.push(`text below the readable size should say so at the top, got: ${String(result.message).slice(0, 200)}`);
+        if (review?.status !== 'has_findings' || !review.advisory || !String(result.message).includes('slides')) failures.push('a nearly blank scene should retain advisory visual findings');
+        const rendered = await timelineApi.renderVideoTimeline(p.renderOptions());
+        if (!rendered.ok) failures.push(`advisory findings blocked rendering: ${rendered.errorCode}`);
+        if (JSON.stringify(rendered.visual_review) !== JSON.stringify(result.visual_review)) failures.push('render lost the checked findings');
+        const ship = await import('../../src/main/features/video_timeline_ship');
+        const delivery = { productionDirAbs: p.production, videoDirAbs: p.video, allowedRoots: [root], videoPathAbs: p.out };
+        // Layout advice does not block the render, but these bytes stand still throughout.
+        const automatic = await ship.shipVideoFile(delivery);
+        if (automatic.ok || automatic.errorCode !== 'E_VIDEO_SHIP_BLOCKED'
+            || !Array.isArray(automatic.issues) || automatic.issues.length !== 1 || automatic.issues[0]?.code !== 'DELIVERY_HELD_STILLS') {
+          failures.push('automatic delivery should stop only for held stills');
+        }
+        const shipped = await ship.shipVideoFile({
+          ...delivery, override: { codes: ['DELIVERY_HELD_STILLS'], reason: 'The user requested a static title card.' },
+        });
+        if (!shipped.ok) failures.push(`delivery of the requested still was blocked: ${shipped.errorCode}`);
+        if (JSON.stringify(shipped.visual_review) !== JSON.stringify(result.visual_review)) failures.push('delivery lost the checked findings');
+        // Real-looking footage: the numbered clip is deliberately a flat field.
+        const busyClip = path.join(root, 'busy.mp4');
+        const busy = await run(ffmpeg, ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', `testsrc2=s=${WIDTH}x${HEIGHT}:r=${FPS}:d=3`, '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', busyClip]);
+        if (busy.code !== 0) return [`fixture failed: ${busy.stderr.slice(-200)}`];
+        const filled = await project(root, 'check-filled', [{ id: 'clip', kind: 'video', label: 'Busy', path: busyClip, origin: 'generated' }]);
+        await filled.writeManifest(manifest([{ id: 'a', clips: [{ id: 'c1', asset: 'clip', in: 0, dur: 2 }] }]));
+        const clean = await timelineApi.checkVideoTimeline({
+          productionDirAbs: filled.production,
+          videoDirAbs: filled.video,
+          allowedRoots: [root],
+          segmentCacheDirAbs: filled.cache,
+        });
+        const moving = (clean.visual_review as typeof review)?.findings ?? [];
+        if (moving.some((issue) => issue.code === 'SCENE_STATIC')) failures.push('footage was called static');
+        if ((clean.visual_review as { status?: string } | undefined)?.status !== 'no_findings') failures.push(`full-frame footage should have no sampled findings: ${JSON.stringify(clean.visual_review)}`);
         return failures;
       },
     },
@@ -1278,7 +1546,10 @@ export async function main(): Promise<number> {
     const clipFile = path.join(root, 'clip.mp4');
     await numberedClip(clipFile, SOURCE_FRAMES);
     const only = process.env.ORKAS_VIDEO_TIMELINE_CASE || '';
+    const gpuPass = process.env.ORKAS_VIDEO_TIMELINE_GPU === '1';
+    const disabledWebgl = process.env.ORKAS_VIDEO_TIMELINE_DISABLE_WEBGL === '1';
     for (const testCase of buildCases(root, clipFile)) {
+      if (!!testCase.gpu !== gpuPass || (testCase.requiresDisabledWebgl && !disabledWebgl)) continue;
       if (only && !testCase.name.includes(only)) continue;
       executed += 1;
       let failures: string[];
@@ -1287,6 +1558,10 @@ export async function main(): Promise<number> {
       } catch (err) {
         if (err instanceof NoWindow) {
           process.stderr.write(`[video-timeline-canary] no usable window on this host: ${err.message}\n`);
+          return 2;
+        }
+        if (err instanceof NoWebGl) {
+          process.stderr.write(`[video-timeline-canary] no WebGL on this host even with hardware acceleration: ${err.message}\n`);
           return 2;
         }
         failures = [`threw: ${(err as Error).stack || (err as Error).message}`];

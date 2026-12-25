@@ -1,0 +1,53 @@
+{
+  "assets": [
+    {
+      "id": "tour",
+      "label": "Entrance to garden in one walk",
+      "kind": "video",
+      "origin": "edited",
+      "path": "media/tour.mp4"
+    },
+    {
+      "id": "sound",
+      "kind": "audio",
+      "label": "Footsteps, garden birds and breeze",
+      "path": "sound/room.flac",
+      "origin": "edited"
+    },
+    {
+      "id": "bed",
+      "kind": "audio",
+      "label": "Forget Me Not · Kistol · CC0 1.0",
+      "path": "sound/bed.flac",
+      "origin": "edited"
+    },
+    {
+      "id": "frame-01",
+      "label": "The entrance",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/01.jpg"
+    },
+    {
+      "id": "frame-02",
+      "label": "The hallway",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/02.jpg"
+    },
+    {
+      "id": "frame-03",
+      "label": "The tatami room",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/03.jpg"
+    },
+    {
+      "id": "frame-04",
+      "label": "Garden view",
+      "kind": "image",
+      "origin": "edited",
+      "path": "template/frames/04.jpg"
+    }
+  ]
+}

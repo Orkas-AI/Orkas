@@ -53,7 +53,7 @@ function fixture(kind: 'python' | 'e2e') {
   write('package.json', '{}');
   for (const name of fs.readdirSync(path.join(pcRoot, 'scripts'))) {
     if (['test-checkpoint.mjs', 'test-stderr-receipt.mjs', 'test-runtime-env.mjs', 'model-eval-log-policy.mjs',
-      'run-python-tests.mjs', 'run-e2e.cjs', 'runner-checkpoint.mjs', 'pytest_checkpoint.py', 'checkpoint-reporter.ts', 'e2e-attempt-reporter.ts'].includes(name)) {
+      'run-python-tests.mjs', 'run-e2e.cjs', 'runner-checkpoint.mjs', 'pytest_checkpoint.py', 'checkpoint-reporter.ts', 'e2e-attempt-reporter.ts', 'e2e-artifact-retention.cjs'].includes(name)) {
       write(`scripts/${name}`, fs.readFileSync(path.join(pcRoot, 'scripts', name), 'utf8'));
     }
   }

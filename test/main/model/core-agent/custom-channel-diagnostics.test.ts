@@ -4,6 +4,7 @@ import { classifyRetryableError } from '../../../../src/core-agent/src/shared/er
 import { createRequestDiagnostics } from '../../../../src/core-agent/src/providers/request-diagnostics';
 import { buildCustomOpenAICompatibleModel, createCustomOpenAICompatibleProvider } from '../../../../src/main/model/core-agent/external-providers';
 import { createRotatingProvider } from '../../../../src/main/model/core-agent/rotating-provider';
+import { recordProviderRequestFailure } from '../../../../src/main/model/core-agent/client';
 const config = { apiKey: 'synthetic', baseUrl: 'https://gateway.example.test/v1', modelId: 'gateway-alias', contextWindow: 128000, maxTokens: 1024 };
 const messages = [{ role: 'user' as const, content: [{ type: 'text' as const, text: 'hello' }] }];
 function success() {
@@ -189,12 +190,29 @@ describe('custom Chat Completions admission and diagnostic origin', () => {
 });
 
 describe('bounded failure boundary evidence', () => {
+  it.each(['SELF_SIGNED_CERT_IN_CHAIN', 'ERR_SSL_WRONG_VERSION_NUMBER', 'CERT_HAS_EXPIRED',
+    'CERT_NOT_YET_VALID', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'ERR_SSL_UNSUPPORTED_PROTOCOL',
+    'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'ERR_TLS_CERT_ALTNAME_INVALID',
+  ])('preserves %s across both diagnostic boundaries for a configured connection', async code => {
+    const original = new TypeError('private-canary', { cause: Object.assign(new Error(), { code }) });
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(original);
+    const diagnostics = createRequestDiagnostics();
+    await expect(diagnostics.requestFetch('https://fixture.invalid')).rejects.toBe(original);
+    const receipt = diagnostics.report(new Error('SDK'))!;
+    expect(receipt.code).toBe(code);
+    const stats = {};
+    recordProviderRequestFailure(stats, receipt);
+    expect(stats).toMatchObject({ provider_last_failure_code: code.toLowerCase() });
+    expect(stats).not.toHaveProperty('provider_last_failure_route');
+    expect(JSON.stringify(stats)).not.toContain('private-canary');
+  });
+
   it.each([
-    'ERR_EMPTY_RESPONSE', 'ERR_SSL_PROTOCOL_ERROR', 'ERR_CONNECTION_CLOSED',
+    'ERR_HTTP2_PROTOCOL_ERROR', 'ERR_EMPTY_RESPONSE', 'ERR_SSL_PROTOCOL_ERROR', 'ERR_CONNECTION_CLOSED',
     'ERR_CONNECTION_RESET', 'ERR_CONNECTION_REFUSED', 'ERR_CONNECTION_TIMED_OUT',
     'ERR_TIMED_OUT', 'ERR_NAME_NOT_RESOLVED', 'ERR_INTERNET_DISCONNECTED',
     'ERR_NETWORK_CHANGED', 'ERR_PROXY_CONNECTION_FAILED', 'ERR_TUNNEL_CONNECTION_FAILED',
-    'ERR_CERT_AUTHORITY_INVALID', 'ERR_CERT_DATE_INVALID', 'ERR_CERT_COMMON_NAME_INVALID',
+    'ERR_CERT_AUTHORITY_INVALID', 'ERR_CERT_DATE_INVALID', 'ERR_CERT_COMMON_NAME_INVALID', 'ERR_SSL_VERSION_OR_CIPHER_MISMATCH',
   ])('retains the native Chromium transport receipt for %s without changing the exception', async code => {
     const original = new Error(`net::${code}`);
     const diagnostics = createRequestDiagnostics();
@@ -210,6 +228,7 @@ describe('bounded failure boundary evidence', () => {
     new Error('request failed: net::ERR_SSL_PROTOCOL_ERROR'),
     new Error('net::ERR_SSL_PROTOCOL_ERROR private-canary'),
     new Error('net::ERR_UNREGISTERED_PRIVATE_CODE'),
+    new Error('net::ERR_HTTP2_PROTOCOL_ERROR private-canary'),
     Object.assign(new Error('net::ERR_SSL_PROTOCOL_ERROR'), { name: 'AbortError' }),
     { message: 'net::ERR_SSL_PROTOCOL_ERROR' },
   ])('keeps look-alikes and cancellations out of native transport diagnostics (%#)', async original => {

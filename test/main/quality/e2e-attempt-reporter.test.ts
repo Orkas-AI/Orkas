@@ -83,3 +83,52 @@ it('uses the default local and CI reporter registration without turning recovere
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 60_000);
+
+it('prunes expired clean-run attachments after a Playwright run and preserves failure and recovery evidence', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-e2e-retention-'));
+  try {
+    const ids = Array.from({ length: 7 }, (_, i) => `b000000${i}-0000-4000-8000-000000000000`);
+    const results = path.join(root, 'test-results', 'e2e');
+    const reports = path.join(root, 'playwright-report');
+    const old = new Date(Date.now() - 8 * 86_400_000);
+    for (const [i, id] of ids.entries()) {
+      const run = path.join(results, id);
+      const html = path.join(reports, id);
+      if (i === 6) continue;
+      fs.mkdirSync(run, { recursive: true });
+      fs.mkdirSync(html, { recursive: true });
+      fs.writeFileSync(path.join(run, 'trace.zip'), 'trace bytes');
+      fs.writeFileSync(path.join(html, 'index.html'), 'report bytes');
+      const summary = path.join(run, 'attempt-summary.json');
+      if (i !== 4) {
+        fs.writeFileSync(summary, JSON.stringify({ schemaVersion: 1, status: i === 2 ? 'failed' : 'passed',
+          executed: 1, firstAttemptPassed: i === 5 ? 0 : 1, retryRecovered: i === 5 ? 1 : 0, finalFailed: i === 2 ? 1 : 0 }));
+        if (i !== 1) fs.utimesSync(summary, old, old);
+      }
+      if (i === 3) fs.writeFileSync(path.join(html, '.keep'), '');
+      fs.utimesSync(html, old, old);
+    }
+    const reporter = path.resolve('scripts/e2e-attempt-reporter.ts');
+    fs.writeFileSync(path.join(root, 'playwright.config.cjs'), `module.exports = {
+      testDir: __dirname, workers: 1, outputDir: ${JSON.stringify(path.join(results, ids[6]))},
+      reporter: [['line'], [${JSON.stringify(reporter)}, { retentionRoot: __dirname }]] };`);
+    fs.writeFileSync(path.join(root, 'retention.spec.cjs'), `
+      const { test, expect } = require(${JSON.stringify(require.resolve('@playwright/test'))});
+      test('a completed test', () => expect(true).toBe(true));
+    `);
+    const result = spawnSync(process.env.ORKAS_TEST_NODE || process.execPath,
+      ['scripts/run-e2e.cjs', 'test', '--config', path.join(root, 'playwright.config.cjs')],
+      { encoding: 'utf8', timeout: 30_000, env: { ...process.env, NO_COLOR: '1' } });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.stderr).toBe('');
+    expect(result.stdout).toContain('pruned artifacts from 1 expired successful runs');
+    expect(fs.existsSync(path.join(reports, ids[0]))).toBe(false);
+    expect(fs.existsSync(path.join(results, ids[0], 'trace.zip'))).toBe(false);
+    expect(fs.existsSync(path.join(results, ids[0], 'attempt-summary.json'))).toBe(true);
+    for (const id of ids.slice(1, 6)) {
+      expect(fs.readFileSync(path.join(results, id, 'trace.zip'), 'utf8')).toBe('trace bytes');
+      expect(fs.existsSync(path.join(reports, id, 'index.html'))).toBe(true);
+    }
+    expect(fs.existsSync(path.join(results, ids[6], 'attempt-summary.json'))).toBe(true);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 40_000);

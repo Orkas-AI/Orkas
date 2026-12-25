@@ -84,6 +84,16 @@ async function bindPlannedRecoveryProject(
   await openPlannedProjectTask(page, cid);
 }
 
+function submitResult(summary: string, waitFor?: Promise<void>) {
+  return { calls: [{ callId: 'call-e2e-submission', name: 'submit_handoff', args: { summary } }], waitFor };
+}
+
+function heldSubmission() {
+  let release!: () => void;
+  const waitFor = new Promise<void>(resolve => { release = resolve; });
+  return { release, waitFor };
+}
+
 test.describe('task board scheduling (D29 planned dependencies)', () => {
   test.describe.configure({
     timeout: process.platform === 'win32' ? 120_000 : 60_000,
@@ -100,7 +110,10 @@ test.describe('task board scheduling (D29 planned dependencies)', () => {
     const planRows = async () => (await list()).tasks.filter(row => !existing.has(row.task_id));
     const baseline = app.modelRequests.length;
     app.setModelMode('controlled-slow');
-    app.setModelTextReplies(['Launch introduction delivered.']);
+    app.setModelRequestScript((_request, tools) => {
+      app.setModelRequestScript(null);
+      return tools.has('submit_handoff') ? submitResult('Launch introduction delivered.') : undefined;
+    });
     const original = '@ContentWriter write the launch introduction. @UIDesigner make the slides from it. @DeepResearcher check the claims in those slides.';
     await sendMultiMention(boardPage, original);
     await expect.poll(() => app.modelRequests.length).toBe(baseline + 2);
@@ -127,7 +140,10 @@ test.describe('task board scheduling (D29 planned dependencies)', () => {
     expect(app.modelRequests).toHaveLength(baseline + 2);
 
     app.setModelMode('success');
-    app.setModelTextReplies(['Slides from the launch introduction delivered.']);
+    app.setModelRequestScript((_request, tools) => {
+      app.setModelRequestScript(null);
+      return tools.has('submit_handoff') ? submitResult('Slides from the launch introduction delivered.') : undefined;
+    });
     const interrupted = page.locator('#chat-history .chat-message.assistant[data-interrupted="1"]');
     await interrupted.hover();
     await interrupted.locator('.bubble-retry-btn').click();
@@ -212,7 +228,9 @@ test.describe('task board scheduling (D29 planned dependencies)', () => {
     const rows = page.locator('#chat-task-board-list .chat-queue-item');
     const before = app.modelRequests.length;
 
-    app.setModelMode('controlled-slow');
+    const held = heldSubmission();
+    app.setModelRequestScript((_request, tools) => tools.has('submit_handoff')
+      ? submitResult('E2E intro written.', held.waitFor) : undefined);
     await sendMultiMention(page, '@ContentWriter write the intro piece. @UIDesigner build the deck from it.');
     await expect.poll(() => app.modelRequests.length, { timeout: 15_000 }).toBe(before + 1);
 
@@ -229,6 +247,9 @@ test.describe('task board scheduling (D29 planned dependencies)', () => {
     await expect(queuedRow.locator('[data-act="task-reassign"]')).toHaveCount(0);
     await expect(queuedRow.locator('[data-act="task-after"]')).toHaveCount(0);
 
+    await expect(queuedRow.locator('[data-act="task-edit"], [data-act="task-send-now"]')).toHaveCount(0);
+    await expect(queuedRow.locator('[data-act="task-cancel"]')).toBeVisible();
+
     // The header still supports a compact view while multiple tasks need the
     // board; expanding it restores both actionable rows.
     const header = page.locator('#chat-task-board .chat-queue-header');
@@ -240,9 +261,7 @@ test.describe('task board scheduling (D29 planned dependencies)', () => {
 
     // Successor releases automatically and its turn input carries the
     // predecessor's persisted result.
-    app.setModelMode('success');
-    app.releaseControlledModelChunk();
-    app.finishControlledModelStream();
+    held.release();
     app.setModelTextReplies(['E2E deck built from the intro.']);
     await expect.poll(() => app.modelRequests.length, { timeout: 20_000 }).toBe(before + 2);
     const successorRequest = JSON.stringify(app.modelRequests[app.modelRequests.length - 1]);
@@ -377,8 +396,10 @@ test.describe('task board scheduling (D29 planned dependencies)', () => {
       await (window as any).loadRendererFeature('agents');
       await (window as any).loadAgents(true, { summary: true });
     });
-    app.setModelMode('slow');
-    app.setModelTextReplies(['E2E intro written.', 'E2E deck built from the intro.']);
+    const held = heldSubmission();
+    app.setModelRequestScript((_request, tools) => tools.has('submit_handoff')
+      ? submitResult('E2E intro written.', held.waitFor) : undefined);
+    app.setModelTextReplies(['E2E deck built from the intro.']);
 
     const input = page.locator('#new-chat-input');
     await input.fill('@ContentWriter write the intro piece. @UIDesigner build the deck from it.');
@@ -400,20 +421,22 @@ test.describe('task board scheduling (D29 planned dependencies)', () => {
 
     // Both turns really ran — a single-agent regression leaves the second
     // reply (and its model request) missing.
-    app.setModelMode('success');
+    held.release();
     await expect(page.locator('#chat-history')).toContainText('E2E deck built from the intro.', { timeout: 30_000 });
     await expect(page.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/, { timeout: 20_000 });
     expect(app.modelRequests.length).toBeGreaterThanOrEqual(before + 2);
   });
 
-  test('plans prose before a mention: Commander takes its part and the mentioned Agent waits for it (D29)', async ({
+  test('plans explicit Commander and Agent assignments in dependency order (D29)', async ({
     modelOrkas, boardPage,
   }) => {
     const app = modelOrkas;
     const page = boardPage;
     const before = app.modelRequests.length;
     const plannerCalls = app.dispatchPlannerRequests.length;
-    app.setModelMode('controlled-slow');
+    const held = heldSubmission();
+    app.setModelRequestScript((_request, tools) => tools.has('submit_handoff')
+      ? submitResult('E2E outline ready.', held.waitFor) : undefined);
     app.setDispatchPlanReplies([JSON.stringify({
       tasks: [
         { key: 't1', assignee: 'commander', part: '写一个大纲', after: [] },
@@ -424,9 +447,9 @@ test.describe('task board scheduling (D29 planned dependencies)', () => {
     })]);
 
     const input = page.locator('#chat-input');
-    await input.fill('写一个大纲 @ContentWriter 基于大纲写正文');
+    await input.fill('@指挥官 写一个大纲 @ContentWriter 基于大纲写正文');
     await input.dispatchEvent('input');
-    await expect(page.locator('#chat-recipient-name')).toHaveText('ContentWriter');
+    await expect(page.locator('#chat-recipient-name')).toHaveText(/^(Commander|指挥官), ContentWriter$/);
     await page.locator('#chat-send-btn').click();
     await expect.poll(() => app.dispatchPlannerRequests.length, { timeout: 15_000 }).toBe(plannerCalls + 1);
     await expect.poll(() => app.modelRequests.length, { timeout: 15_000 }).toBe(before + 1);
@@ -441,9 +464,7 @@ test.describe('task board scheduling (D29 planned dependencies)', () => {
     await expect(page.locator('#chat-task-board-list .chat-queue-dep')).toHaveCount(1);
 
     app.setModelTextReplies(['E2E article written from the outline.']);
-    app.setModelMode('success');
-    app.releaseControlledModelChunk();
-    app.finishControlledModelStream();
+    held.release();
     await expect.poll(() => app.modelRequests.length, { timeout: 20_000 }).toBe(before + 2);
     const agentRequest = JSON.stringify(app.modelRequests.at(-1));
     expect(agentRequest).toContain('predecessor-task-result');
@@ -460,21 +481,28 @@ test.describe('task board scheduling (D29 planned dependencies)', () => {
       { key: 't1', assignee: 'commander', part: 'Determine the verified revenue', after: [] },
       { key: 't2', assignee: 'a1', part: 'Summarize the verified revenue', after: ['t1'] },
     ], references: [], question: null })]);
-    app.setAgentHandoffScenario('78900d8758bc', 'Determine the verified revenue', fact, { holdAgentReply: true });
-    await sendMultiMention(page, 'Determine the verified revenue, then @ContentWriter summarize that revenue.');
+    const held = heldSubmission();
+    let requested = false;
+    app.setModelRequestScript((_request, tools) => {
+      if (tools.has('hand_off_to')) return { calls: [{ callId: 'call-delegate', name: 'hand_off_to',
+        args: { to: '78900d8758bc', message: 'Determine the verified revenue' } }] };
+      if (tools.has('submit_handoff')) {
+        requested = true;
+        return submitResult(fact, held.waitFor);
+      }
+      return { text: 'Revenue summary prepared.' };
+    });
+    await sendMultiMention(page, '@commander determine the verified revenue, then @ContentWriter summarize that revenue.');
     try {
-      await expect.poll(() => app.hasPendingAgentHandoffReply(), { timeout: 20_000 }).toBe(true);
+      await expect.poll(() => requested, { timeout: 20_000 }).toBe(true);
       const board = page.locator('#chat-task-board');
       const successor = board.locator('.chat-queue-item').filter({ hasText: 'Summarize the verified revenue' });
       await expect(board).toBeVisible();
       await expect(successor.locator('.chat-queue-dep')).toBeVisible();
       expect(app.modelRequests).toHaveLength(before + 2);
       await board.screenshot({ path: testInfo.outputPath('delegated-dependency-waiting.png') });
-      // The existing held specialist response remains intact. Only the next
-      // request receives a different scripted result.
-      app.setModelRequestScript(() => ({ text: 'Revenue summary prepared.' }));
     } finally {
-      if (app.hasPendingAgentHandoffReply()) app.releaseAgentHandoffReply();
+      held.release();
     }
     await expect.poll(() => app.modelRequests.length, { timeout: 20_000 }).toBe(before + 3);
     const successorRequest = JSON.stringify(app.modelRequests.at(-1));
@@ -512,6 +540,155 @@ test.describe('task board scheduling (D29 planned dependencies)', () => {
     expect(app.dispatchPlannerRequests.length).toBe(plannerCalls + 1);
     expect(app.modelRequests.length).toBe(before);
     await expect(page.locator('#chat-task-board')).toBeHidden();
+  });
+
+  test('continues a blocked slide task with the successful research retry without a second click', async ({
+    modelOrkas: app, boardPage: page,
+  }) => {
+    test.setTimeout(95_000);
+    const plannerCalls = app.dispatchPlannerRequests.length;
+    const fact = 'Confirmed April revenue was 28743 dollars.';
+    const delivery = 'The monthly slide is ready.';
+    app.setDispatchPlanReplies([JSON.stringify({ tasks: [
+      { key: 't1', assignee: 'a1', part: 'Check April revenue.', after: [] },
+      { key: 't2', assignee: 'a2', part: 'Make a monthly slide from the revenue.', after: ['t1'] },
+    ], references: [], question: null })]);
+    app.holdDispatchPlan();
+    await sendMultiMention(page, '@ContentWriter check April revenue. @UIDesigner make a slide with that figure.');
+    await expect.poll(() => app.dispatchPlanParked, { timeout: 15_000 }).toBe(true);
+    // Each deliberately failed turn makes one request and three retries.
+    for (let attempt = 0; attempt < 1 * 4; attempt++) {
+      app.expectApiFailure('POST', '/api/v1/chat/completions', 500);
+    }
+    app.setModelMode('http-error');
+    app.releaseDispatchPlan();
+    await expect(page.locator('#chat-task-board-list [data-act="task-run-anyway"]')).toBeVisible({ timeout: 40_000 });
+
+    const before = app.modelRequests.length;
+    app.setModelMode('success');
+    app.setModelRequestScript((_request, tools) => tools.has('submit_handoff') ? submitResult(fact) : { text: delivery });
+    const retry = page.locator('#chat-history .bubble-retry-btn').last();
+    await retry.locator('xpath=ancestor::*[contains(@class, "chat-message")]').hover();
+    await retry.click();
+    await expect(page.locator('#chat-history .chat-message.assistant', { hasText: fact })).toBeVisible();
+    await expect(page.locator('#chat-history .chat-message.assistant', { hasText: delivery })).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator('#chat-task-board')).toBeHidden();
+    await expect(page.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
+    expect(app.dispatchPlannerRequests).toHaveLength(plannerCalls + 1);
+    expect(app.modelRequests).toHaveLength(before + 2);
+    const input = JSON.stringify(app.modelRequests.at(-1)!.messages);
+    expect(input).toContain('Make a monthly slide from the revenue.');
+    expect(input).toContain(fact);
+    expect(input).not.toContain('<missing-predecessor-results>');
+  });
+
+  test('continues once after retrying Commander and then the failed specialist it handed off to', async ({
+    modelOrkas: app, boardPage: page,
+  }) => {
+    test.setTimeout(150_000);
+    const plans = app.dispatchPlannerRequests.length;
+    const fact = 'Verified revenue is 731 units.';
+    const delivery = 'The revenue summary is ready.';
+    app.setDispatchPlanReplies([JSON.stringify({ tasks: [
+      { key: 't1', assignee: 'commander', part: 'Determine the verified revenue', after: [] },
+      { key: 't2', assignee: 'a1', part: 'Summarize the verified revenue', after: ['t1'] },
+    ], references: [], question: null })]);
+    app.holdDispatchPlan();
+    await sendMultiMention(page, '@commander determine the verified revenue, then @ContentWriter summarize that revenue.');
+    await expect.poll(() => app.dispatchPlanParked, { timeout: 15_000 }).toBe(true);
+    // Each deliberately failed turn makes one request and three retries.
+    for (let attempt = 0; attempt < 2 * 4; attempt++) {
+      app.expectApiFailure('POST', '/api/v1/chat/completions', 500);
+    }
+    app.setModelMode('http-error');
+    app.releaseDispatchPlan();
+    const blocked = page.locator('#chat-task-board-list [data-act="task-run-anyway"]');
+    const retries = page.locator('#chat-history .bubble-retry-btn');
+    const retryLast = async () => {
+      await retries.last().locator('xpath=ancestor::*[contains(@class, "chat-message")]').hover();
+      await retries.last().click();
+    };
+    await expect(blocked).toBeVisible({ timeout: 40_000 });
+    app.setModelMode('success');
+    app.setModelRequestScript((_request, tools) => {
+      if (!tools.has('hand_off_to')) return;
+      // Only the next request, the specialist's turn, should fail.
+      app.setModelMode('http-error');
+      return { calls: [{ callId: 'call-retry-delegate', name: 'hand_off_to',
+        args: { to: '78900d8758bc', message: 'Determine the verified revenue' } }] };
+    });
+    await retryLast();
+    await expect(retries).toHaveCount(2, { timeout: 40_000 });
+    await expect(blocked).toBeVisible();
+    const before = app.modelRequests.length;
+    app.setModelMode('success');
+    app.setModelRequestScript((_request, tools) => tools.has('submit_handoff') ? submitResult(fact) : { text: delivery });
+    await retryLast();
+    await expect(page.locator('#chat-history .chat-message.assistant', { hasText: delivery })).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator('#chat-task-board')).toBeHidden();
+    await expect(page.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
+    expect(app.dispatchPlannerRequests).toHaveLength(plans + 1);
+    expect(app.modelRequests).toHaveLength(before + 2);
+    const input = JSON.stringify(app.modelRequests.at(-1)!.messages);
+    expect(input).toContain('Summarize the verified revenue');
+    expect(input).toContain(fact);
+    expect(input).not.toContain('<missing-predecessor-results>');
+  });
+
+  test('keeps a skipped input visible once on immediate retry and after another assignment', async ({
+    modelOrkas: app, boardPage: page,
+  }) => {
+    test.setTimeout(150_000);
+    const plans = app.dispatchPlannerRequests.length;
+    const work = 'Create the monthly slide from the verified number.';
+    app.setDispatchPlanReplies([JSON.stringify({ tasks: [
+      { key: 't1', assignee: 'a1', part: 'Check April revenue.', after: [] },
+      { key: 't2', assignee: 'a2', part: work, after: ['t1'] },
+    ], references: [], question: null })]);
+    app.holdDispatchPlan();
+    await sendMultiMention(page, '@ContentWriter check April revenue. @UIDesigner create the monthly slide with that figure.');
+    await expect.poll(() => app.dispatchPlanParked, { timeout: 15_000 }).toBe(true);
+    // Each deliberately failed turn makes one request and three retries.
+    for (let attempt = 0; attempt < 3 * 4; attempt++) {
+      app.expectApiFailure('POST', '/api/v1/chat/completions', 500);
+    }
+    app.setModelMode('http-error');
+    app.releaseDispatchPlan();
+    const start = page.locator('#chat-task-board-list [data-act="task-run-anyway"]');
+    await expect(start).toBeVisible({ timeout: 40_000 });
+    await start.click();
+
+    const retries = page.locator('#chat-history .bubble-retry-btn');
+    const checkInput = () => {
+      const input = JSON.stringify(app.modelRequests.at(-1)!.messages);
+      expect(input).toContain(work);
+      expect(input.match(/Do not invent their output/g)).toHaveLength(1);
+      expect(input).toContain('@ContentWriter (failed)');
+      expect(input).not.toContain('green logo');
+    };
+    const retryLastFailure = async () => {
+      await retries.last().locator('xpath=ancestor::*[contains(@class, "chat-message")]').hover();
+      await retries.last().click();
+    };
+    await expect(retries).toHaveCount(2, { timeout: 40_000 });
+    checkInput();
+    // Fail the immediate retry as well. The next retry will need its own saved hand-off.
+    await retryLastFailure();
+    await expect(retries).toHaveCount(3, { timeout: 40_000 });
+    checkInput();
+    app.setModelMode('success');
+    app.setModelTextReplies(['The green logo is ready.', 'Monthly draft returned.']);
+    await page.locator('#chat-input').fill('@UIDesigner Design a green logo as a separate task.');
+    await page.locator('#chat-input').press('Enter');
+    await expect(page.locator('#chat-history .chat-message.assistant', { hasText: 'The green logo is ready.' })).toBeVisible();
+    await expect(page.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
+    const before = app.modelRequests.length;
+    await retryLastFailure();
+    await expect(page.locator('#chat-history .chat-message.assistant', { hasText: 'Monthly draft returned.' })).toBeVisible();
+    await expect(page.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
+    expect(app.modelRequests).toHaveLength(before + 1);
+    expect(app.dispatchPlannerRequests).toHaveLength(plans + 1);
+    checkInput();
   });
 
   test('stopping the running predecessor blocks the successor visibly; run-anyway releases it visibly', async ({
@@ -1194,4 +1371,42 @@ test.describe('task board scheduling (D29 planned dependencies)', () => {
       }
     });
   }
+});
+
+test.describe('single-recipient dispatch', () => {
+
+  test('dispatches the entire request to the sole Agent picked at the end of a draft', async ({ modelOrkas: app }) => {
+    const page = app.page!;
+    const name = 'RoutingWitness';
+    const { agent } = await app.invoke<{ agent: { agent_id: string } }>('agents.create', {
+      name, description: 'Checks the markers on printed depot labels.', category: 'general',
+    });
+    await page.evaluate(async () => (window as any).loadAgents(true));
+    await page.locator('#new-chat-btn').click();
+    const editor = page.locator('.chat-rich-editor[data-rich-input-id="new-chat-input"]');
+    const request = 'Check marker TOR-27 on this label.';
+    await editor.fill(request);
+    await editor.press('End');
+    await page.locator('#new-chat-recipient-chip').click();
+    const option = page.locator(`#agent-picker .skill-picker-item[data-kind="agent"][data-id="${agent.agent_id}"]`);
+    await option.click();
+    await expect(page.locator('#new-chat-recipient-name')).toHaveText(name);
+    if (await option.isVisible()) await option.press('Escape');
+    await expectComposerText(page.locator('#new-chat-input'), `${request} @${name} `);
+
+    const before = { planner: app.dispatchPlannerRequests.length, executor: app.modelRequests.length };
+    app.setDispatchPlanReplies([JSON.stringify({ question: 'Who should check the label?' })]);
+    const answer = 'The label check received the requested marker.';
+    app.setModelTextReplies([answer]);
+    await page.locator('#new-chat-send-btn').click();
+    const reply = page.locator('#chat-history .chat-message.assistant').filter({ hasText: answer });
+    await expect(reply).toHaveAttribute('data-from-actor', agent.agent_id);
+    await expect(page.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
+    expect(app.dispatchPlannerRequests).toHaveLength(before.planner);
+    expect(app.modelRequests).toHaveLength(before.executor + 1);
+    expect(JSON.stringify(app.modelRequests.at(-1))).toContain(request);
+    const cid = await page.evaluate<string>('currentCid');
+    const { tasks } = await app.invoke<{ tasks: unknown[] }>('groupChat.tasks.list', { cid });
+    expect(tasks).toEqual([expect.objectContaining({ assignee: agent.agent_id, status: 'done' })]);
+  });
 });

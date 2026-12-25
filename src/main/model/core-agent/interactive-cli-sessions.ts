@@ -37,6 +37,27 @@ const EXITED_SESSION_KEEP_MS = 10 * 60 * 1000;
 const INPUT_MAX_CHARS = 64 * 1024;
 const PANEL_STATE_REPLY_MS = 250;
 const PROMPT_TAIL_CHARS = 1200;
+const DIAGNOSTIC_LIMIT = 32;
+const DIAGNOSTIC_ERROR_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'EPIPE', 'EINVAL', 'EIO',
+  'EMFILE', 'ENFILE', 'ENOMEM', 'EAGAIN', 'ENOSPC', 'ERR_STREAM_DESTROYED', 'ERR_STREAM_WRITE_AFTER_END']);
+
+function diagnosticErrorCode(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return typeof code === 'string' && DIAGNOSTIC_ERROR_CODES.has(code) ? code : 'unknown';
+}
+
+let rejectedDiagnosticWindow = 0;
+let rejectedDiagnosticCount = 0;
+/** Local diagnostics only. Never pass command text, identifiers or error messages. */
+export function recordInteractiveCliStartRejection(
+  code: 'invalid_command' | 'invalid_fields' | 'invalid_selector' | 'session_busy' | 'policy_rejected' | 'workspace_rejected' | 'spawn_failed',
+): void {
+  const now = Date.now();
+  if (now - rejectedDiagnosticWindow >= 60_000) { rejectedDiagnosticWindow = now; rejectedDiagnosticCount = 0; }
+  if (rejectedDiagnosticCount++ >= DIAGNOSTIC_LIMIT) return;
+  log.warn('interactive CLI diagnostic', { version: 1, diagnostic_ref: crypto.randomUUID(),
+    platform: process.platform, phase: 'start_rejected', session_created: false, process_started: false, error_code: code });
+}
 
 export type InteractiveCliStatus = 'running' | 'exited' | 'error' | 'closed';
 export type InteractiveCliPanelState = 'available' | 'input_unavailable' | 'not_displayed' | 'unknown';
@@ -80,6 +101,8 @@ export interface StartInteractiveCliSessionOpts {
 }
 
 interface Session {
+  diagnostic: { ref: string; startedAt: number; records: number; omitted: number;
+    processStarted: boolean; panel?: InteractiveCliPanelState; inputAttempts: number; inputFailures: number; errorCode?: string };
   id: string;
   uid: string;
   cid: string;
@@ -118,6 +141,26 @@ interface Session {
 
 const _sessions = new Map<string, Session>();
 
+function recordDiagnostic(s: Session,
+  phase: 'created' | 'spawned' | 'waiting_input' | 'panel' | 'input_rejected' | 'input_queued' | 'input_written' | 'input_failed' | 'terminal' | 'process_closed',
+  closedExitCode?: number | null,
+): void {
+  const d = s.diagnostic;
+  // Reserve terminal evidence even when a noisy command exhausts its transition budget.
+  if (phase !== 'terminal' && phase !== 'process_closed' && d.records >= DIAGNOSTIC_LIMIT) { d.omitted++; return; }
+  d.records++;
+  const fields = { version: 1, diagnostic_ref: d.ref, platform: process.platform, phase,
+    elapsed_ms: Math.min(HARD_MAX_LIFETIME_MS, Math.max(0, Math.round(performance.now() - d.startedAt))),
+    session_created: true, process_started: d.processStarted, status: s.status,
+    waiting_input: s.status === 'running' && !!s.promptKind, termination_pending: !!s.terminationPending,
+    panel_state: d.panel ?? 'unknown', exit_code: phase === 'process_closed' ? closedExitCode ?? null : s.exitCode ?? null,
+    input_attempts: d.inputAttempts, input_failures: d.inputFailures,
+    error_code: d.errorCode ?? null, omitted_records: d.omitted };
+  if (phase === 'input_failed' || phase === 'input_rejected' || (phase === 'terminal' && s.status === 'error')) {
+    log.warn('interactive CLI diagnostic', fields);
+  } else log.info('interactive CLI diagnostic', fields);
+}
+
 let _broadcastOverride: ((channel: string, payload: unknown) => void) | null = null;
 export function _setInteractiveCliBroadcastForTest(fn: ((channel: string, payload: unknown) => void) | null): void {
   _broadcastOverride = fn;
@@ -130,6 +173,8 @@ export function _resetInteractiveCliSessionsForTest(): void {
     clearTimers(s);
   }
   _sessions.clear();
+  rejectedDiagnosticWindow = 0;
+  rejectedDiagnosticCount = 0;
   _broadcastOverride = null;
 }
 
@@ -281,8 +326,10 @@ function appendOutput(s: Session, stream: InteractiveCliStream, raw: Buffer | st
   const prompt = detectPrompt(decoded)
     || detectPrompt(s.output.slice(Math.max(s.promptOutputOffset, s.output.length - PROMPT_TAIL_CHARS)));
   if (prompt) {
+    const changed = s.promptKind !== prompt.kind;
     s.promptKind = prompt.kind;
     s.sensitiveHint = prompt.sensitive;
+    if (changed) recordDiagnostic(s, 'waiting_input');
   }
   if (
     prompt
@@ -344,6 +391,7 @@ function finishSession(
   if ('exitCode' in patch) s.exitCode = patch.exitCode;
   if ('signal' in patch) s.signal = patch.signal;
   if (patch.error) s.error = patch.error;
+  recordDiagnostic(s, 'terminal');
   touch(s);
   clearTimeout(s.lifetimeTimer);
   scheduleCleanup(s);
@@ -425,7 +473,8 @@ function viewOf(s: Session): InteractiveCliSessionView {
 
 export function startInteractiveCliSession(opts: StartInteractiveCliSessionOpts): InteractiveCliSessionView {
   const command = String(opts.command || '').trim();
-  if (!command) throw new Error('missing command');
+  if (!command) { recordInteractiveCliStartRejection('invalid_command'); throw new Error('missing command'); }
+  const startedAt = performance.now();
   const directArgs = Array.isArray(opts.args) ? opts.args.map((arg) => String(arg)) : null;
   const displayCommand = directArgs
     ? [command, ...directArgs].map((part) => JSON.stringify(part)).join(' ')
@@ -441,18 +490,22 @@ export function startInteractiveCliSession(opts: StartInteractiveCliSessionOpts)
         : (process.env.SHELL || defaultShellForPlatform()),
       command,
     );
-  const child = spawn(invocation.command, invocation.args, {
+  let child: ChildProcessWithoutNullStreams;
+  try { child = spawn(invocation.command, invocation.args, {
     cwd,
     env,
     detached: process.platform !== 'win32',
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
-  }) as ChildProcessWithoutNullStreams;
+  }) as ChildProcessWithoutNullStreams; }
+  catch (error) { recordInteractiveCliStartRejection('spawn_failed'); throw error; }
 
   const id = crypto.randomUUID();
   const maxLifetimeMs = boundedLifetimeMs(opts.maxLifetimeMs);
   const now = Date.now();
   const session: Session = {
+    diagnostic: { ref: crypto.randomUUID(), startedAt, records: 0, omitted: 0,
+      processStarted: false, inputAttempts: 0, inputFailures: 0 },
     id,
     uid: String(opts.uid || ''),
     cid: String(opts.cid || ''),
@@ -481,7 +534,9 @@ export function startInteractiveCliSession(opts: StartInteractiveCliSessionOpts)
   clearTimeout(session.lifetimeTimer);
   installLifetimeTimer(session, maxLifetimeMs, `\n[Orkas] Interactive CLI session timed out after ${maxLifetimeMs}ms.\n`);
   _sessions.set(id, session);
+  recordDiagnostic(session, 'created');
 
+  child.once('spawn', () => { session.diagnostic.processStarted = true; recordDiagnostic(session, 'spawned'); });
   child.stdout.on('data', (data: Buffer) => appendOutput(session, 'stdout', data));
   child.stderr.on('data', (data: Buffer) => appendOutput(session, 'stderr', data));
   child.stdin.on('error', (err) => {
@@ -492,6 +547,7 @@ export function startInteractiveCliSession(opts: StartInteractiveCliSessionOpts)
     });
   });
   child.on('error', (err) => {
+    session.diagnostic.errorCode = diagnosticErrorCode(err);
     log.warn('interactive CLI start/runtime error', {
       session_id: maskId(session.id),
       user_id: maskId(session.uid),
@@ -504,6 +560,7 @@ export function startInteractiveCliSession(opts: StartInteractiveCliSessionOpts)
       session.terminationPending = false;
       clearTimeout(session.killTimer);
       session.killTimer = undefined;
+      recordDiagnostic(session, 'process_closed', code);
       scheduleCleanup(session);
       return;
     }
@@ -572,6 +629,31 @@ export function listInteractiveCliSessions(uid: string): InteractiveCliSessionVi
     .map(viewOf);
 }
 
+/** Renderer recovery uses host-owned scope, never a command label or model claim. */
+export function listInteractiveCliPanelSnapshots(uid: string): Array<{
+  session_id: string;
+  user_id: string;
+  conversation_id: string;
+  presentation: 'agent_terminal';
+  status: 'running';
+  purpose: string;
+  output: string;
+  urls: string[];
+  prompt_kind?: InteractiveCliPromptKind;
+  sensitive_hint: boolean;
+}> {
+  return Array.from(_sessions.values())
+    .filter(s => s.uid === uid && s.status === 'running' && !s.terminationPending
+      && s.presentation === 'agent_terminal' && !!s.cid.trim())
+    .map(s => ({
+      session_id: s.id, user_id: s.uid, conversation_id: s.cid,
+      presentation: 'agent_terminal', status: 'running', purpose: s.purpose,
+      output: s.output, urls: s.urls.slice(),
+      ...(s.promptKind ? { prompt_kind: s.promptKind } : {}),
+      sensitive_hint: !!s.sensitiveHint,
+    }));
+}
+
 /** Sample the current renderer view. A missed push must never leave a stale
  * visible state behind after a navigation or reload. */
 export async function readInteractiveCliPanelState(
@@ -596,6 +678,7 @@ export async function readInteractiveCliPanelState(
     finish(state) {
       clearTimeout(timer);
       delete s.panelProbe;
+      if (s.diagnostic.panel !== state) { s.diagnostic.panel = state; recordDiagnostic(s, 'panel'); }
       resolve(state);
     },
   };
@@ -626,17 +709,31 @@ export function sendInteractiveCliInput(
   opts: { addNewline?: boolean; sensitive?: boolean } = {},
 ): InteractiveCliSessionView {
   const s = assertOwnSession(uid, sessionId);
-  if (s.status !== 'running') throw new Error(`interactive CLI session is not running (${s.status})`);
+  if (s.status !== 'running') {
+    s.diagnostic.errorCode = 'not_running'; recordDiagnostic(s, 'input_rejected');
+    throw new Error(`interactive CLI session is not running (${s.status})`);
+  }
   const text = String(input ?? '');
-  if (text.length > INPUT_MAX_CHARS) throw new Error('input too large');
+  if (text.length > INPUT_MAX_CHARS) {
+    s.diagnostic.errorCode = 'input_too_large'; recordDiagnostic(s, 'input_rejected');
+    throw new Error('input too large');
+  }
   const payload = opts.addNewline === false ? text : `${text}\n`;
   if (opts.sensitive === true && text.trim()) {
     s.sensitiveInputs.push(text);
     if (s.sensitiveInputs.length > 20) s.sensitiveInputs.shift();
   }
+  s.diagnostic.inputAttempts++;
+  recordDiagnostic(s, 'input_queued');
   try {
-    s.child.stdin.write(payload, 'utf8');
+    // Completion means accepted by the pipe, never that authentication succeeded.
+    s.child.stdin.write(payload, 'utf8', error => {
+      if (error) { s.diagnostic.inputFailures++; s.diagnostic.errorCode = diagnosticErrorCode(error); }
+      recordDiagnostic(s, error ? 'input_failed' : 'input_written');
+    });
   } catch (err) {
+    s.diagnostic.inputFailures++; s.diagnostic.errorCode = diagnosticErrorCode(err);
+    recordDiagnostic(s, 'input_failed');
     throw new Error(`failed to write stdin: ${(err as Error).message}`);
   }
   const submittedDesktopInput = s.presentation === 'agent_terminal' && payload.length > 0;

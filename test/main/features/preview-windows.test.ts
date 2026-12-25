@@ -62,6 +62,17 @@ beforeEach(() => {
 });
 
 describe('independent preview ownership and lifecycle', () => {
+  it('does not accept a video submission from a detached PC preview', async () => {
+    const main = new BrowserWindow({});
+    const page = { kind: 'file', path: path.resolve('fixture/storyboard.html'),
+      title: 'storyboard.html', options: { cid: 'original' } };
+    await openPreview('user-a', main.webContents, page);
+    const child = runtime.windows.at(-1);
+    initializePreview('user-a', child.webContents);
+    await expect(requestPreviewOwner('user-a', child.webContents, { kind: 'video-submit' }))
+      .rejects.toThrow('Invalid preview action');
+  });
+
   it.each([
     { name: 'a matching native window', windowSize: { width: 1040, height: 760 }, preserve: process.platform === 'win32' },
     { name: 'a previous capture without a window size', windowSize: undefined, preserve: false },
@@ -150,6 +161,21 @@ describe('independent preview ownership and lifecycle', () => {
     expect(child.webContents.send).toHaveBeenCalledWith('preview-windows:replace-request', {});
     expect(await replacePreview('user-a', child.webContents, true)).toEqual({ source: revised });
     expect(child.loadFile).toHaveBeenCalledOnce();
+  });
+
+  it('shows another part of the same film in its window, and leaves the part it already shows', async () => {
+    const main = new BrowserWindow({});
+    const shot = (startTime: number, endTime: number) => ({
+      kind: 'video', src: 'chat-media://local/fixture/film.mp4', title: 'Film', options: { startTime, endTime },
+    });
+    const { windowId } = await openPreview('user-a', main.webContents, shot(0, 2));
+    const child = runtime.windows.at(-1);
+    readyPreview('user-a', child.webContents);
+    await openPreview('user-a', main.webContents, shot(0, 2));
+    expect(child.webContents.send).not.toHaveBeenCalledWith('preview-windows:replace-request', {});
+    expect(await openPreview('user-a', main.webContents, shot(2, 5))).toEqual({ windowId });
+    expect(child.webContents.send).toHaveBeenCalledWith('preview-windows:replace-request', {});
+    expect(await replacePreview('user-a', child.webContents, true)).toEqual({ source: shot(2, 5) });
   });
 
   it('keeps the video window visible without reloading or raising stale content, including rapid selections', async () => {
@@ -448,18 +474,18 @@ describe('independent preview ownership and lifecycle', () => {
     expect(runtime.unsubscribe).toHaveBeenCalledOnce();
   });
 
-  // 2026-11-30: an HTML file previewed from a task moves to that task's
-  // browser in the main window. The request names no path: the owner gets the
-  // file this window was opened for, and the main window comes forward only
-  // once the page is shown there.
-  it('hands an HTML file from a task to the main window and brings it forward only on success', async () => {
+  it.each([
+    ['an HTML file', { kind: 'file', path: path.resolve('fixture', 'design', 'index.HTM'), title: 'index.HTM', options: { cid: 'design-task' } }],
+    ['an artifact', { kind: 'artifact', cid: 'design-task', artifactId: 'draft', title: 'Draft' }],
+  ])('hands only %s pinned to the preview to the main window and brings it forward only on success', async (_name, page) => {
     const main = new BrowserWindow({});
     const other = new BrowserWindow({});
-    const page = { kind: 'file', path: path.resolve('fixture', 'design', 'index.HTM'), title: 'index.HTM', options: { cid: 'design-task' } };
     await openPreview('user-a', main.webContents, page);
     const child = runtime.windows.at(-1);
     initializePreview('user-a', child.webContents);
-    const failed = requestPreviewOwner('user-a', child.webContents, { kind: 'open-browser', path: '/elsewhere/other.html' });
+    const failed = requestPreviewOwner('user-a', child.webContents, {
+      kind: 'open-browser', cid: 'other-task', artifactId: 'other', path: '/elsewhere/other.html',
+    });
     const [, request] = (main.webContents.send as any).mock.calls.at(-1);
     expect(request).toMatchObject({ kind: 'open-browser', source: page });
     resolvePreviewOwner(main.webContents, { requestId: request.requestId, result: { ok: false } });
@@ -480,6 +506,7 @@ describe('independent preview ownership and lifecycle', () => {
   });
 
   it.each([
+    ['for a saved app', { kind: 'app', appId: 'saved-app', title: 'index.html' }],
     ['without a task', { kind: 'file', path: '/fixture/site/index.html', title: 'index.html', options: { projectId: 'project-a' } }],
     ['that is not HTML', { kind: 'file', path: '/fixture/site/notes.md', title: 'notes.md', options: { cid: 'design-task' } }],
     ['that looks like HTML only by name', { kind: 'file', path: '/fixture/site/index.html.txt', title: 'index.html.txt', options: { cid: 'design-task' } }],

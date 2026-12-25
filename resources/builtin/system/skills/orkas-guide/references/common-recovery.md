@@ -63,6 +63,10 @@ Keep Orkas open and online, then check the status under **Account settings > Dat
 
 For task notifications, check **Account settings > General > System notifications** and your computer's notification permission. For commercial voice input, confirm sign-in and credits. The open-source build uses its configured Orkas API Key. Check that a microphone is available and allowed in system settings. For an official app update (commercial edition only), save current work, then use **Account settings > General > App & updates** to download it and **Restart to update**.
 
+## Dictation
+
+**Dictation language.** There is no separate dictation language selector. **Models > Speech** controls text-to-speech. **General > 语言 / Language** changes the interface. Ukrainian is unavailable in the interface language list. With **Русский** selected, a new recording can use automatic language detection by sentence on supported services. This does not force Russian. Try a short phrase and check the draft before sending.
+
 ## When normal recovery is not enough
 
 Preserve the task title, approximate time, visible error, and whether an external action may already have occurred. In the commercial edition, send that information with **Send feedback** in the sidebar account menu. Do not include passwords, secret keys, access tokens, or unrelated private content.

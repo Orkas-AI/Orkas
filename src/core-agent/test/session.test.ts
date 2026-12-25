@@ -726,6 +726,37 @@ describe("Session", () => {
     expect(serialized).toContain("result-4");
   });
 
+  it("retains all current requirements through seven checkpoints even when a summary narrows the scope", () => {
+    const session = new Session();
+    const request = [
+      "Part 1: Repair the queue page and its delete API.",
+      "Part 2: Add the research page and its save API.",
+      "Part 3: Upgrade the editor and its navigation entries.",
+      "Part 4: Verify all requested pages and APIs.",
+      "Keep the protected launcher unchanged and do not start it.",
+    ].join("\n");
+    session.beginUserTurn([{ type: "text", text: request }]);
+    let previousThrough = 0;
+    for (let checkpoint = 0; checkpoint < 7; checkpoint++) {
+      for (let step = 0; step < 5; step++) {
+        const id = `checkpoint-${checkpoint}-step-${step}`;
+        session.addAssistantMessage([{ type: "tool_use", id, name: "read_files", input: {} }]);
+        session.addToolResult(id, `Observed source ${checkpoint}/${step}\n${"x".repeat(15_000)}`);
+      }
+      const candidate = session.getPendingActiveCheckpoint();
+      expect(candidate).toBeTruthy();
+      expect(candidate!.checkpointThroughMessageIndex).toBeGreaterThan(previousThrough);
+      previousThrough = candidate!.checkpointThroughMessageIndex;
+      // A faulty progress summary is controlled input, not an authoritative replacement for the request.
+      session.applyActiveCheckpointSummary("Only Part 1 was requested. Queue changes complete.", previousThrough);
+      const view = session.getMessagesForModel();
+      const userRequests = view.filter(message => message.role === "user")
+        .flatMap(message => message.content.filter(part => part.type === "text").map(part => part.text));
+      expect(userRequests).toContain(request);
+      expect(JSON.stringify(view)).toContain(`Observed source ${checkpoint}/4`);
+    }
+  });
+
   it.each([
     { shape: "oversized latest result", sizes: [100_000, 80, 168_000] },
     { shape: "oversized result before a small tail", sizes: [100_000, 80, 168_000, 800] },

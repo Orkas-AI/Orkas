@@ -2,18 +2,18 @@
 
 ## Before spending
 
-`video.request_budget` with everything you plan, once, before the first paid call:
+After saving the cut, call `video.request_budget` with the planned external calls before dispatch:
 
 ```json
-{ "op": "video.request_budget", "production_dir": "lamp-ad",
-  "planned": [{ "kind": "video", "count": 2, "duration": 8, "resolution": "720p", "ratio": "9:16" }] }
+{ "op": "video.request_budget", "production_dir": "lamp-ad", "video_id": "main",
+  "planned": [{ "kind": "video", "shot": "glow", "count": 1, "duration": 8, "ratio": "9:16", "reference_images": 1, "generate_audio": false }] }
 ```
 
-`covered` means configured services can make the plan. It is not a price, balance check or spending authorization: service accounts bill directly and this build cannot verify their charges. State the planned external calls and obtain the user's authorization once before sending them. With unavailable services or declined spending, use [Material fallback](../SKILL.md#material-fallback) to decide whether existing material meets the request or an alternative needs the user's decision.
+A response with `requires_user_decision` creates an app offer. Say which calls are planned and wait. The user can submit that offer or confirm it in a short, explicit reply. For the reply, use `price_answer:"confirm"` or `price_answer:"decline"` for the same video. A storyboard approval is a separate decision. The user's provider bills directly and the fee remains unknown. With unavailable services or declined spending, use [Material fallback](../SKILL.md#material-fallback) to decide whether existing material meets the request or an alternative needs the user's decision.
 
 ## Calling
 
-Pass `production_dir` on every `generate_video` and `generate_image`. Up to 4 can run at once, so request independent shots together. Once the planned external calls are authorized, group independent stills with distinct output paths and all references ready. Check each still before submitting any image or shot that uses it as a reference.
+Keep the same shot IDs, count, duration, aspect and other generation controls through the offer and the requests. When using references, count the images and videos in the plan. Pass `production_dir` on every `generate_video` and `generate_image`. Up to 4 can run at once, so request independent shots together. Once the planned external calls are authorized, group independent stills with distinct output paths and all references ready. Check each still before submitting any image or shot that uses it as a reference.
 
 ```json
 { "prompt": "...", "output_path": "lamp-ad/shots/glow.mp4", "production_dir": "lamp-ad",
@@ -21,7 +21,7 @@ Pass `production_dir` on every `generate_video` and `generate_image`. Up to 4 ca
   "reference_image_paths": ["lamp-ad/media/lamp.jpg"], "generate_audio": false }
 ```
 
-Each result returns the real length, frames to look at, and an `asset_id` already in `assets.json`. Write the timeline from the real length.
+Each result returns the real length, frames to inspect, and an `asset_id` in `assets.json`. Use the shot’s stable ID and leave resolution to the configured service unless the user selected one. Apply the result in the current `videos/<video_id>/manifest.json`: replace the pending scene with a clip using the returned asset and its measured duration. Keep wanted source sound with `"audio":"keep"`. Run `video.check` on the saved cut.
 
 Reuse an existing completed file when the tool returns it. An interrupted or unclear request may already have been billed: retain its local request record, check `video.status` and the service account, and do not dispatch another request automatically. A different prompt or output path is not permission for another paid attempt. Only a confirmed undispatched failure can be repaired under the unchanged authorization; an explicit new paid attempt needs the user's authorization for that attempt.
 

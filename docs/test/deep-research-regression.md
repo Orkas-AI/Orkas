@@ -103,9 +103,14 @@ fetch/evidence 记录丢失或 pending 来源未各追加一次都会失败。�
 或 `stat_file` 做新任务中的重复检查；报告包含完整十一列对比表、
 `Evidence used` 和明确来源/缺口边界，且总长度不超过 10,000 字符；无硬性收敛停止；
 总 tool loop 不超过 16。
-该 case 刻意允许多个单步 `manage_execution_plan` 调用，只约束用户结果和模型轮次，
-避免把可选 `set_statuses` 误变成强制批量协议。其 negative control 会让历史上的
-23-loop、重复 ledger/report 检查和串行首批抓取分别触发独立失败信号。
+The historical case allowed multiple single-step plan updates. The PC runtime
+now disables `manage_execution_plan`; research delivery must not require creating
+milestones or updating that plan. Keep citation/report verification, saved caps,
+evidence ledgers and explicit fetch-only pauses. Deterministic coverage lives in
+`execution-plan-prompt-budget.test.ts`, the packaged research script cases and
+the failed-turn retry cases. Their passes do not certify a new live-model run.
+The existing negative controls still reject the historical 23-loop run,
+repeated ledger/report checks and serial initial fetches independently.
 
 候选数量不是 production-outcome 的硬阈值。若发现搜索只返回一或两个合格官方
 来源，Agent 必须先冻结实际发现的集合、在一个响应内抓取全部来源，并将结果标成
@@ -139,6 +144,7 @@ production acceptance 通过，独立 Terra judge 给 58.8/100，因此总体仍
 门禁；第二批虽满足数量门禁但没有做到最小 gap convergence，报告生成的两个模型
 调用分别耗时 108.4 和 83.2 秒。
 
+SDK compatibility coverage does not imply that PC exposes the plan tool.
 通用计划工具另由 core-agent 单测验证 `set_statuses`：整批先校验、一次 revision
 提交，重复/不存在的 step、非法 status 或多个 `in_progress` 均原子失败；原有
 `set_status` 继续有效。进展门禁的 problem-discovery case 还验证空文件创建与内容

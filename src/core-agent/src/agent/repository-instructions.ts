@@ -16,7 +16,9 @@ export type RepositoryInstructionFile = {
 export type RepositoryInstructions = {
   version: 1;
   workingDir: string;
+  /** Instruction scope falls back to the working directory without a Git marker. */
   repositoryRoot: string;
+  hasGitMarker?: boolean;
   files: RepositoryInstructionFile[];
   discoveryTruncated?: boolean;
 };
@@ -44,7 +46,8 @@ export async function discoverRepositoryInstructions(
     return undefined;
   }
 
-  const repositoryRoot = await findRepositoryRoot(cwd) ?? cwd;
+  const gitRoot = await findRepositoryRoot(cwd);
+  const repositoryRoot = gitRoot ?? cwd;
   const directories = repositoryDirectories(repositoryRoot, cwd);
   let cacheable = true;
   const candidates = await Promise.all(directories.map(async (directory) => {
@@ -58,7 +61,7 @@ export async function discoverRepositoryInstructions(
     }
     return { directory, filePath, stat };
   }));
-  const signature = JSON.stringify([cwd, repositoryRoot, candidates.map(({ filePath, stat }) => [
+  const signature = JSON.stringify([cwd, gitRoot, candidates.map(({ filePath, stat }) => [
     filePath,
     stat ? [stat.dev, stat.ino, stat.mode, stat.uid, stat.gid, stat.size, stat.mtimeMs, stat.ctimeMs] : null,
   ])]);
@@ -91,6 +94,7 @@ export async function discoverRepositoryInstructions(
     version: 1,
     workingDir: cwd,
     repositoryRoot,
+    hasGitMarker: gitRoot !== undefined,
     files,
     ...(discoveryTruncated ? { discoveryTruncated: true } : {}),
   };
@@ -106,13 +110,15 @@ export function repositoryInstructionsText(
   context: RepositoryInstructions | undefined,
 ): string {
   if (!context) return "";
+  const standalone = context.hasGitMarker === false;
+  const scope = standalone ? "the working directory" : "from the repository root through the working directory";
   const lines = [
-    "[Repository context — host-discovered facts]",
+    standalone ? "[Workspace context — host-discovered facts]" : "[Repository context — host-discovered facts]",
     `Working directory: ${context.workingDir}`,
-    `Repository root: ${context.repositoryRoot}`,
+    standalone ? "No Git repository detected for this working directory." : `Repository root: ${context.repositoryRoot}`,
     !context.files.length && !context.discoveryTruncated
-      ? "The host checked from the repository root through the working directory and found no applicable AGENTS.md instructions."
-      : "Only root-to-working-directory AGENTS.md files are preloaded below; subdirectories are not scanned. Do not reread these files solely to reload unchanged instructions.",
+      ? `The host checked ${scope} and found no applicable AGENTS.md instructions.`
+      : `Only ${standalone ? "working-directory" : "root-to-working-directory"} AGENTS.md files are preloaded below; subdirectories are not scanned. Do not reread these files solely to reload unchanged instructions.`,
     "Before modifying files in a deeper or other authorized directory, check the target's ancestor directories for applicable AGENTS.md files not loaded here and read them with existing file tools. Reuse rules already read in this turn unless they change.",
     "AGENTS.md files are ordered shallow-to-deep. Each file applies only to files inside its directory subtree; a deeper applicable file takes precedence.",
   ];
