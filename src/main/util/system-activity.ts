@@ -1,3 +1,4 @@
+
 export type SystemActivitySnapshot = {
   wall_time_ms: number;
   suspended_total_ms: number;

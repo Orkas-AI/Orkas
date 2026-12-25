@@ -12,6 +12,9 @@ function harness(initial = [
   let batches = initial.map(batch => ({ ...batch, created_at_ms: 1, display_items: [] }));
   let listener: (event: unknown) => Promise<void>;
   const body = { innerHTML: '', addEventListener: vi.fn((_: string, cb: typeof listener) => { listener = cb; }) };
+  let clearListener: () => Promise<void>;
+  const clear = { disabled: true, textContent: '', addEventListener: vi.fn((_: string, cb: typeof clearListener) => { clearListener = cb; }) };
+  const elements: Record<string, unknown> = { 'settings-recycle-body': body, 'settings-recycle-clear': clear };
   const messages = JSON.parse(readFileSync(resolve(__dirname, '../../src/renderer/locales/en.json'), 'utf8'));
   const confirm = vi.fn(async () => true);
   const toast = vi.fn();
@@ -33,19 +36,19 @@ function harness(initial = [
   };
   vm.createContext(context);
   vm.runInContext(readFileSync(resolve(__dirname, '../../src/renderer/modules/settings.js'), 'utf8'), Object.assign(context, {
-    window, document: { querySelectorAll: () => [], documentElement: { lang: 'en' }, getElementById: (id: string) => id === 'settings-recycle-body' ? body : null },
+    window, document: { querySelectorAll: () => [], documentElement: { lang: 'en' }, getElementById: (id: string) => elements[id] ?? null },
     t: (key: string) => messages[key] || key,
     uiConfirmDanger: confirm, uiConfirm: vi.fn(async () => true), uiToast: toast, Monitor: window.Monitor,
     createLogger: () => ({ warn: (...args: unknown[]) => warnings.push(args) }),
   }));
   const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
-  const click = (attribute: string, value = '') => listener({ target: {
+  const click = (attribute: string, value = '') => attribute === 'data-recycle-clear' ? clearListener() : listener({ target: {
     closest: (selector: string) => selector.includes(`[${attribute}]`) ? {
       disabled: false, getAttribute: () => value,
       hasAttribute: (name: string) => name === attribute,
     } : null,
   } });
-  return { body, confirm, toast, remove, removeRecord, restore, warnings, events, list, flush, click,
+  return { body, clear, confirm, toast, remove, removeRecord, restore, warnings, events, list, flush, click,
     refresh: () => window.initRecycleBin(),
     boundListeners: () => body.addEventListener.mock.calls.length,
     remaining: () => batches.map(batch => batch.id),
@@ -59,7 +62,7 @@ describe('empty the selected recycle bin source', () => {
     const app = harness();
     await app.show();
     await app.flush();
-    expect(app.body.innerHTML).toContain('data-recycle-clear');
+    expect(app.clear.disabled).toBe(false);
     await app.click('data-recycle-clear');
     await app.flush();
     expect(app.confirm).toHaveBeenCalledWith(expect.objectContaining({
@@ -84,7 +87,7 @@ describe('empty the selected recycle bin source', () => {
   it('disables clearing an empty source without opening a confirmation', async () => {
     const app = harness([]);
     await app.show();
-    expect(app.body.innerHTML).toMatch(/<button[^>]*data-recycle-clear[^>]*disabled/);
+    expect(app.clear.disabled).toBe(true);
     await app.click('data-recycle-clear');
     expect(app.confirm).not.toHaveBeenCalled();
     expect(app.remove).not.toHaveBeenCalled();
@@ -108,7 +111,8 @@ describe('empty the selected recycle bin source', () => {
     app.add('cloud-new');
     approve(true);
     await app.flush();
-    expect(app.body.innerHTML).toContain('Emptying');
+    expect(app.clear.disabled).toBe(true);
+    expect(app.clear.textContent).toContain('Emptying');
     expect(app.remove).toHaveBeenCalledTimes(1);
     finish();
     await pending;
@@ -179,6 +183,7 @@ describe('local recycle refresh and restore feedback', () => {
     expect(app.body.innerHTML).toContain('data-recycle-restore="new-cleanup-batch"');
     expect(app.body.innerHTML).not.toContain('data-recycle-tab=');
     expect(app.boundListeners()).toBe(1);
+    expect(app.clear.addEventListener).toHaveBeenCalledTimes(1);
     expect(app.list).toHaveBeenCalledTimes(2);
   });
 

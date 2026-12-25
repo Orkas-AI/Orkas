@@ -25,8 +25,10 @@ import re
 import socket
 import ssl
 import sys
+import threading
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 from urllib.request import getproxies
@@ -64,6 +66,8 @@ _RAW_ANCHOR_HREF_RE = re.compile(
 )
 _SKIP_TEXT_TAGS = {"script", "style", "noscript", "template", "head", "svg"}
 _HEADING_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
+# Foreign content whose <title> labels a graphic, not the document.
+_FOREIGN_TAGS = {"svg", "math"}
 # Block-level tags that end one paragraph of body text and start the next.
 # Used to recover the FIRST content block (see first_content_block); a block
 # tag closes the current block so a heading between two paragraphs can't merge
@@ -81,6 +85,27 @@ _BLOCK_TAGS = {
 _NONBODY_TAGS = {"nav", "header", "footer", "aside"}
 # Latin (". ! ?") and CJK ("。！？") sentence terminators.
 _SENTENCE_END_RE = re.compile("[.!?。！？]")
+# Elements with no content or end tag; an attribute on one cannot wrap text.
+_VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+              "param", "source", "track", "wbr"}
+# A block whose every text fragment has at most this many words (CJK: two
+# characters per word) and no sentence terminator is a row of labels: a menu,
+# tab bar, breadcrumb or button, not the page's opening prose. Calibrated on
+# the development snapshots: store and tab labels (商城, AI 产品), a breadcrumb
+# (联想知识库 › 全部文章) and titles such as "Linear for Agents" have at most
+# three; every prose opening there has a longer fragment or a terminator.
+_LABEL_MAX_WORDS = 3
+# Text that is only a time, date, price or number keeps at most this many
+# letters beside its digits ("1930—2026", "2026. 11.5", "$0", "12:30 pm").
+_NUMERIC_MAX_LETTERS = 3
+
+LINK_CHECK_MAX_URLS = 12      # the representative links seo-crawl lists
+LINK_CHECK_TIMEOUT = 10.0     # seconds per request
+LINK_CHECK_BUDGET = 40.0      # seconds for the whole check
+LINK_CHECK_WORKERS = 4
+LINK_CHECK_MAX_REQUESTS = 24  # redirect hops and GET confirmations included
+# RFC 9209: an intermediary that refused to forward the request by policy.
+_PROXY_DENIED_RE = re.compile(r"(?:^|;)\s*error\s*=\s*http_request_denied\s*(?:;|,|$)", re.IGNORECASE)
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -206,12 +231,13 @@ def _proxy_for(scheme: str, host: str):
     return (pr.hostname, pr.port or 80)
 
 
-def _fetch_once(url: str, timeout: float, ua: str) -> dict:
+def _fetch_once(url: str, timeout: float, ua: str, method: str = "GET", read_body: bool = True) -> dict:
     """One HTTP request to a validated target. No redirect following.
 
     Direct path pins the connection to a validated public IP. When a system
     proxy is configured, route through it (CONNECT tunnel for https) and let
-    the proxy resolve the target — local DNS is skipped on this path."""
+    the proxy resolve the target — local DNS is skipped on this path.
+    `read_body=False` (status checks) closes the response unread."""
     normalized, scheme, host, port, literal_ip = parse_and_check_scheme(url)
     parts = urlsplit(normalized)
     selector = parts.path or "/"
@@ -243,7 +269,7 @@ def _fetch_once(url: str, timeout: float, ua: str) -> dict:
             conn = _PinnedHTTPConnection(host, pinned_ip, port=port, timeout=timeout)
 
     try:
-        conn.request("GET", req_target, headers={
+        conn.request(method, req_target, headers={
             "Host": host,
             "User-Agent": ua,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -251,7 +277,7 @@ def _fetch_once(url: str, timeout: float, ua: str) -> dict:
             "Connection": "close",
         })
         resp = conn.getresponse()
-        raw = resp.read(MAX_BODY_BYTES + 1)
+        raw = resp.read(MAX_BODY_BYTES + 1) if read_body else b""
         headers = {k.lower(): v for k, v in resp.getheaders()}
         status = resp.status
         location = resp.getheader("Location")
@@ -312,7 +338,13 @@ class _PageParser(HTMLParser):
         self.jsonld_raw: list[str] = []
         self._text_parts: list[str] = []
         self._blocks: list[str] = []       # completed body-prose blocks, in order
+        self._block_chrome: list[bool] = []  # per block: page chrome, not prose
         self._block_buf: list[str] = []     # text of the block currently open
+        self._block_runs: list[str] = []    # its text fragments, one per text node
+        # Open overlay container as [tag, nesting depth of that tag]: a dialog,
+        # an element hidden until a script shows it, or text the author keeps
+        # out of search snippets. Consent banners are built this way.
+        self._overlay: list | None = None
         # A bypass ("skip to content") link is the page's first focusable
         # element, ahead of the masthead and headings. A block holding only an
         # in-page anchor before any heading or page chrome is that link, not
@@ -323,6 +355,10 @@ class _PageParser(HTMLParser):
         self._chrome_seen = False
         self._nonbody_depth = 0             # inside nav/header/footer/aside
         self._skip_depth = 0
+        # The page title is the document's first HTML <title>; a <title> in
+        # inline SVG or MathML labels that graphic, and later ones are ignored.
+        self._foreign_depth = 0
+        self._title_done = False
         self._in_title = False
         self._heading_level = 0
         self._heading_buf: list[str] = []
@@ -334,7 +370,7 @@ class _PageParser(HTMLParser):
         if tag == "html" and "lang" in a:
             self.html_lang = a["lang"].strip() or None
         elif tag == "title":
-            self._in_title = True
+            self._in_title = self._foreign_depth == 0 and not self._title_done
         elif tag == "meta":
             self.metas.append(a)
         elif tag == "link":
@@ -355,6 +391,8 @@ class _PageParser(HTMLParser):
                 self._jsonld_buf = []
         if tag in _SKIP_TEXT_TAGS:
             self._skip_depth += 1
+        if tag in _FOREIGN_TAGS:
+            self._foreign_depth += 1
         # A block boundary closes the paragraph that was open; entering a
         # chrome container marks its text as non-body until the matching close.
         if tag in _BLOCK_TAGS:
@@ -366,12 +404,28 @@ class _PageParser(HTMLParser):
         # After the flush above: text closed by this tag came before it.
         if tag in _NONBODY_TAGS or tag in _HEADING_TAGS:
             self._chrome_seen = True
+        if tag not in _VOID_TAGS:
+            if self._overlay is None:
+                if _is_overlay(tag, a):
+                    self._overlay = [tag, 1]
+            elif tag == self._overlay[0]:
+                self._overlay[1] += 1
+
+    def _close_overlay(self, tag):
+        if self._overlay is not None and tag == self._overlay[0]:
+            self._overlay[1] -= 1
+            if self._overlay[1] == 0:
+                self._overlay = None
 
     def handle_startendtag(self, tag, attrs):
         # void/self-closing forms (e.g. <meta .../>, <img .../>, <link .../>)
         self.handle_starttag(tag, attrs)
+        if tag not in _VOID_TAGS:
+            self._close_overlay(tag)
         if tag in _SKIP_TEXT_TAGS:
             self._skip_depth -= 1
+        if tag in _FOREIGN_TAGS:
+            self._foreign_depth -= 1
         if tag in _NONBODY_TAGS and self._nonbody_depth > 0:
             self._nonbody_depth -= 1
         if tag in _HEADING_TAGS:
@@ -383,6 +437,8 @@ class _PageParser(HTMLParser):
 
     def handle_endtag(self, tag):
         if tag == "title":
+            if self._in_title:
+                self._title_done = True
             self._in_title = False
         elif tag == "script":
             if self._in_jsonld:
@@ -397,10 +453,13 @@ class _PageParser(HTMLParser):
             self._nonbody_depth -= 1
         if tag in _SKIP_TEXT_TAGS and self._skip_depth > 0:
             self._skip_depth -= 1
+        if tag in _FOREIGN_TAGS and self._foreign_depth > 0:
+            self._foreign_depth -= 1
         if tag == "a":
             self.finish_anchor()
             if self._a_inpage:
                 self._a_inpage.pop()
+        self._close_overlay(tag)
 
     def handle_data(self, data):
         if self._in_title:
@@ -413,12 +472,14 @@ class _PageParser(HTMLParser):
             self._text_parts.append(data)
             if self._anchor_href:
                 self._anchor_text.append(data)
-            # Body-prose block stream: exclude heading text (own field) and
-            # page-chrome containers so first_content_block is the first real
-            # paragraph. visible_text/text_sample/word_count are unaffected.
-            if self._heading_level == 0 and self._nonbody_depth == 0:
+            # Body-prose block stream: exclude heading text (own field),
+            # page-chrome containers and overlays so first_content_block is the
+            # first real paragraph. visible_text/text_sample/word_count are
+            # unaffected.
+            if self._heading_level == 0 and self._nonbody_depth == 0 and self._overlay is None:
                 self._block_buf.append(data)
                 if data.strip():
+                    self._block_runs.append(data)
                     if self._a_inpage and self._a_inpage[-1]:
                         self._block_has_inpage = True
                     else:
@@ -439,20 +500,45 @@ class _PageParser(HTMLParser):
         bypass_link = self._block_has_inpage and not self._block_has_prose and not self._chrome_seen
         if block and not bypass_link:
             self._blocks.append(block)
+            self._block_chrome.append(_is_page_chrome(block, self._block_runs))
         self._block_buf = []
+        self._block_runs = []
         self._block_has_prose = False
         self._block_has_inpage = False
 
     def first_content_block(self) -> str:
-        """First paragraph-level block of body prose (headings and nav/header/
-        footer/aside excluded). The old first_paragraph was the first 320 chars
-        of the whole page — never < 60 chars, so the answer-first signal
-        (content.py / geo_score.py test len(first) < 60) could never fire."""
+        """First paragraph-level block of body prose (headings, nav/header/
+        footer/aside, overlays and page-chrome blocks excluded), or "" when the
+        body has none. The old first_paragraph was the first 320 chars of the
+        whole page — never < 60 chars, so the answer-first signal (content.py /
+        geo_score.py test len(first) < 60) could never fire. 2026-12-13: the
+        first block was then a store label, a date or a consent notice on
+        every recorded homepage, so chrome blocks are skipped."""
         self._flush_block()  # capture a trailing block with no closing tag
-        for block in self._blocks:
-            if block:
+        for block, chrome in zip(self._blocks, self._block_chrome):
+            if block and not chrome:
                 return block
         return ""
+
+
+def _is_overlay(tag: str, attrs: dict) -> bool:
+    """A dialog, an element hidden until a script shows it, or text the author
+    excluded from search snippets. Decided by markup alone, never by words."""
+    return (tag == "dialog" or "hidden" in attrs or "data-nosnippet" in attrs
+            or attrs.get("role", "").strip().lower() in ("dialog", "alertdialog")
+            or attrs.get("aria-modal", "").strip().lower() == "true")
+
+
+def _is_page_chrome(block: str, runs: list[str]) -> bool:
+    """Whether a body block is page chrome rather than prose: text that is
+    only a time, date, price or number, or a block made only of very short
+    label fragments (each text node at most _LABEL_MAX_WORDS words) with no
+    sentence terminator. Length and structure only; no word lists."""
+    if any(ch.isdigit() for ch in block) and sum(ch.isalpha() for ch in block) <= _NUMERIC_MAX_LETTERS:
+        return True
+    if _SENTENCE_END_RE.search(block):
+        return False
+    return all(_count_words(run) <= _LABEL_MAX_WORDS for run in runs)
 
 
 def _count_words(text: str) -> int:
@@ -562,7 +648,10 @@ def extract_fields(html: str, page_url: str, *, status: int | None = 200,
     # images / alt coverage
     images = [{"src": urljoin(page_url, im["src"].strip()) if im["src"] else "", "alt": im["alt"]}
               for im in p.images]
-    missing_alt = sum(1 for im in p.images if im["alt"] is None or not str(im["alt"]).strip())
+    # Only an image without an alt attribute lacks alt; alt="" is how HTML
+    # marks a decorative image (WCAG technique H67), so it is counted apart.
+    missing_alt = sum(1 for im in p.images if im["alt"] is None)
+    empty_alt = sum(1 for im in p.images if im["alt"] is not None and not str(im["alt"]).strip())
 
     # structured data
     jsonld_objs, jsonld_types = [], []
@@ -588,6 +677,7 @@ def extract_fields(html: str, page_url: str, *, status: int | None = 200,
     heading_order = [h["level"] for h in p.headings]
     text = p.visible_text()
     word_count = _count_words(text)
+    opening = p.first_content_block()
 
     noindex = _meta_robots_noindex(p.metas)
     # Indexability needs both halves. The directive is in the HTML, but the 200
@@ -626,6 +716,7 @@ def extract_fields(html: str, page_url: str, *, status: int | None = 200,
         "word_count": word_count,
         "images_total": len(images),
         "images_missing_alt": missing_alt,
+        "images_empty_alt": empty_alt,
         "images": images[:200],
         "internal_link_count": len(internal),
         "external_link_count": len(external),
@@ -638,7 +729,10 @@ def extract_fields(html: str, page_url: str, *, status: int | None = 200,
         "hreflang_tags": hreflangs,
         "is_indexable": is_indexable,
         "noindex": noindex,
-        "first_paragraph": _first_sentence(p.first_content_block()),
+        "first_paragraph": _first_sentence(opening),
+        # False: the body has no prose block outside page chrome, so whether
+        # the page opens with an answer cannot be determined from it.
+        "opening_found": bool(opening),
         "text_length": len(text),
         "text_sample": text[:20000],
     }
@@ -788,6 +882,84 @@ def find_saved_links(terms: list[str]) -> dict:
 
 
 # ─────────────────────────────────────────────────────────────────────────
+# Link status — a bounded check of the representative internal links
+# ─────────────────────────────────────────────────────────────────────────
+
+def _declined_by_intermediary(headers: dict) -> bool:
+    """Whether a proxy or gateway refused to forward the request by policy
+    (RFC 9209 Proxy-Status error=http_request_denied). The target's own status
+    was then never observed."""
+    return any(_PROXY_DENIED_RE.search(member) for member in (headers.get("proxy-status") or "").split(","))
+
+
+def check_links(urls: list[str], timeout: float = LINK_CHECK_TIMEOUT, ua: str = DEFAULT_UA,
+                budget: float = LINK_CHECK_BUDGET, workers: int = LINK_CHECK_WORKERS,
+                max_requests: int = LINK_CHECK_MAX_REQUESTS) -> dict:
+    """HTTP status of up to LINK_CHECK_MAX_URLS links: HEAD, a GET (body
+    unread) to confirm an error status or a refused HEAD, redirects followed
+    and re-validated like the crawl itself. Each link ends `ok`, `broken`
+    (4xx/5xx, unreachable, redirect loop) or `not_checked` (the URL safety
+    rules refused it, a rate limit, a request an intermediary declined, or
+    the time/request budget ran out). A request starts only while a full
+    per-request timeout fits in the budget, so the check ends within it."""
+    if len(urls) > LINK_CHECK_MAX_URLS:
+        raise ValueError("at most {} links can be checked".format(LINK_CHECK_MAX_URLS))
+    for url in urls:
+        if urlsplit(url).scheme not in ("http", "https") or not urlsplit(url).netloc:
+            raise ValueError("--check-link values must be absolute http(s) URLs")
+    deadline = time.monotonic() + budget
+    lock = threading.Lock()
+    used = [0]
+
+    def take_request() -> bool:
+        with lock:
+            if used[0] >= max_requests:
+                return False
+            used[0] += 1
+            return True
+
+    def outcome(url, result, status, detail, final_url=None):
+        return {"url": url, "result": result, "status": status, "final_url": final_url or url, "detail": detail}
+
+    def one(url: str) -> dict:
+        current, method = url, "HEAD"
+        for _ in range(MAX_REDIRECTS + 2):  # every redirect hop plus one GET confirmation
+            if time.monotonic() + timeout > deadline:
+                return outcome(url, "not_checked", None, "the check's time budget ran out", current)
+            if not take_request():
+                return outcome(url, "not_checked", None, "the check's request budget ran out", current)
+            try:
+                hop = _fetch_once(current, timeout, ua, method=method, read_body=False)
+            except URLSafetyError:
+                return outcome(url, "not_checked", None, "not requested: the address did not pass the crawler's safety checks", current)
+            except (socket.timeout, TimeoutError):
+                return outcome(url, "broken", None, "unreachable: no response within {:g} s".format(timeout), current)
+            except ssl.SSLError:
+                return outcome(url, "broken", None, "unreachable: TLS connection failed", current)
+            except (OSError, http.client.HTTPException):
+                return outcome(url, "broken", None, "unreachable: connection failed", current)
+            status = hop["status"]
+            if _declined_by_intermediary(hop["headers"]):
+                return outcome(url, "not_checked", None, "an intermediary declined the request", current)
+            if 300 <= status < 400 and hop["location"]:
+                current = urljoin(hop["final_url"], hop["location"])
+                continue
+            if status == 429:
+                return outcome(url, "not_checked", None, "rate limited (HTTP 429)", current)
+            if status >= 400 and method == "HEAD":
+                method = "GET"  # some servers refuse or mishandle HEAD; confirm with a GET
+                continue
+            return outcome(url, "broken" if status >= 400 else "ok", status, "HTTP {}".format(status), current)
+        return outcome(url, "broken", None, "more than {} redirects".format(MAX_REDIRECTS), current)
+
+    if not urls:
+        return {"links": [], "requests": 0}
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(urls)))) as pool:
+        links = list(pool.map(one, urls))
+    return {"links": links, "requests": used[0]}
+
+
+# ─────────────────────────────────────────────────────────────────────────
 # Site-level context (robots.txt) + CLI entry
 # ─────────────────────────────────────────────────────────────────────────
 
@@ -851,10 +1023,17 @@ def main(argv):
     modes = ap.add_mutually_exclusive_group()
     modes.add_argument("--file", default=None, help="read HTML from a local file instead of fetching")
     modes.add_argument("--find-links", action="store_true", help="search discovered links in the saved root crawl")
+    modes.add_argument("--check-link", action="append", default=None,
+                       help="HTTP status of this link (repeatable, at most {}); used by seo-report diagnose".format(
+                           LINK_CHECK_MAX_URLS))
     ap.add_argument("--term", action="append", default=[], help="literal URL or anchor text to match with --find-links")
     ap.add_argument("--base-url", default=None, help="base URL for link resolution with --file")
     ap.add_argument("--out", default=None, help="write full JSON here; stdout then carries a compact summary")
     args = ap.parse_args(argv)
+    if args.check_link is not None:
+        if args.url or args.out or args.base_url or args.term:
+            raise ValueError("--check-link takes only the links to check")
+        return {"ok": True, **check_links(args.check_link, ua=args.user_agent)}
     if args.find_links:
         if args.url or args.out or args.base_url:
             raise ValueError("--find-links reads only the saved root crawl and accepts no URL or output path")

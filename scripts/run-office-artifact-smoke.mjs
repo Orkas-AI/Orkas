@@ -204,6 +204,8 @@ process.env.ORKAS_WORKSPACE_ROOT = path.join(tempDir, 'orkas-container');
 fs.mkdirSync(process.env.ORKAS_WORKSPACE_ROOT, { recursive: true });
 const officeToolsModule = await import('../src/main/model/core-agent/office-tools.ts');
 const { createOfficeTools } = officeToolsModule.default || officeToolsModule;
+const coreAgentModule = await import('#core-agent');
+const { markProgrammaticToolCallState } = coreAgentModule.default || coreAgentModule;
 const officeFixtureModule = await import('../eval/model-eval/regression/office-production-fixtures.ts');
 const {
   inspectOfficeProductionArtifacts,
@@ -318,6 +320,7 @@ try {
 
   // Reopen the real saved workbook: layout changes must preserve the requested
   // formula addresses and their independently known values in both directions.
+  const programmaticRead = { workingDir: tempDir, state: markProgrammaticToolCallState({}) };
   for (const [target, formula, value] of [
     ['/汇总/B1', "SUM('数据'!$B$2:$B$2)", '100'],
     ['/数据/C2', "'汇总'!$A$2", '7'],
@@ -325,7 +328,7 @@ try {
   ]) {
     const result = await officeRead.execute({
       path: workbook, mode: 'get', targets: [target],
-    }, { workingDir: tempDir, state: {} });
+    }, programmaticRead);
     assert(!result.isError, `created XLSX formula read failed: ${result.content}`);
     const match = firstOfficeReadMatch(result, 'created XLSX cross-sheet formula');
     assert(match.format?.formula === formula, `created XLSX formula changed: ${JSON.stringify(match.format?.formula)}`);
@@ -366,7 +369,7 @@ try {
     path: workbook,
     mode: 'get',
     targets: ['/数据/A2'],
-  }, { workingDir: tempDir, state: {} });
+  }, programmaticRead);
   assert(!editedTextCell.isError, `office_read XLSX text cell failed: ${editedTextCell.content}`);
   const editedTextMatch = firstOfficeReadMatch(editedTextCell, 'edited XLSX text cell');
   assert(editedTextMatch.text === '00999', `edited XLSX text value was ${JSON.stringify(editedTextMatch.text)}`);
@@ -379,7 +382,7 @@ try {
     path: workbook,
     mode: 'get',
     targets: ['/数据/B2'],
-  }, { workingDir: tempDir, state: {} });
+  }, programmaticRead);
   assert(!editedFormulaCell.isError, `office_read XLSX formula cell failed: ${editedFormulaCell.content}`);
   const editedFormulaMatch = firstOfficeReadMatch(editedFormulaCell, 'edited XLSX formula cell');
   assert(
@@ -427,10 +430,11 @@ try {
     'office-mixed-delivery',
     'office-wps-proprietary-input',
     'office-pdf-page-edit',
-    'office-sales-workbook-analysis',
-    'office-workbook-add-margin-column',
-    'office-docx-report-from-sources',
-    'office-formal-documents-batch',
+    'ppt-existing-deck-safe-edit',
+    'ppt-existing-deck-evidence-review',
+    'ppt-mixed-source-executive-update',
+    'ppt-existing-deck-bounded-redesign',
+    'ppt-reference-template-six-slide-production',
   ];
   for (const scenarioId of fixtureScenarios) {
     const fixtureRoot = path.join(tempDir, 'production-fixtures', scenarioId);

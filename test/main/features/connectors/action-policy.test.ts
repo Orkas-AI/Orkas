@@ -9,6 +9,16 @@ function risk(id: string, name: string, extra: Partial<ToolSchema> = {}, custom 
 
 describe('connector operation classification', () => {
   it.each([
+    ['gdrive', 'GOOGLEDRIVE_CREATE_FOLDER'], ['gdrive', 'GOOGLEDRIVE_UPLOAD_FILE'],
+    ['gdrive', 'GOOGLEDRIVE_MOVE_FILE'], ['onedrive', 'ONE_DRIVE_ONEDRIVE_CREATE_FOLDER'],
+    ['onedrive', 'ONE_DRIVE_ONEDRIVE_UPLOAD_FILE'], ['gmail', 'create_draft'],
+    ['gmail', 'modify_message_labels'], ['outlook', 'OUTLOOK_CREATE_DRAFT'],
+  ])('keeps catalog edits directly available without trusting a custom copy of %s/%s', (id, name) => {
+    expect(risk(id, name).risk).toBe('W');
+    expect(risk(id, name, {}, true).risk).toBe('H');
+  });
+
+  it.each([
     ['estimate_rank_tracker_cost', 'R', undefined],
     ['get_ai_visibility_run', 'R', undefined],
     ['create_project', 'W', undefined],

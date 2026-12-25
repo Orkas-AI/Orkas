@@ -8,6 +8,7 @@ const { ListToolsRequestSchema, CallToolRequestSchema } = require('@modelcontext
 
 const TOKEN = process.env.GOOGLE_ACCESS_TOKEN || '';
 const BASE = 'https://sheets.googleapis.com/v4';
+const REQUEST_TIMEOUT_MS = 60_000;
 const SPREADSHEET_ID_DESC =
   'The long hash in the URL after /spreadsheets/d/. For existing files, the user must first ' +
   'select the spreadsheet from the Google Sheets connector menu or use a spreadsheet created by Orkas.';
@@ -195,6 +196,7 @@ async function gFetch(pathAndQuery, init) {
   if (!TOKEN) throw new Error('GOOGLE_ACCESS_TOKEN env var not set');
   const res = await fetch(`${BASE}${pathAndQuery}`, {
     ...init,
+    signal: init?.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     headers: {
       Authorization: `Bearer ${TOKEN}`, Accept: 'application/json',
       ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
@@ -452,7 +454,7 @@ async function callTool(name, args) {
       matchEntireCell: args.matchEntireCell === true,
       searchByRegex: args.searchByRegex === true,
     };
-    const signal = range === undefined ? undefined : AbortSignal.timeout(60_000);
+    const signal = range === undefined ? undefined : AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     if (range !== undefined) {
       fr.range = await resolveFindReplaceRange(id, range, sheetId, signal);
     } else if (sheetId !== undefined) {

@@ -9,7 +9,7 @@ SKILL.md frontmatter has exactly two portable fields, both required: `name` and 
 ### `name`
 
 - The Skill identifier and directory name.
-- Use a short English slug containing only ASCII letters, digits, `_`, and `-`. Single internal spaces remain accepted for compatibility, but prefer a hyphenated slug.
+- Prefer a short, hyphenated English slug of at most 60 characters. Start with an ASCII letter. Use only ASCII letters, digits, `_`, and `-`. Spaces are not allowed.
 - Do not translate the identifier. Do not use Chinese, pinyin substitutions, `.`, `/`, full-width punctuation, or emoji.
 
 ### `description`

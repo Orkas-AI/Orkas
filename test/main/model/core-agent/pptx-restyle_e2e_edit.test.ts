@@ -76,8 +76,11 @@ describe.skipIf(!['darwin', 'win32'].includes(process.platform))('Restyling an e
 
     const read = await tool('office_read').execute({ path: 'source.pptx', mode: 'get' }, { workingDir: workspace, state: {} });
     expect(read.isError, read.content).toBeUndefined();
-    const format = JSON.parse(read.content).results[0].data.results[0].format;
-    expect(Object.keys(format)).toEqual(expect.arrayContaining(['theme.color.accent1', 'theme.font.major.eastAsia']));
+    // The direct read lists presentation properties on the root line.
+    const root = read.content.split('\n')[0];
+    expect(root).toMatch(/^\/ presentation\b/);
+    expect(root).toMatch(/ theme\.color\.accent1=\S/);
+    expect(root).toMatch(/ theme\.font\.major\.eastAsia=\S/);
 
     const refused = await tool('edit_office').execute({ path: 'source.pptx', output_path: 'restyled.pptx', preview: false,
       operations: [{ action: 'set', path: '/theme', props: { 'theme.color.accent1': 'C8102E' } }] },

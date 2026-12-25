@@ -1,5 +1,5 @@
-// How the video canvas lays out and reads its cards, tested on the view model. The panel's
-// DOM behaviour is covered with the real renderer in test/e2e/video_canvas_e2e_panel.spec.ts.
+// What the film is made of, where it stands and what comes next, tested on the view model. The
+// panel's DOM behaviour is covered with the real renderer in test/e2e/video_canvas_e2e_*.spec.ts.
 
 import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -8,55 +8,66 @@ import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const require = createRequire(import.meta.url);
+const VM = require('../../src/renderer/modules/video-canvas-model.js');
 const {
-  acceptsInput,
+  EDGE,
+  FOOTAGE,
+  NOTE_WIDTH,
   acceptsResponse,
+  agentShots,
   agentUpdateMessage,
-  dropIndex,
-  edgesOf,
-  fitView,
+  changedScenes,
+  cleanPending,
+  cleanRemake,
+  dropPlace,
+  filmChanges,
+  filmLayout,
+  filmRecord,
+  filmShots,
+  filmSlotKey,
+  filmView,
+  footageOf,
+  headingRoom,
   inputCandidates,
   inputRole,
   jobKey,
-  layoutCards,
-  linkPath,
+  leftToAgent,
+  linkRoute,
   mergeComposerInstruction,
   moveInOrder,
-  newShotSpot,
+  nextStep,
+  notePlace,
+  partOf,
   pastedUrl,
+  pendingInputs,
+  pendingSettings,
   placedByPage,
-  productionCards,
-  relatedTo,
-  shotHeading,
-  takeChanged,
-  takeInputs,
+  roundedPath,
+  shotSeconds,
+  shotUses,
+  showsProduct,
+  spareShots,
+  takeMethod,
+  takeOf,
   takeRefs,
-  takeUse,
+  generationCheck,
   versionMaterials,
   versionToShow,
-  videoState,
   zoomAround,
-} = require('../../src/renderer/modules/video-canvas.js');
+} = VM;
 
-const asset = (id: string) => ({ key: `asset:${id}`, id, kind: 'image', label: id, media_path: `/${id}.png` });
-const shot = (id: string, uses: string[] = []) => ({ key: `shot:${id}`, shot: id, label: id, results: [], uses });
-const video = (id: string, uses: string[] = [], extra: Record<string, unknown> = {}) => ({
-  key: `video:${id}`,
-  id,
-  label: id,
-  scenes: [],
-  versions: [],
-  uses,
-  ...extra,
+type Row = Record<string, any>;
+const asset = (id: string, extra: Row = {}) => ({ key: `asset:${id}`, id, kind: 'image', label: id, media_path: `/${id}.png`, ...extra });
+const take = (id: string, extra: Row = {}) => ({ asset_id: id, kind: 'video', media_path: `/${id}.mp4`, prompt: id, refs: [], used_in: 0, ...extra });
+const shot = (id: string, uses: string[] = [], results: Row[] = []) => ({ key: `shot:${id}`, shot: id, label: id, results, uses });
+/** A scene that shows a take of a shot, or footage, or nothing yet. */
+const scene = (id: string, source = '', assetId = '', extra: Row = {}) => ({
+  id, source, asset_id: assetId, media_path: assetId ? `/${assetId}` : '', duration_sec: 3, texts: [], ...extra,
 });
-const production = (overrides: Record<string, unknown> = {}) => ({
-  dir: 'ad',
-  layout: {},
-  assets: [],
-  shots: [],
-  videos: [],
-  ...overrides,
-});
+const draft = (id: string, extra: Row = {}) => ({ key: `draft:${id}`, id, kind: 'video', prompt: '', method: 'references', inputs: [], uses: [], ...extra });
+const video = (id: string, extra: Row = {}) => ({ key: `video:${id}`, id, label: id, scenes: [], versions: [], ...extra });
+const production = (overrides: Row = {}) => ({ dir: 'ad', layout: {}, assets: [], shots: [], drafts: [], videos: [], ...overrides });
+const keys = (rows: Row[]) => rows.map((row) => row.key);
 
 describe('video canvas › async conversation ownership', () => {
   it('rejects a late response after navigation switches conversations', () => {
@@ -69,214 +80,412 @@ describe('video canvas › async conversation ownership', () => {
   });
 });
 
-describe('video canvas › where cards go', () => {
-  it('stacks footage, shots and videos in three columns, in that order', () => {
-    const { positions, columns } = layoutCards(production({
-      assets: [asset('a'), asset('b')],
-      shots: [shot('s')],
-      videos: [video('v')],
-    }), { 'asset:a': { width: 180, height: 100 }, 'asset:b': { width: 180, height: 100 } });
+// Decided 2026-12-22: the canvas shows one film as its shots in order, with its footage beside it.
+describe('video canvas › what the film is made of', () => {
+  const film = video('main', { scenes: [scene('open', 'shot:open', 'open-1'), scene('home', 'asset:phone', 'phone'), scene('end')] });
 
-    expect(columns.map((column: { column: string }) => column.column)).toEqual(['asset', 'shot', 'video']);
-    expect(positions['asset:a']).toEqual({ x: 0, y: 0 });
-    expect(positions['asset:b']).toEqual({ x: 0, y: 116 });
-    expect(positions['shot:s'].x).toBeGreaterThan(160);
-    expect(positions['video:v'].x).toBeGreaterThan(positions['shot:s'].x + 200);
+  it('runs through its scenes, with a new shot where the user put it', () => {
+    const work = production({
+      videos: [film],
+      drafts: [draft('n1'), draft('n2'), draft('loose'), draft('still', { kind: 'image' })],
+      layout: { [filmSlotKey('main', 'n1')]: { x: 1, y: 0 }, [filmSlotKey('main', 'n2')]: { x: 99, y: 0 }, [filmSlotKey('main', 'still')]: { x: 0, y: 0 } },
+    });
+    expect(keys(filmShots(work, film))).toEqual(['scene:open', 'draft:n1', 'scene:home', 'scene:end', 'draft:n2']);
+    expect(filmShots(work, null)).toEqual([]);
+    // A still is never a shot of its own, and one placed nowhere waits beside the film.
+    expect(keys(spareShots(work, film))).toEqual(['draft:loose', 'draft:still']);
   });
 
-  it('gives an empty column no room', () => {
-    const { positions, columns } = layoutCards(production({ videos: [video('v')] }), {});
-    expect(columns).toEqual([{ column: 'video', x: 0 }]);
-    expect(positions['video:v']).toEqual({ x: 0, y: 0 });
+  it('shows the storyboard before there is a timeline, under the keys its scenes will have', () => {
+    const planned = video('main', { board: { fps: 25, shots: [{ id: 'open', frames: 50 }, { id: 'end', frames: 25 }] } });
+    const shots = filmShots(production({ videos: [planned] }), planned);
+    expect(shots.map((item: Row) => [item.key, item.kind, shotSeconds(item, planned)])).toEqual([['scene:open', 'plan', 2], ['scene:end', 'plan', 1]]);
+    expect(shots.every(VM.isPaper)).toBe(true);
   });
 
-  it('keeps a card where the user put it, and closes the gap it left', () => {
-    const { positions } = layoutCards(production({
-      assets: [asset('a'), asset('b')],
-      layout: { 'asset:a': { x: 500, y: -40 } },
-    }), { 'asset:a': { width: 180, height: 100 }, 'asset:b': { width: 180, height: 100 } });
-
-    expect(positions['asset:a']).toEqual({ x: 500, y: -40 });
-    expect(positions['asset:b']).toEqual({ x: 0, y: 0 });
+  it('knows a shot that has a picture from one that is still words', () => {
+    const shots = filmShots(production({ videos: [film], drafts: [draft('n1')], layout: { [filmSlotKey('main', 'n1')]: { x: 3, y: 0 } } }), film);
+    expect(shots.map(VM.isPaper)).toEqual([false, false, true, true]);
+    expect(shotSeconds(shots[3], film)).toBe(5);
+    expect(shotSeconds({ ...shots[3], draft: draft('n1', { duration: 8 }) }, film)).toBe(8);
   });
 
-  it('makes room for a card that grew, such as a video with a scene open', () => {
-    const small = layoutCards(production({ videos: [video('a'), video('b')] }), { 'video:a': { width: 400, height: 300 } });
-    const large = layoutCards(production({ videos: [video('a'), video('b')] }), { 'video:a': { width: 400, height: 700 } });
-    expect(large.positions['video:b'].y - small.positions['video:b'].y).toBe(400);
+  it('counts a made still as footage until a film shows it as a shot of its own', () => {
+    const still = shot('character', [], [take('character', { kind: 'image' })]);
+    const work = production({ assets: [asset('photo')], shots: [still, shot('open', [], [take('open-1')])], videos: [film] });
+    expect(keys(footageOf(work, film))).toEqual(['asset:photo', 'shot:character']);
+    const shown = video('main', { scenes: [scene('open', 'shot:character', 'character')] });
+    expect(keys(footageOf({ ...work, videos: [shown] }, shown))).toEqual(['asset:photo']);
+    // Shown and used by another shot, it is still there to use.
+    expect(keys(footageOf({ ...work, shots: [still, shot('open', ['shot:character'], [take('open-1')])], videos: [shown] }, shown))).toEqual(['asset:photo', 'shot:character']);
   });
 
-  it('has no cards for no production', () => {
-    expect(productionCards(null)).toEqual([]);
-  });
-});
-
-describe('video canvas › the lines', () => {
-  const shared = production({
-    assets: [asset('photo'), asset('unused')],
-    shots: [shot('pour', ['asset:photo']), shot('other', ['asset:photo'])],
-    videos: [video('a', ['shot:pour', 'asset:photo']), video('b', ['shot:other'])],
-  });
-
-  it('computes who uses whom, and ignores what is not on the canvas', () => {
-    const edges = edgesOf(production({
-      assets: [asset('photo')],
-      shots: [shot('pour', ['asset:photo', 'asset:gone', 'shot:pour'])],
-    }));
-    expect(edges).toEqual([{ from: 'asset:photo', to: 'shot:pour' }]);
+  it('keeps beside the film what no film shows, each once', () => {
+    const removed = { key: 'r1', source: 'shot:cut', words: 'Taken out' };
+    const work = production({
+      shots: [shot('open', [], [take('open-1')]), shot('spare', [], [take('spare-1')]), shot('cut', [], [take('cut-1')]), shot('empty')],
+      videos: [video('main', { ...film, removed_scenes: [removed] }), video('tall', { scenes: [scene('a', 'shot:other', 'x')] })],
+      drafts: [draft('theirs')],
+      layout: { [filmSlotKey('tall', 'theirs')]: { x: 0, y: 0 } },
+    });
+    expect(keys(spareShots(work, work.videos[0]))).toEqual(['removed:r1', 'shot:spare']);
   });
 
-  it('follows a video all the way back to its footage', () => {
-    const { cards } = relatedTo('video:a', edgesOf(shared));
-    expect([...cards].sort()).toEqual(['asset:photo', 'shot:pour', 'video:a']);
-  });
-
-  it('follows footage forward to everything made from it', () => {
-    const { cards, edges } = relatedTo('asset:photo', edgesOf(shared));
-    expect([...cards].sort()).toEqual(['asset:photo', 'shot:other', 'shot:pour', 'video:a', 'video:b']);
-    expect(edges).toHaveLength(5);
-  });
-
-  it('does not light up a neighbor\'s other uses', () => {
-    const { cards, edges } = relatedTo('shot:pour', edgesOf(shared));
-    expect(cards.has('shot:other')).toBe(false);
-    expect(cards.has('video:b')).toBe(false);
-    // The photo's line straight to video a is not on the way through this shot's card.
-    expect(edges).toEqual([
-      { from: 'asset:photo', to: 'shot:pour' },
-      { from: 'shot:pour', to: 'video:a' },
-    ]);
+  it('shows the product once there is something on it to read', () => {
+    expect(showsProduct(production())).toBe(false);
+    expect(showsProduct(production({ product: { facts: [] } }))).toBe(false);
+    expect(showsProduct(production({ product: { facts: [{ id: 'price' }] } }))).toBe(true);
   });
 
   it('knows before a file is picked that a page places a picture, so it is not swapped', () => {
-    const placed = production({ assets: [asset('site'), asset('photo')], videos: [video('a', ['asset:site'], { placed_by_page: ['site'] }), video('b')] });
+    const placed = production({ assets: [asset('site'), asset('photo')], videos: [video('a', { placed_by_page: ['site'] }), video('b')] });
     expect(placedByPage(placed, 'site')).toBe(true);
     expect(placedByPage(placed, 'photo')).toBe(false);
     // A canvas read before the field existed swaps as before.
-    expect(placedByPage(production({ videos: [video('a', ['asset:site'])] }), 'site')).toBe(false);
+    expect(placedByPage(production({ videos: [video('a')] }), 'site')).toBe(false);
     expect(placedByPage(null, 'site')).toBe(false);
   });
+});
 
-  it('has nothing to draw for a card nothing touches', () => {
-    const { cards, edges } = relatedTo('asset:unused', edgesOf(shared));
-    expect([...cards]).toEqual(['asset:unused']);
-    expect(edges).toEqual([]);
+describe('video canvas › what a shot is made from', () => {
+  it('shows what a take was made from, among the cards on the canvas, in the order it was asked', () => {
+    const canvas = production({ assets: [asset('photo'), asset('logo')], shots: [shot('bg')] });
+    const made = take('pour-1', { refs: [
+      { card: 'shot:bg', role: 'first_frame' },
+      { card: 'asset:gone', role: 'reference' },
+      { card: 'asset:photo', role: 'reference' },
+    ] });
+    expect(takeRefs(canvas, made).map((ref: { card: { key: string }; role: string }) => [ref.card.key, ref.role]))
+      .toEqual([['shot:bg', 'first_frame'], ['asset:photo', 'reference']]);
+    expect(takeRefs(canvas, take('plain'))).toEqual([]);
   });
 
-  it('finishes cyclic shot references without losing their shared input or lighting an unrelated branch', () => {
-    const cyclic = production({
-      assets: [asset('photo')],
-      shots: [shot('a', ['asset:photo', 'shot:b']), shot('b', ['shot:a']), shot('neighbor', ['asset:photo'])],
-      videos: [video('main', ['shot:b']), video('other', ['shot:neighbor'])],
-    });
-    const { cards, edges } = relatedTo('shot:a', edgesOf(cyclic));
-    expect([...cards].sort()).toEqual(['asset:photo', 'shot:a', 'shot:b', 'video:main']);
-    expect(edges).toHaveLength(4);
-    expect(edges.some((edge: { from: string; to: string }) => edge.to === 'shot:neighbor' || edge.to === 'video:other')).toBe(false);
+  it('gives inputs their part by order: frames open and close, everything else is a reference', () => {
+    expect([0, 1, 2].map((index) => inputRole('frames', index))).toEqual(['first_frame', 'last_frame', 'reference']);
+    expect([0, 1].map((index) => inputRole('references', index))).toEqual(['reference', 'reference']);
+  });
+
+  it('offers what is on the canvas and not yet an input, and only images where only images go', () => {
+    const cards = [
+      { key: 'asset:photo', asset_id: 'photo', kind: 'image' },
+      { key: 'asset:clip', asset_id: 'clip', kind: 'video' },
+      { key: 'shot:pour', asset_id: 'pour-2', kind: 'video' },
+    ];
+    expect(inputCandidates(cards, { imagesOnly: false, exclude: ['shot:pour'] }).map((card: { key: string }) => card.key))
+      .toEqual(['asset:photo', 'asset:clip']);
+    expect(inputCandidates(cards, { imagesOnly: true, exclude: [] }).map((card: { key: string }) => card.key)).toEqual(['asset:photo']);
+  });
+
+  const work = production({
+    assets: [asset('photo'), asset('logo')],
+    shots: [shot('open', ['asset:photo'], [take('open-1', { refs: [{ card: 'asset:photo', role: 'first_frame' }] })])],
+  });
+  const item = { key: 'scene:open', kind: 'scene', id: 'open', scene: scene('open', 'shot:open', 'open-1') };
+
+  it('lists a take\'s own pictures without what was taken out, then what was added, each in its part', () => {
+    const uses = (pending?: Row) => shotUses(work, null, item, pending).map((use: Row) => [use.key, use.role]);
+    expect(uses()).toEqual([['asset:photo', 'first_frame']]);
+    expect(uses({ added: ['logo', 'missing'] })).toEqual([['asset:photo', 'first_frame'], ['asset:logo', 'last_frame']]);
+    expect(uses({ added: ['logo'], removed: ['asset:photo'] })).toEqual([['asset:logo', 'first_frame']]);
+    expect(uses({ method: 'references', added: ['logo'] })).toEqual([['asset:photo', 'reference'], ['asset:logo', 'reference']]);
+  });
+
+  it('knows footage shown as it is, and what a storyboard asks for', () => {
+    expect(shotUses(work, null, { kind: 'scene', scene: scene('home', 'asset:photo', 'photo') })).toEqual([{ key: 'asset:photo', asset_id: 'photo', role: 'picture' }]);
+    // A picture its page places is footage of the shot too.
+    const drawn = { kind: 'scene', scene: scene('drawn', 'asset:photo', 'photo', { placed: ['photo', 'logo', 'gone'] }) };
+    const uses = (pending: Row | null) => shotUses(work, null, drawn, pending).map((use: Row) => use.key);
+    expect(uses(null)).toEqual(['asset:photo', 'asset:logo']);
+    expect(uses({ removed: ['asset:photo', 'asset:logo'] })).toEqual([]);
+    expect(uses({ removed: ['asset:photo'], added: ['open-1'] })).toEqual(['asset:logo', 'shot:open']);
+    const planned = video('main', { board: { subjects: [{ id: 'lamp', asset: 'photo' }, { id: 'other', asset: 'logo' }] } });
+    const plan = { kind: 'plan', plan: { id: 'open', still: 'logo', subjects: ['lamp'] } };
+    expect(shotUses(work, planned, plan).map((use: Row) => use.key)).toEqual(['asset:logo', 'asset:photo']);
+  });
+
+  it('finds the take a scene shows, and none for footage', () => {
+    expect(takeOf(work, item).take.asset_id).toBe('open-1');
+    expect(takeOf(work, { kind: 'scene', scene: scene('home', 'asset:photo', 'photo') })).toBeNull();
+    expect(takeMethod(takeOf(work, item).take)).toBe('frames');
   });
 });
 
-// Decided on 2026-11-09: the product is a card among the footage. It lists what the videos show
-// apart from what none of them does, and says how many of the videos are behind a change.
-describe('video canvas › the product card', () => {
-  const fact = (id: string, source = 'page') => ({ id, text: id, source, used_by: 0 });
-  const product = (facts: unknown[], uses: string[] = []) => ({ key: 'product', label: 'Desk lamp', facts, uses });
-  const quoting = (id: string, factIds: string[]) => video(id, ['product'], {
-    scenes: [{ id: 's', texts: factIds.map((factId) => ({ slot: factId, value: factId, fact_id: factId })) }],
+// Nothing is made or paid for until the user updates the film (decided 2026-12-22).
+describe('video canvas › what waits for the next update', () => {
+  const work = production({ assets: [asset('photo'), asset('logo')], shots: [shot('bg', [], [take('bg-1')])] });
+  const made = take('open-1', {
+    prompt: 'rain at the stop', refs: [{ card: 'asset:photo', role: 'reference' }], params: { ratio: '16:9', resolution: '480p', duration: 4, audio: true },
   });
-  const keys = (cards: Array<{ key: string }>) => cards.map((card) => card.key);
+  const clean = (pending: Row | null) => cleanPending(work, made, pending, 'h3');
 
-  it('comes first among the footage', () => {
-    const cards = productionCards(production({ product: product([fact('price')]), assets: [asset('photo')], videos: [video('v')] }));
-    expect(cards.map((card: { key: string; column: string }) => [card.key, card.column])).toEqual([
-      ['product', 'asset'],
-      ['asset:photo', 'asset'],
-      ['video:v', 'video'],
-    ]);
+  it('holds the footage and the earlier words of a shot no model made, until they are back', () => {
+    const shown = (design: Row) => ({ key: 'scene:end', kind: 'scene', id: 'end', scene: scene('end', 'asset:photo', 'photo', { design }) });
+    const remake = (design: Row, pending: Row) => cleanRemake(work, video('main'), shown(design), pending);
+    expect(remake({ action: 'It waves' }, { was: { action: '', camera: '' }, added: ['logo', 'logo', 'photo', 'gone'], removed: ['asset:photo', 'asset:bg'] }))
+      .toEqual({ was: { action: '' }, added: ['logo'], removed: ['asset:photo'] });
+    expect(remake({ action: 'It waves ' }, { was: { action: 'It waves' }, added: ['photo'], removed: [] })).toBeNull();
+    expect(remake({}, { was: { action: '' } })).toBeNull();
   });
 
-  it('is not shown without a product, or for one with nothing to list', () => {
-    expect(keys(productionCards(production({ assets: [asset('photo')] })))).toEqual(['asset:photo']);
-    expect(keys(productionCards(production({ product: product([]), assets: [asset('photo')] })))).toEqual(['asset:photo']);
+  // 2026-11-12: with nothing changed, the same request was made and paid for again.
+  it('holds only what differs from how the shot was made, so putting it back clears it', () => {
+    expect(clean(null)).toBeNull();
+    expect(clean({ prompt: '  rain at the stop\n', choice: 'h3', resolution: '480p', audio: true, method: 'references', added: [], removed: [] })).toBeNull();
+    // A picture the shot has already, one that is gone, and one taken out that was never in it.
+    expect(clean({ added: ['photo', 'missing'], removed: ['asset:logo'] })).toBeNull();
+    expect(clean({ prompt: 'rain, closer' })).toEqual({ prompt: 'rain, closer' });
+    expect(clean({ prompt: '' })).toEqual({ prompt: '' });
+    expect(clean({ added: ['logo', 'logo', 'bg-1'], removed: ['asset:photo'] })).toEqual({ added: ['logo', 'bg-1'], removed: ['asset:photo'] });
+    expect(clean({ method: 'frames', choice: 'doubao', resolution: '720p', audio: false })).toEqual({ method: 'frames', choice: 'doubao', resolution: '720p', audio: false });
+    expect(clean({ again: true })).toEqual({ again: true });
+    expect(clean({ length: 6.5 })).toEqual({ length: 6.5 });
   });
 
-  it('is wider than footage, so the next column starts after it', () => {
-    const { positions } = layoutCards(
-      production({ product: product([fact('price')]), assets: [asset('photo')], shots: [shot('s')] }),
-      { product: { width: 240, height: 300 } },
-    );
-    expect(positions.product).toEqual({ x: 0, y: 0 });
-    expect(positions['asset:photo']).toEqual({ x: 0, y: 316 });
-    expect(positions['shot:s'].x).toBeGreaterThan(240);
-    const without = layoutCards(production({ assets: [asset('photo')], shots: [shot('s')] }), {});
-    expect(without.positions['shot:s'].x).toBeLessThan(positions['shot:s'].x);
+  it('asks for the change as the redo takes it, at a length the service offers', () => {
+    expect(pendingInputs({ prompt: 'x' })).toBeUndefined();
+    expect(pendingInputs({ removed: ['asset:photo'] })).toEqual({ added: [], removed: ['asset:photo'] });
+    expect(pendingInputs({ method: 'frames', added: ['logo'] })).toEqual({ method: 'frames', added: ['logo'] });
+    expect(pendingSettings({ prompt: 'x' }, [5, 10])).toBeUndefined();
+    expect(pendingSettings({ length: 6.5, audio: false }, [10, 5, 8])).toEqual({ audio: false, duration: 8 });
+    expect(pendingSettings({ length: 6.5 }, [])).toEqual({ duration: 7 });
   });
 
-  it('draws lines from its pictures and to the videos that quote it', () => {
-    const shown = production({
-      product: product([fact('price')], ['asset:photo', 'asset:gone']),
-      assets: [asset('photo'), asset('other')],
-      videos: [quoting('a', ['price']), video('b', ['asset:other'])],
-    });
-    const edges = edgesOf(shown);
-    expect(edges).toContainEqual({ from: 'asset:photo', to: 'product' });
-    expect(edges).toContainEqual({ from: 'product', to: 'video:a' });
-    expect(edges.some((edge: { from: string; to: string }) => edge.to === 'product' && edge.from === 'asset:gone')).toBe(false);
-    expect([...relatedTo('product', edges).cards].sort()).toEqual(['asset:photo', 'product', 'video:a']);
-    // With nothing to list there is no card, and no line to one.
-    const hidden = edgesOf(production({ product: product([], ['asset:photo']), assets: [asset('photo')], videos: [quoting('a', [])] }));
-    expect(hidden.some((edge: { from: string; to: string }) => edge.from === 'product' || edge.to === 'product')).toBe(false);
+  it('counts what changed since the last version, each scene for what happened to it', () => {
+    const before = video('main', { versions: [{ id: 'v1' }], scenes: [scene('a', '', 'x'), scene('b', '', 'y'), scene('c')] });
+    const record = filmRecord(before);
+    const now = (scenes: Row[], extra: Row = {}) => ({ ...before, current: false, scenes, ...extra });
+    const [a, b, c] = before.scenes;
+    expect(changedScenes(record, before)).toEqual([]);
+    expect(changedScenes(record, now([{ ...a, asset_id: 'z', duration_sec: 2 }, { ...b, duration_sec: 2 }, { ...c, texts: [{ slot: 'h', value: 'New' }] }])))
+      .toEqual([{ id: 'a', what: 'picture' }, { id: 'b', what: 'length' }, { id: 'c', what: 'words' }]);
+    expect(changedScenes(record, now([c, a, scene('d')]))).toEqual([{ id: 'd', what: 'in' }, { id: 'b', what: 'out' }, { id: '', what: 'order' }]);
+    expect(filmChanges(now([b, a, c]), record, 2)).toEqual({ any: true, count: 3 });
+    expect(filmChanges({ ...before, current: true, product_changes: [{}], voice_wanted: {} }, record, 0)).toEqual({ any: true, count: 2 });
+    expect(filmChanges({ ...before, current: true }, record, 0)).toEqual({ any: false, count: 0 });
+    // The words of a shot to be made again are in the film already, and are the one change with it.
+    expect(filmChanges({ ...before, current: false }, record, 1)).toEqual({ any: true, count: 1 });
+    expect(filmChanges({ ...before, current: false }, record, 0)).toEqual({ any: true, count: 1 });
+    // Known to be behind, but not by what: a film changed before this app saw it.
+    expect(filmChanges(now([a]), null, 1)).toEqual({ any: true, count: null });
+    expect(filmChanges(now([a], { versions: [{ id: 'v1' }, { id: 'v2' }] }), record, 0)).toEqual({ any: true, count: null });
   });
 
+  it('finds a shot in the version by its place there, not by where it stands now', () => {
+    const shot = (id: string, sec: number) => ({ id, duration_sec: sec });
+    const record = filmRecord({ versions: [{ id: 'v1' }], scenes: [shot('a', 1.5), shot('b', 3), shot('c', 2)] });
+    expect(partOf(record, 'a')).toEqual({ from: 0.04, to: 1.5 });
+    expect(partOf(record, 'c')).toEqual({ from: 4.54, to: 6.5 });
+    expect(partOf(record, 'new')).toBeNull();
+    // Changed before this app saw it, so where its shots are is not known.
+    expect(partOf(null, 'a')).toBeNull();
+  });
+
+  it('checks every configured service and counts fresh requests separately from resumed ones', () => {
+    const quote = (extra: Row = {}) => ({ ok: true, sufficient: true, own_key: true, ...extra });
+    expect(generationCheck([quote(), undefined])).toBeUndefined();
+    expect(generationCheck([quote(), { ok: false, code: 'unsupported' }])).toEqual({ ok: false, code: 'unsupported' });
+    expect(generationCheck([quote(), quote({ sufficient: false })])).toEqual({ ok: false, code: 'route_unavailable' });
+    expect(generationCheck([quote(), quote({ resume: true })])).toEqual({ ok: true, newRequests: 1 });
+    expect(generationCheck([])).toEqual({ ok: true, newRequests: 0 });
+  });
 });
 
-describe('video canvas › the view', () => {
-  it('shows everything at full size when it fits', () => {
-    const view = fitView([{ x: 0, y: 0, width: 200, height: 100 }], { width: 1000, height: 800 });
-    expect(view.zoom).toBe(1);
-    expect(view.x).toBe(400);
+describe('video canvas › the next step', () => {
+  const made = video('main', { scenes: [scene('a', '', 'x')], versions: [{ id: 'v1' }] });
+  const none = { any: false, count: 0 };
+  const step = (state: Row) => {
+    const film = 'video' in state ? state.video : made;
+    return nextStep({ changes: none, waiting: 0, items: film ? filmShots(production({ videos: [film] }), film) : [], ...state, video: film });
+  };
+
+  it.each([
+    ['nothing here yet', { video: null }, { kind: 'none' }],
+    ['an Agent at work on nothing to show yet', { video: null, busy: true }, { kind: 'working' }],
+    ['a film that is up to date', {}, { kind: 'ready', packing: false }],
+    ['one whose files are being packed can be watched and changed', { job: { status: 'running', phase: 'package' } }, { kind: 'ready', packing: true }],
+    ['changes', { changes: { any: true, count: 2 }, waiting: 1 }, { kind: 'changed', count: 2, waiting: 1 }],
+    ['a film never made', { video: { ...made, versions: [] }, waiting: 1 }, { kind: 'first', waiting: 1 }],
+    ['one with a shot only planned, which VideoStudio makes', { video: { ...made, versions: [], scenes: [scene('a', '', '', { design: { pending: true } })] } }, { kind: 'talk' }],
+    ['a video made with ffmpeg alone', { video: { ...made, id: '', scenes: [] }, changes: { any: true, count: 1 } }, { kind: 'ready', packing: false }],
+    ['shots being made', { run: { done: 1, total: 3 } }, { kind: 'making', done: 1, total: 3, stopping: false }],
+    ['all made, before the render says so', { run: { done: 3, total: 3, putting: true } }, { kind: 'rendering', phase: 'queue', progress: null }],
+    ['a render', { job: { status: 'running', phase: 'render', progress: 0.4 } }, { kind: 'rendering', phase: 'render', progress: 0.4 }],
+    ['a render that failed', { job: { status: 'failed', code: 'E_X' }, changes: { any: true, count: 1 } }, { kind: 'failed', code: 'E_X' }],
+    ['stills to look at', { job: { status: 'review', review: {} } }, { kind: 'held' }],
+    ['a storyboard that waits for the user', { video: { ...made, board: { next: 'review' } } }, { kind: 'confirm' }],
+    ['one nobody has to confirm', { video: { ...made, board: { next: 'review', confirm: false } } }, { kind: 'ready', packing: false }],
+    ['storyboard edits not saved, before anything they would change', { video: { ...made, board: { next: 'review' } }, unsaved: true }, { kind: 'unsaved' }],
+    ['the same edits once they are in the chat', { video: { ...made, board: { next: 'review' } }, unsaved: true, staged: true }, { kind: 'staged' }],
+    ['a storyboard with no edits, whatever waits in the chat', { staged: true }, { kind: 'ready', packing: false }],
+    ['a storyboard that cannot be read', { video: { ...made, boardUnavailable: true } }, { kind: 'stale' }],
+  ])('is one thing for %s', (_label, state, expected) => {
+    expect(step(state)).toEqual(expected);
   });
 
-  it('starts from the top, because a card grows downward when a scene opens', () => {
-    const view = fitView([{ x: 0, y: 200, width: 200, height: 100 }], { width: 1000, height: 800 });
-    expect(view.y + 200 * view.zoom).toBeLessThan(100);
+  it('counts the shots an Agent has made so far', () => {
+    const planned = (id: string) => ({ ...scene(id), design: { pending: true } });
+    const film = { ...made, scenes: [scene('a', '', 'x'), planned('b'), planned('c')] };
+    expect(step({ video: film, busy: true })).toEqual({ kind: 'working', done: 1, total: 3 });
+    // The page draws a shot with no clip, and a new shot is the user's own: neither is on the way.
+    expect(step({ video: { ...made, scenes: [scene('a', '', 'x'), scene('b')] }, busy: true })).toEqual({ kind: 'working' });
+    const draft = { key: 'draft:x', kind: 'draft' };
+    const items = [...filmShots(production({ videos: [film] }), film), draft];
+    expect(step({ video: film, items, busy: true })).toEqual({ kind: 'working', done: 1, total: 3 });
+    expect(step({ busy: true })).toEqual({ kind: 'working' });
+  });
+});
+
+describe('video canvas › where everything stands', () => {
+  type Rect = { x: number; y: number; width: number; height: number };
+  const apart = (a: Rect, b: Rect) => a.x >= b.x + b.width || b.x >= a.x + a.width || a.y >= b.y + b.height || b.y >= a.y + a.height;
+  const placesOf = (layout: Row, shots: number, spare: number): Record<string, Rect> => ({
+    ...Object.fromEntries(Array.from({ length: shots }, (_, index) => [`shot ${index}`, { ...layout.slot(index), ...layout.size }])),
+    ...Object.fromEntries(Array.from({ length: spare }, (_, index) => [`spare ${index}`, { ...layout.spareAt(index), ...layout.size }])),
+    ...Object.fromEntries(Array.from({ length: layout.shown + 1 }, (_, index) => [`footage ${index}`, { ...layout.footageAt(index), width: FOOTAGE.width, height: FOOTAGE.height }])),
+    ...(layout.screen ? { screen: layout.screen } : {}),
   });
 
-  it('shrinks to fit, and keeps everything inside the viewport', () => {
-    const rects = [{ x: -100, y: -50, width: 600, height: 400 }, { x: 700, y: 300, width: 800, height: 1400 }];
-    const viewport = { width: 800, height: 600 };
-    const view = fitView(rects, viewport);
-    expect(view.zoom).toBeLessThan(1);
-    expect(view.x + -100 * view.zoom).toBeGreaterThanOrEqual(0);
-    expect(view.x + 1500 * view.zoom).toBeLessThanOrEqual(viewport.width);
-    expect(view.y + -50 * view.zoom).toBeGreaterThanOrEqual(0);
-    expect(view.y + 1700 * view.zoom).toBeLessThanOrEqual(viewport.height);
+  const panels = [['wide', 1400, 860], ['small laptop', 980, 640], ['stacked', 760, 860], ['narrow', 420, 800]] as const;
+  const shapes = [['landscape', 16 / 9], ['square', 1], ['portrait', 9 / 16], ['extreme', 5]] as const;
+  const cases = panels.flatMap(([panel, width, height]) => shapes.flatMap(([shape, ratio]) => [1, 6, 14].flatMap((shots) => [true, false]
+    .map((monitor) => [`${panel}, ${shape}, ${shots} shots${monitor ? ' and the film' : ''}`, { width, height, ratio, shots, monitor, footage: 9, spare: 3 }] as const))));
+
+  it.each(cases)('keeps everything apart and the film in view: %s', (_label, given) => {
+    const layout = filmLayout(given);
+    const places = Object.entries(placesOf(layout, given.shots, given.spare));
+    for (const [index, [name, rect]] of places.entries()) {
+      for (const [other, second] of places.slice(index + 1)) expect(apart(rect, second), `${name} and ${other}`).toBe(true);
+    }
+    const viewport = { width: given.width, height: given.height };
+    for (const everything of [false, true]) {
+      const view = filmView(layout, viewport, everything);
+      layout.room = headingRoom(layout, view.zoom);
+      const box = everything ? layout.bounds.all : layout.bounds.film;
+      // The film's heading stands 38 px over it whatever the scale, clear of the footage.
+      if (layout.mode !== 'wide') {
+        const last = layout.footageAt(layout.shown + (layout.shown < given.footage ? 1 : 0));
+        expect(-(last.y + FOOTAGE.height) * view.zoom).toBeGreaterThanOrEqual(59.9);
+      }
+      expect(view.x + box.left * view.zoom).toBeGreaterThanOrEqual(-0.5);
+      expect(view.x + box.right * view.zoom).toBeLessThanOrEqual(viewport.width + 0.5);
+      // A stacked board starts at its top and runs on down.
+      expect(view.y + box.top * view.zoom).toBeGreaterThanOrEqual(0);
+      if (view.zoom > 0.2 && (everything || layout.mode === 'wide')) expect(view.y + box.bottom * view.zoom).toBeLessThanOrEqual(viewport.height - EDGE.bottom + 0.5);
+    }
   });
 
-  it('never shrinks past what can be read back', () => {
-    const view = fitView([{ x: 0, y: 0, width: 100000, height: 100 }], { width: 400, height: 400 });
-    expect(view.zoom).toBe(0.25);
+  it('shows more footage once asked, and says there is more until then', () => {
+    const given = { width: 1400, height: 860, ratio: 16 / 9, shots: 6, monitor: true, footage: 40 };
+    const some = filmLayout(given);
+    expect(some.shown).toBeLessThan(40);
+    expect(filmLayout({ ...given, expanded: true }).shown).toBe(40);
+    expect(filmLayout({ ...given, footage: 3 }).shown).toBe(3);
   });
 
-  it('has a starting view for an empty canvas', () => {
-    expect(fitView([], { width: 400, height: 400 }).zoom).toBe(1);
+  // Asked for 2026-12-23: nothing is drawn around the film, so its pictures are its edges.
+  it.each(['wide', 'stacked'])('starts and ends the film at its pictures, under both ends of its heading (%s)', (mode) => {
+    for (const ratio of [16 / 9, 9 / 16]) {
+      const layout = filmLayout({ width: mode === 'wide' ? 1400 : 760, height: 860, ratio, shots: 6, monitor: true, spare: 1 });
+      expect(layout.mode).toBe(mode);
+      expect(Math.min(layout.screen.x, layout.slot(0).x)).toBeGreaterThanOrEqual(0);
+      if (layout.beside) expect(layout.screen).toMatchObject({ x: 0, y: 0 });
+      else expect(layout.slot(0).x).toBe(0);
+      expect(layout.slot(layout.columns - 1).x + layout.size.width).toBeCloseTo(layout.area.width);
+      // What is not in the film stands well further off than one shot from the next.
+      if (mode === 'wide') expect(layout.spareAt(0).x - layout.area.width).toBeGreaterThan(48);
+    }
   });
 
-  it('keeps the point under the cursor still while zooming', () => {
+  it('has only a screen for a video without shots', () => {
+    const layout = filmLayout({ width: 1200, height: 800, ratio: 16 / 9, shots: 0, monitor: true });
+    expect(layout.screen.width / layout.screen.height).toBeCloseTo(16 / 9, 1);
+    expect(layout.area.height).toBe(layout.screen.height);
+  });
+
+  const layout = filmLayout({ width: 1400, height: 860, ratio: 16 / 9, shots: 5, monitor: true, footage: 4, spare: 2 });
+  const middle = (index: number) => ({ x: layout.slot(index).x + layout.size.width / 2, y: layout.slot(index).y + layout.size.height / 2 });
+
+  it('drops a shot before or after the one under it, or takes it out of the film', () => {
+    const { x, y } = middle(1);
+    expect(dropPlace(layout, x - 40, y).index).toBe(1);
+    expect(dropPlace(layout, x + 40, y).index).toBe(2);
+    // Past the last shot of the last row is the end, and below the film is out.
+    expect(dropPlace(layout, layout.area.width - 4, middle(4).y).index).toBe(5);
+    expect(dropPlace(layout, x, layout.area.height + 60)).toEqual({ outside: true });
+    expect(dropPlace(layout, layout.area.width + 60, y)).toEqual({ outside: true });
+  });
+
+  it('runs a line in the gaps, never over a picture', () => {
+    for (const given of [{ width: 1400, height: 860 }, { width: 760, height: 860 }]) {
+      const board = filmLayout({ ...given, ratio: 9 / 16, shots: 8, monitor: true, footage: 5, spare: 5 });
+      const pictures = Object.entries(placesOf(board, 8, 5)).filter(([name]) => !name.startsWith('footage'));
+      const targets = [
+        ...Array.from({ length: 8 }, (_, index) => ({ name: `shot ${index}`, ...board.slot(index), row: Math.floor(index / board.columns) })),
+        ...[0, 1, 2, 3, 4].map((index) => ({ name: `spare ${index}`, ...board.spareAt(index), spare: true })),
+      ];
+      for (const target of targets) {
+        const route = linkRoute(board, 2, target) as Array<[number, number]>;
+        for (let index = 1; index < route.length; index += 1) {
+          const [[x1, y1], [x2, y2]] = [route[index - 1], route[index]];
+          for (const [name, rect] of pictures) {
+            const crosses = Math.max(x1, x2) > rect.x + 1 && Math.min(x1, x2) < rect.x + rect.width - 1
+              && Math.max(y1, y2) > rect.y + 1 && Math.min(y1, y2) < rect.y + rect.height - 1;
+            expect(crosses, `${given.width}: line to ${target.name} over ${name}`).toBe(false);
+          }
+        }
+        const [endX, endY] = route[route.length - 1];
+        expect(endX >= target.x && endX <= target.x + board.size.width && endY >= target.y && endY <= target.y + board.size.height).toBe(true);
+      }
+    }
+    expect(roundedPath([[0, 0], [100, 0], [100, 50]])).toBe('M0 0L91 0Q100 0 100 9L100 50');
+  });
+
+  it('puts a note beside its shot and inside the board, or as a sheet where there is no room beside', () => {
+    const viewport = { width: 1400, height: 860 };
+    const view = filmView(layout, viewport);
+    for (let index = 0; index < 5; index += 1) {
+      const card = { ...layout.slot(index), ...layout.size };
+      const at = notePlace({ layout, view, viewport, card, height: 420 });
+      expect(at.x).toBeGreaterThanOrEqual(view.x + (card.x + card.width) * view.zoom);
+      expect(at.x + NOTE_WIDTH).toBeLessThanOrEqual(viewport.width);
+      expect(at.y).toBeGreaterThanOrEqual(0);
+      expect(at.y + 420).toBeLessThanOrEqual(viewport.height);
+    }
+    const narrow = filmLayout({ width: 420, height: 800, ratio: 16 / 9, shots: 5 });
+    expect(notePlace({ layout: narrow, view, viewport: { width: 420, height: 800 }, card: { ...narrow.slot(0), ...narrow.size }, height: 300 })).toEqual({ sheet: true });
+  });
+
+  // 2026-12-23: a film of one shot keeps the width of three, and its note opened two empty columns away.
+  it.each([1, 2])('opens the note of a film of %i right beside its last shot, at the scale of a longer one', (shots) => {
+    for (const viewport of [{ width: 1060, height: 800 }, { width: 1700, height: 960 }]) {
+      for (const [ratio, monitor] of [[9 / 16, false], [9 / 16, true], [16 / 9, false]] as const) {
+        const board = filmLayout({ ...viewport, ratio, shots, monitor });
+        const view = filmView(board, viewport);
+        const card = { ...board.slot(shots - 1), ...board.size };
+        const at = notePlace({ layout: board, view, viewport, card, height: 380 });
+        expect(Math.abs(at.x - (view.x + (card.x + card.width) * view.zoom) - 14), `${viewport.width}, ${ratio}, ${monitor}`).toBeLessThanOrEqual(1);
+        // Shots taken out and put back do not zoom the board.
+        if (ratio < 1) expect(view).toEqual(filmView(filmLayout({ ...viewport, ratio, shots: 3, monitor }), viewport));
+      }
+    }
+    // The film's screen stands over its shots here, and the note does not cover it.
+    const viewport = { width: 1400, height: 860 };
+    const under = filmLayout({ ...viewport, ratio: 16 / 9, shots, monitor: true });
+    const view = filmView(under, viewport);
+    const at = notePlace({ layout: under, view, viewport, card: { ...under.slot(0), ...under.size }, height: 380 });
+    expect(at.x).toBeGreaterThan(view.x + (under.screen.x + under.screen.width) * view.zoom);
+  });
+
+  it('keeps the point under the cursor still while zooming, within limits', () => {
     const before = { x: 30, y: -20, zoom: 0.8 };
     const after = zoomAround(before, 1.3, 200, 150);
     const world = (view: typeof before, screen: number, offset: number) => (screen - offset) / view.zoom;
     expect(world(after, 200, after.x)).toBeCloseTo(world(before, 200, before.x), 6);
     expect(world(after, 150, after.y)).toBeCloseTo(world(before, 150, before.y), 6);
+    expect(zoomAround({ x: 0, y: 0, zoom: 1 }, 100, 0, 0).zoom).toBe(2.5);
+    expect(zoomAround({ x: 0, y: 0, zoom: 1 }, 0.01, 0, 0).zoom).toBe(0.2);
   });
 
-  it('stops zooming at the limits', () => {
-    expect(zoomAround({ x: 0, y: 0, zoom: 1 }, 100, 0, 0).zoom).toBe(2);
-    expect(zoomAround({ x: 0, y: 0, zoom: 1 }, 0.01, 0, 0).zoom).toBe(0.25);
-  });
-});
-
-describe('video canvas › moving scenes', () => {
   it('moves a scene one place either way', () => {
     expect(moveInOrder(['a', 'b', 'c'], 'b', -1)).toEqual(['b', 'a', 'c']);
     expect(moveInOrder(['a', 'b', 'c'], 'b', 1)).toEqual(['a', 'c', 'b']);
@@ -286,24 +495,6 @@ describe('video canvas › moving scenes', () => {
     expect(moveInOrder(['a', 'b'], 'a', -1)).toBeNull();
     expect(moveInOrder(['a', 'b'], 'b', 1)).toBeNull();
     expect(moveInOrder(['a', 'b'], 'z', 1)).toBeNull();
-  });
-
-  const row = (top: number, ...lefts: number[]) => lefts.map((left) => ({ left, width: 60, top, bottom: top + 50 }));
-
-  it('finds where a dragged chip lands along a row', () => {
-    const rects = row(0, 0, 70, 140);
-    expect(dropIndex(rects, 10, 20)).toBe(0);
-    expect(dropIndex(rects, 40, 20)).toBe(1);
-    expect(dropIndex(rects, 300, 20)).toBe(3);
-  });
-
-  it('finds where it lands when the chips wrap', () => {
-    const rects = [...row(0, 0, 70), ...row(60, 0, 70)];
-    // Past the end of the first row, still in its height, is the start of the next.
-    expect(dropIndex(rects, 300, 20)).toBe(2);
-    expect(dropIndex(rects, 40, 80)).toBe(3);
-    expect(dropIndex(rects, 300, 80)).toBe(4);
-    expect(dropIndex(rects, 10, -30)).toBe(0);
   });
 });
 
@@ -332,7 +523,7 @@ describe('video canvas › a pasted link', () => {
   });
 });
 
-describe('video canvas › a video\'s state', () => {
+describe('video canvas › versions and jobs', () => {
   const versions = [{ id: 'v1' }, { id: 'v2' }];
 
   it('plays the newest version, or the one the user picked while it exists', () => {
@@ -340,20 +531,6 @@ describe('video canvas › a video\'s state', () => {
     expect(versionToShow(versions, 'v1')).toEqual({ id: 'v1' });
     expect(versionToShow(versions, 'gone')).toEqual({ id: 'v2' });
     expect(versionToShow([], undefined)).toBeNull();
-  });
-
-  it.each([
-    ['a video with nothing to do', video('v', [], { versions }), null, 'ready'],
-    // Decided 2026-11-11: a card does not say a video is behind its changes; Update is always there.
-    ['product info changed since it went out', video('v', [], { versions, product_changes: [{ before: '$29', after: '$19' }] }), null, 'ready'],
-    ['product info changed during a render', video('v', [], { versions, product_changes: [{ before: 'a', after: 'b' }] }), { status: 'running' }, 'updating'],
-    ['a video never rendered, though the product changed', video('v', [], { product_changes: [{ before: 'a', after: 'b' }] }), null, 'not_rendered'],
-    ['a timeline never rendered', video('v'), null, 'not_rendered'],
-    ['a render under way', video('v', [], { versions }), { status: 'running' }, 'updating'],
-    ['a render that failed', video('v', [], { versions }), { status: 'failed' }, 'failed'],
-    ['a file from ffmpeg alone', { ...video('', [], { versions }), id: '' }, null, 'ready'],
-  ])('reads %s', (_label, card, job, state) => {
-    expect(videoState(card, job)).toBe(state);
   });
 
   it('keeps one job per video and kind, and per shot for a new take', () => {
@@ -365,188 +542,6 @@ describe('video canvas › a video\'s state', () => {
     expect(jobKey(take)).not.toBe(jobKey({ ...take, shot: 'shot:b' }));
     expect(jobKey(take)).not.toBe(jobKey(render));
   });
-});
-
-describe('video canvas › a shot\'s panel', () => {
-  // Selecting a shot shows how its take was made and offers to use another take (decided
-  // 2026-11-09).
-  const take = (id: string, extra: Record<string, unknown> = {}) => ({ asset_id: id, refs: [], used_in: 0, ...extra });
-  const pour = (results: unknown[]) => ({ ...shot('pour'), results });
-
-  it('shows what a take was made from, among the cards on the canvas, in the order it was asked', () => {
-    const canvas = production({ assets: [asset('photo'), asset('logo')], shots: [shot('bg')] });
-    const made = take('pour-1', { refs: [
-      { card: 'shot:bg', role: 'first_frame' },
-      { card: 'asset:gone', role: 'reference' },
-      { card: 'asset:photo', role: 'reference' },
-    ] });
-    expect(takeRefs(canvas, made).map((ref: { card: { key: string }; role: string }) => [ref.card.key, ref.role]))
-      .toEqual([['shot:bg', 'first_frame'], ['asset:photo', 'reference']]);
-    expect(takeRefs(canvas, take('plain'))).toEqual([]);
-  });
-
-  it('offers to use a take while a video shows another take of the shot', () => {
-    const card = pour([take('pour-1'), take('pour-2', { used_in: 2 })]);
-    expect(takeUse(card, 0)).toEqual({ inUse: false, canUse: true });
-    expect(takeUse(card, 1)).toEqual({ inUse: true, canUse: false });
-    expect(takeUse(pour([take('only')]), 0)).toEqual({ inUse: false, canUse: false });
-    expect(takeUse(pour([take('a', { used_in: 1 }), take('b', { used_in: 1 })]), 0)).toEqual({ inUse: true, canUse: true });
-    expect(takeUse(pour([take('a')]), 3)).toEqual({ inUse: false, canUse: false });
-  });
-
-  // 2026-11-12: with nothing changed, Generate made the same request again.
-  it('offers Generate only once the words, footage, way, a setting or the service differ from the take', () => {
-    const made = take('pour-2', {
-      kind: 'video',
-      prompt: 'rain at the stop',
-      refs: [{ card: 'asset:photo', role: 'reference' }],
-      params: { ratio: '16:9', resolution: '480p', duration: 4, audio: true },
-    });
-    const same = { prompt: 'rain at the stop', choice: 'h3', current: 'h3' };
-    expect(takeChanged(made, same)).toBe(false);
-    // Spaces around the words, a field not drawn yet, and footage added then taken out change nothing.
-    expect(takeChanged(made, { ...same, prompt: '  rain at the stop\n' })).toBe(false);
-    expect(takeChanged(made, { ...same, prompt: undefined })).toBe(false);
-    expect(takeChanged(made, { ...same, inputs: { added: [] } })).toBe(false);
-    // Settings and the way picked as they were change nothing either.
-    expect(takeChanged(made, { ...same, settings: { resolution: '480p', audio: true } })).toBe(false);
-    expect(takeChanged(made, { ...same, inputs: { method: 'references', added: [] } })).toBe(false);
-    expect(takeChanged(made, { ...same, prompt: 'rain at the stop, closer' })).toBe(true);
-    expect(takeChanged(made, { ...same, prompt: '' })).toBe(true);
-    expect(takeChanged(made, { ...same, inputs: { added: ['logo'] } })).toBe(true);
-    expect(takeChanged(made, { ...same, inputs: { method: 'frames', added: [] } })).toBe(true);
-    expect(takeChanged(made, { ...same, settings: { resolution: '720p' } })).toBe(true);
-    expect(takeChanged(made, { ...same, settings: { audio: false } })).toBe(true);
-    expect(takeChanged(made, { ...same, choice: 'doubao' })).toBe(true);
-    // Until the services are known there is no service to compare; a still has none.
-    expect(takeChanged(made, { ...same, choice: 'doubao', current: undefined })).toBe(false);
-    const still = take('character', { kind: 'image', prompt: 'girl in a yellow raincoat', params: { size: '2K' } });
-    expect(takeChanged(still, { prompt: 'girl in a yellow raincoat', choice: '' })).toBe(false);
-    expect(takeChanged(still, { prompt: 'girl in a red raincoat', choice: '' })).toBe(true);
-  });
-
-  // 2026-11-12: a character still headed "Shot 01", so the first video shot read as the second.
-  it('heads a still as an image and a video as a shot, each counted among its own kind', () => {
-    const still = { ...shot('character'), results: [take('character', { kind: 'image' })] };
-    const first = { ...shot('shot1'), results: [take('shot1', { kind: 'video' })] };
-    const second = { ...shot('shot2'), results: [take('shot2-a', { kind: 'video' }), take('shot2-b', { kind: 'video' })] };
-    const canvas = production({ shots: [still, first, second] });
-    expect(shotHeading(canvas, still)).toEqual({ kind: 'image', n: '01' });
-    expect(shotHeading(canvas, first)).toEqual({ kind: 'shot', n: '01' });
-    expect(shotHeading(canvas, second)).toEqual({ kind: 'shot', n: '02' });
-    // A shot with no take on record is counted as a shot.
-    const empty = shot('empty');
-    expect(shotHeading(production({ shots: [still, empty] }), empty)).toEqual({ kind: 'shot', n: '01' });
-  });
-});
-
-// Decided 2026-11-10 (plan 27.20): footage joins a shot in its panel or along a line drawn from a
-// card's "+", as TapNow does, and a line drawn to empty board makes a new shot.
-describe('video canvas › adding footage and new shots', () => {
-  const take = (id: string, extra: Record<string, unknown> = {}) => ({ asset_id: id, refs: [], used_in: 0, ...extra });
-  const draft = (id: string, extra: Record<string, unknown> = {}) => ({
-    key: `draft:${id}`, id, kind: 'video', prompt: '', method: 'references', inputs: [], uses: [], ...extra,
-  });
-
-  it('puts new shots in the shots column, after the shots, with lines from their footage', () => {
-    const canvas = production({
-      assets: [asset('photo')],
-      shots: [shot('pour', ['asset:photo'])],
-      drafts: [draft('n1', { uses: ['asset:photo', 'shot:pour', 'asset:gone'] })],
-    });
-
-    expect(productionCards(canvas).map((card: { key: string; column: string; kind: string }) => [card.key, card.column, card.kind]))
-      .toEqual([['asset:photo', 'asset', 'asset'], ['shot:pour', 'shot', 'shot'], ['draft:n1', 'shot', 'draft']]);
-    const { positions } = layoutCards(canvas, {});
-    expect(positions['draft:n1'].x).toBe(positions['shot:pour'].x);
-    expect(positions['draft:n1'].y).toBeGreaterThan(positions['shot:pour'].y);
-    expect(edgesOf(canvas)).toEqual([
-      { from: 'asset:photo', to: 'shot:pour' },
-      { from: 'asset:photo', to: 'draft:n1' },
-      { from: 'shot:pour', to: 'draft:n1' },
-    ]);
-  });
-
-  it('gives inputs their part by order: frames open and close, everything else is a reference', () => {
-    expect([0, 1, 2].map((index) => inputRole('frames', index))).toEqual(['first_frame', 'last_frame', 'reference']);
-    expect([0, 1].map((index) => inputRole('references', index))).toEqual(['reference', 'reference']);
-  });
-
-  it('lists a take\'s own footage first, then what the user added, which alone can be taken out', () => {
-    const pour = { ...shot('pour'), results: [take('pour-1'), take('pour-2')] };
-    const canvas = production({ assets: [asset('photo'), asset('logo')], shots: [pour, shot('bg')] });
-    const made = take('t', { refs: [{ card: 'asset:photo', role: 'first_frame' }, { card: 'asset:gone', role: 'reference' }] });
-
-    const inputs = takeInputs(canvas, made, 'frames', ['logo', 'pour-1', 'missing']);
-    expect(inputs.map((input: { card: { key: string }; role: string; removable: boolean; asset_id?: string }) => [input.card.key, input.role, input.removable, input.asset_id ?? null]))
-      .toEqual([
-        ['asset:photo', 'first_frame', false, null],
-        ['asset:logo', 'last_frame', true, 'logo'],
-        ['shot:pour', 'reference', true, 'pour-1'],
-      ]);
-    expect(takeInputs(canvas, made, 'references', []).map((input: { role: string }) => input.role)).toEqual(['reference']);
-  });
-
-  it('offers what is on the canvas and not yet an input, and only images where only images go', () => {
-    const cards = [
-      { key: 'asset:photo', asset_id: 'photo', kind: 'image' },
-      { key: 'asset:clip', asset_id: 'clip', kind: 'video' },
-      { key: 'shot:pour', asset_id: 'pour-2', kind: 'video' },
-    ];
-    expect(inputCandidates(cards, { imagesOnly: false, exclude: ['shot:pour'] }).map((card: { key: string }) => card.key))
-      .toEqual(['asset:photo', 'asset:clip']);
-    expect(inputCandidates(cards, { imagesOnly: true, exclude: [] }).map((card: { key: string }) => card.key)).toEqual(['asset:photo']);
-  });
-
-  it('takes a dropped picture only where it can go, and only once', () => {
-    const photo = { key: 'asset:photo', kind: 'image' };
-    const clip = { key: 'asset:clip', kind: 'video' };
-    expect(acceptsInput({ key: 'draft:n1', imagesOnly: false, cards: [] }, clip)).toBe(true);
-    expect(acceptsInput({ key: 'draft:n1', imagesOnly: true, cards: [] }, clip)).toBe(false);
-    expect(acceptsInput({ key: 'draft:n1', imagesOnly: true, cards: [] }, photo)).toBe(true);
-    expect(acceptsInput({ key: 'shot:pour', imagesOnly: false, cards: ['asset:photo'] }, photo)).toBe(false);
-    expect(acceptsInput({ key: 'asset:photo', imagesOnly: false, cards: [] }, photo)).toBe(false);
-    expect(acceptsInput(null, photo)).toBe(false);
-  });
-
-  it('draws a line being dragged as the canvas draws the others', () => {
-    expect(linkPath(0, 10, 200, 50)).toBe('M0 10 C100 10 100 50 200 50');
-    expect(linkPath(0, 0, 20, 0)).toBe('M0 0 C40 0 -20 0 20 0');
-  });
-
-  // On 2026-11-10 a second new shot from the same photo landed exactly on the first and hid it,
-  // and one from a shot beside the video covered the video.
-  it('puts a new shot right of its card, lower down past any card in the way', () => {
-    type Rect = { x: number; y: number; width: number; height: number };
-    // A new shot is 200 wide before it is measured, and its card about as tall.
-    const placed = (spot: { x: number; y: number }): Rect => ({ ...spot, width: 200, height: 200 });
-    const apart = (a: Rect, b: Rect) => a.x >= b.x + b.width || b.x >= a.x + a.width || a.y >= b.y + b.height || b.y >= a.y + a.height;
-    const photo = { x: 0, y: 100, width: 160, height: 170 };
-
-    // Level with its card, to its right, when nothing is there.
-    const first = newShotSpot(photo, []);
-    expect(first.y).toBe(photo.y);
-    expect(first.x).toBeGreaterThan(photo.x + photo.width);
-
-    const firstCard = { ...placed(first), height: 187 };
-    const second = newShotSpot(photo, [photo, firstCard]);
-    expect(second.x).toBe(first.x);
-    expect(apart(placed(second), firstCard)).toBe(true);
-    expect(apart(placed(second), photo)).toBe(true);
-
-    // Past a whole column of cards, not only the first in the way.
-    const column = [0, 1, 2].map((index) => ({ x: first.x, y: 100 + index * 220, width: 200, height: 200 }));
-    const below = newShotSpot(photo, column);
-    for (const card of column) expect(apart(placed(below), card)).toBe(true);
-
-    // From a shot beside a video, below the video rather than over it.
-    const shot = { x: 240, y: 286, width: 200, height: 210 };
-    const video = { x: 552, y: 0, width: 380, height: 480 };
-    const spot = newShotSpot(shot, [shot, video]);
-    expect(spot.x).toBeGreaterThan(shot.x + shot.width);
-    expect(apart(placed(spot), video)).toBe(true);
-  });
-
   it('keeps one job per new shot', () => {
     const made = { dir: 'ad', kind: 'new_shot', shot: 'draft:n1' };
     expect(jobKey(made)).toBe(jobKey({ ...made, phase: 'generate' }));
@@ -712,7 +707,7 @@ describe('video canvas › what Update asks of VideoStudio', () => {
     ...extra,
   });
   const LINE = { position: 2, scene: 'light', text: '暖光不刺眼，看书一整晚也不累' };
-  const VOICE = { route_ref: 'configured:test-voice', voice_ref: 'zh_female_warm', name: '温暖女声' };
+  const VOICE = { route_ref: 'orkas-voice', voice_ref: 'zh_female_warm', name: '温暖女声' };
   const PRODUCT = [
     '商品信息改了，请更新视频「暖光台灯带货短视频」：',
     '- 「¥179」改成「¥159」',
@@ -726,17 +721,17 @@ describe('video canvas › what Update asks of VideoStudio', () => {
   it('asks for narration voiced again in the voice it has', () => {
     expect(agentUpdateMessage(card({ narration_changes: [LINE] }), tr)).toBe([
       '旁白改了，请更新视频「暖光台灯带货短视频」：',
-      '- 第 2 段（light）的旁白改成「暖光不刺眼，看书一整晚也不累」',
-      '用原来的音色重新配这几句，配出来放不进哪一段，就调整那一段的时长，其他不动。',
+      '- 分镜 2（light）的旁白改成「暖光不刺眼，看书一整晚也不累」',
+      '用原来的音色重新配这几句，配出来放不进哪个分镜，就调整那个分镜的时长，其他不动。',
     ].join('\n'));
   });
 
   it('asks for all narration voiced again in a new voice', () => {
     expect(agentUpdateMessage(card({ narration_changes: [LINE], voice_wanted: VOICE }), tr)).toBe([
       '旁白改了，请更新视频「暖光台灯带货短视频」：',
-      '- 第 2 段（light）的旁白改成「暖光不刺眼，看书一整晚也不累」',
-      '- 音色换成「温暖女声」（route_ref configured:test-voice，voice_ref zh_female_warm）',
-      '整条视频的旁白都用新音色重新配，配出来放不进哪一段，就调整那一段的时长，其他不动。',
+      '- 分镜 2（light）的旁白改成「暖光不刺眼，看书一整晚也不累」',
+      '- 音色换成「温暖女声」（route_ref orkas-voice，voice_ref zh_female_warm）',
+      '整条视频的旁白都用新音色重新配，配出来放不进哪个分镜，就调整那个分镜的时长，其他不动。',
     ].join('\n'));
   });
 
@@ -744,12 +739,65 @@ describe('video canvas › what Update asks of VideoStudio', () => {
     expect(agentUpdateMessage(card({ product_changes: [{ before: '¥179', after: '¥159' }], voice_wanted: VOICE }), tr)).toBe([
       ...PRODUCT,
       '旁白也改了：',
-      '- 音色换成「温暖女声」（route_ref configured:test-voice，voice_ref zh_female_warm）',
-      '整条视频的旁白都用新音色重新配，配出来放不进哪一段，就调整那一段的时长，其他不动。',
+      '- 音色换成「温暖女声」（route_ref orkas-voice，voice_ref zh_female_warm）',
+      '整条视频的旁白都用新音色重新配，配出来放不进哪个分镜，就调整那个分镜的时长，其他不动。',
     ].join('\n'));
   });
 
   it('keeps the product message as it was when only the product changed', () => {
     expect(agentUpdateMessage(card({ product_changes: [{ before: '¥179', after: '¥159' }] }), tr)).toBe(PRODUCT.join('\n'));
+  });
+
+  // Decided 2026-12-23: Auto is not a model. VideoStudio draws such a shot in code or generates it.
+  const added = (id: string, extra: Row = {}) => ({ key: `draft:${id}`, id, kind: 'video', prompt: `Shot ${id}`, method: 'references', inputs: [], choice: '', ...extra });
+
+  it('leaves a new shot to VideoStudio unless a model was picked by name', () => {
+    for (const choice of ['', undefined]) {
+      expect(leftToAgent(added('a', { choice }))).toBe(true);
+    }
+    for (const choice of ['configured-seedance', 'omni']) expect(leftToAgent(added('a', { choice }))).toBe(false);
+    expect(leftToAgent(added('a', { kind: 'image' }))).toBe(false);
+  });
+
+  it('says where each new shot goes, how long it is, what it shows and what it uses', () => {
+    const order = [{ key: 'scene:open', id: 'open' }, { key: 'draft:a', id: '' }, { key: 'draft:failed', id: '' }, { key: 'scene:end', id: 'end' }, { key: 'draft:b', id: '' }];
+    const shots = agentShots([
+      { draft: added('a', { prompt: '鹈鹕冲过\n终点线' }) },
+      { draft: added('b', { prompt: '鹈鹕挥翅膀', duration: 8, method: 'frames', inputs: [{ label: '起跑', asset_id: 'start' }, { label: '领奖', asset_id: 'finish' }] }) },
+    ], order);
+    expect(agentUpdateMessage(card(), tr, shots)).toBe([
+      '请给视频「暖光台灯带货短视频」加上新镜头，再更新视频：',
+      '- 第 2 个镜头（id 用 a），约 5 秒：鹈鹕冲过 终点线',
+      '- 第 4 个镜头（id 用 b），约 8 秒：鹈鹕挥翅膀',
+      '  用上素材「起跑 · 首帧」（start）',
+      '  用上素材「领奖 · 尾帧」（finish）',
+      '怎么做由你决定，可以用代码画，也可以生成画面；其他不动。',
+    ].join('\n'));
+  });
+
+  it('puts new shots after the other changes, in one message', () => {
+    const text = agentUpdateMessage(card({ product_changes: [{ before: '¥179', after: '¥159' }] }), tr, agentShots([{ draft: added('a') }], [{ key: 'draft:a', id: '' }]));
+    expect(text.startsWith(PRODUCT.join('\n'))).toBe(true);
+    expect(text).toContain('- 第 1 个镜头（id 用 a）');
+  });
+
+  // Reported 2026-12-23: the words and footage given to a shot no model made never reached the
+  // Agent, and the update rendered the same still picture again.
+  it('says how a shot no model made is to be made again, before the new ones', () => {
+    const work = production({ assets: [asset('whale'), asset('sketch')] });
+    const end = { key: 'scene:end', kind: 'scene', id: 'end', scene: scene('end', 'asset:whale', 'whale', { duration_sec: 2.96, design: { action: '说明这个视频是\nOrkas 创作的', camera: '缓慢推近' } }) };
+    const shots = agentShots([{ draft: added('a') }, { item: end, remake: { added: ['sketch'], removed: ['asset:whale'] } }],
+      [{ key: 'scene:open', id: 'open' }, { key: 'draft:a', id: '' }, { key: 'scene:end', id: 'end' }], work, video('main'));
+    expect(agentUpdateMessage(card(), tr, shots)).toBe([
+      '请按下面写的重做视频「暖光台灯带货短视频」里的这些镜头，再更新视频：',
+      '- 第 3 个镜头（id 用 end），约 3 秒：说明这个视频是 Orkas 创作的',
+      '  运镜：缓慢推近',
+      '  用上素材「sketch」（sketch）',
+      '  不再用素材「whale」（whale）',
+      '怎么做由你决定，可以用代码画，也可以生成画面；其他不动。',
+      '请给视频「暖光台灯带货短视频」加上新镜头，再更新视频：',
+      '- 第 2 个镜头（id 用 a），约 5 秒：Shot a',
+      '怎么做由你决定，可以用代码画，也可以生成画面；其他不动。',
+    ].join('\n'));
   });
 });

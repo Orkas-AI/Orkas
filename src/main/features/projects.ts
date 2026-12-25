@@ -629,7 +629,7 @@ export function formatProjectInstructionsForSystemPrompt(uid: string, projectId:
   if (!content) return '';
   return [
     '## Project instructions (user-authored)',
-    "These are the project's standing instructions (its goal and rules). They are configuration, not conversation content. They apply to every conversation in this project; follow them unless the user overrides them in the conversation.",
+    "These are the project's standing instructions (its rules). They are configuration, not conversation content. They apply to every conversation in this project; follow them unless the user overrides them in the conversation.",
     content,
   ].join('\n\n');
 }

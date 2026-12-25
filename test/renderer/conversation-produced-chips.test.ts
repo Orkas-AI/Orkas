@@ -59,7 +59,16 @@ type ProducedRenderers = {
   renderMedia: (paths: string[], alreadyShown: Set<string>) => string;
   renderChips: (paths: string[]) => string;
   mediaPathKey: (absPath: string) => string;
+  supportingFlags: (paths: Array<string | undefined>) => boolean[];
 };
+
+/** The production constants and classifier behind the folded "supporting
+ *  files" row, extracted in dependency order. */
+const SUPPORTING_SOURCES = () => [
+  ...['_PRODUCED_PACKAGE_MANIFEST', '_PRODUCED_PACKAGE_META_NAMES', '_PRODUCED_PACKAGE_PAGE_EXTS',
+    '_PRODUCED_PACKAGE_READABLE_EXTS', '_PRODUCED_PACKAGE_RUNTIME_EXTS'].map(extractConstLine),
+  extractFunction('_producedSupportingFlags'),
+].join('\n');
 
 function loadProducedRenderers(): ProducedRenderers {
   const context: Record<string, unknown> = {
@@ -71,7 +80,7 @@ function loadProducedRenderers(): ProducedRenderers {
     _markdownAudioHtml: utils._markdownAudioHtml,
     escapeHtml: utils.escapeHtml,
     // Chrome the chip row needs but whose content carries no contract here.
-    t: (key: string) => key,
+    t: (key: string, params?: { count?: number }) => (params ? `${key}|${params.count}` : key),
     _uiIconHtml: () => '',
     _iconForProduced: () => '',
   };
@@ -84,6 +93,7 @@ function loadProducedRenderers(): ProducedRenderers {
     ${extractFunction('_chatAttachKindFromExt')}
     ${extractFunction('_producedBaseName')}
     ${extractFunction('_producedMediaPathKey')}
+    ${SUPPORTING_SOURCES()}
     ${extractFunction('_renderProducedMediaHtml')}
     ${extractFunction('_renderMessageProducedHtml')}
   `, context);
@@ -91,6 +101,7 @@ function loadProducedRenderers(): ProducedRenderers {
     renderMedia: context._renderProducedMediaHtml as ProducedRenderers['renderMedia'],
     renderChips: context._renderMessageProducedHtml as ProducedRenderers['renderChips'],
     mediaPathKey: context._producedMediaPathKey as ProducedRenderers['mediaPathKey'],
+    supportingFlags: context._producedSupportingFlags as ProducedRenderers['supportingFlags'],
   };
 }
 
@@ -371,6 +382,7 @@ function footerHarness(markdown: string, resolve: (payload: { cid: string; name:
   });
   vm.runInContext([
     ...['CHAT_IMAGE_EXTS', 'CHAT_VIDEO_EXTS', 'CHAT_AUDIO_EXTS'].map(extractConstLine),
+    SUPPORTING_SOURCES(),
     ...['_chatAttachExtOf', '_chatAttachKindFromExt', '_producedBaseName', '_producedMediaPathKey',
       '_bubbleRenderedMediaPaths', '_resolveBubbleAttachmentMediaPaths', '_renderProducedMediaHtml',
       '_renderMessageProducedHtml', '_mountMessageProducedFooter'].map(extractFunction),
@@ -482,5 +494,90 @@ describe('attachment media in the produced footer', () => {
     finish({ ok: false });
     await h.settle();
     expect(h.html()).not.toContain('chat-msg-produced-media');
+  });
+});
+
+describe('supporting files of a web artifact package', () => {
+  const PACKAGE = '/workspace/ui-artifacts/videostudio-web-comparison';
+  const CLIPS = ['afterglow', 'coast', 'jelly', 'overview', 'perfume-v', 'read', 'read-v', 'squat-a', 'squat-b'];
+  const STILLS = ['coast', 'glass', 'jelly', 'perfume', 'perfume-v', 'read', 'read-v', 'squat', 'squat-b', 'sun'];
+  // The 27 outputs of the delivery this was reported on, in manifest order.
+  const DELIVERY = [
+    'DESIGN.md', 'artifact.json',
+    ...CLIPS.map(name => `assets/${name}.mp4`), ...STILLS.map(name => `assets/${name}.webp`), 'assets/orkas.png',
+    'index.html', 'orkas-app.json', 'studio.css', 'studio.js', '验证记录.md',
+  ];
+  const labels = (html: string) => Array.from(html.matchAll(/chat-msg-produced-label"[^>]*>([^<]*)</g), m => m[1]);
+  const split = (html: string) => {
+    const at = html.indexOf('<details');
+    return at < 0 ? { top: labels(html), folded: [] as string[] }
+      : { top: labels(html.slice(0, at)), folded: labels(html.slice(html.indexOf('</summary>'))) };
+  };
+
+  it('keeps the page and the notes on top and folds what the page loads into one counted row', () => {
+    const { renderChips } = loadProducedRenderers();
+
+    const html = renderChips(DELIVERY.map(file => `${PACKAGE}/${file}`));
+    const { top, folded } = split(html);
+
+    expect(top).toEqual(['DESIGN.md', 'index.html', '验证记录.md']);
+    expect(folded).toHaveLength(24);
+    expect(folded).toEqual(expect.arrayContaining(['artifact.json', 'orkas-app.json', 'studio.css', 'studio.js', 'overview.mp4', 'orkas.png']));
+    expect(html).toContain('chat.produced_supporting_files|24');
+    // Folded is not dropped: every output keeps an openable row in the bubble.
+    expect(html.match(/data-produced-path="/g)).toHaveLength(27);
+  });
+
+  it('does not stack an inline player for each folded clip and image', () => {
+    const h = footerHarness('Prototype is ready.', async () => null);
+
+    h.mount([...DELIVERY.map(file => `${PACKAGE}/${file}`), '/workspace/cover.png']);
+
+    expect(h.html()).not.toContain('<video');
+    // The one image that is a result in its own right still gets its preview.
+    expect(h.html().match(/<img\b/g)).toHaveLength(1);
+    expect(h.html()).toContain('chat-media://local/workspace/cover.png');
+  });
+
+  // Without the manifest the same file types are the deliverable: card images
+  // referenced by a preview page, and a coding task's own script and styles.
+  it.each([
+    ['card images beside a preview page', ['/w/xhs/preview.html', '/w/xhs/assets/card-1.png', '/w/xhs/assets/card-2.png']],
+    ['a coding task', ['/w/snake/index.html', '/w/snake/index.js', '/w/snake/style.css']],
+    ['a manifest with no page beside it', ['/w/pkg/artifact.json', '/w/pkg/assets/a.png', '/w/pkg/app.js']],
+    ['generated media only', ['/w/cover.png', '/w/promo.mp4']],
+    // The most common delivery by far. One folded row for one file saves
+    // nothing and costs a click, so it must stay exactly as it was.
+    ['a page whose only companion is the manifest', ['/w/pkg/index.html', '/w/pkg/DESIGN.md', '/w/pkg/artifact.json']],
+  ])('folds nothing for %s', (_label, paths) => {
+    const { renderChips, supportingFlags } = loadProducedRenderers();
+
+    expect(supportingFlags(paths)).toEqual(paths.map(() => false));
+    expect(renderChips(paths)).not.toContain('<details');
+  });
+
+  it('keeps an image exported beside the page, and a second page, on top', () => {
+    const { supportingFlags } = loadProducedRenderers();
+    const paths = ['artifact.json', 'index.html', 'pricing.html', 'preview.png', 'assets/hero.png', 'docs/handoff.pdf', 'fonts/inter.woff2']
+      .map(file => `${PACKAGE}/${file}`);
+
+    expect(supportingFlags(paths)).toEqual([true, false, false, false, true, false, true]);
+  });
+
+  it('leaves outputs outside the package folder alone', () => {
+    const { supportingFlags } = loadProducedRenderers();
+
+    expect(supportingFlags([
+      `${PACKAGE}/artifact.json`, `${PACKAGE}/index.html`, `${PACKAGE}/studio.js`,
+      '/workspace/report.md', '/workspace/export/chart.png', '/workspace/ui-artifacts/videostudio-web-comparison-notes/app.js',
+    ])).toEqual([true, false, true, false, false, false]);
+  });
+
+  it('reads Windows paths the same way', () => {
+    const { supportingFlags } = loadProducedRenderers();
+
+    expect(supportingFlags([
+      'C:\\work\\demo\\artifact.json', 'C:\\work\\demo\\index.html', 'C:\\work\\demo\\assets\\clip.mp4', 'C:\\work\\cover.png',
+    ])).toEqual([true, false, true, false]);
   });
 });

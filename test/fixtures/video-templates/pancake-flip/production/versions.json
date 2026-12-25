@@ -1,0 +1,35 @@
+{
+  "versions": [
+    {
+      "id": "v1",
+      "video_id": "main",
+      "path": "versions/main-v1.mp4",
+      "sha256": "a67a12bbac9e9d5a95ed056a6c93980899123b272cb7fb5ac848c99d961b19c0",
+      "duration_sec": 20,
+      "canvas": "1080x1920",
+      "fps": 30,
+      "integrated_lufs": -14.3,
+      "visual_review": {
+        "status": "not_checked",
+        "scope": "sampled_page",
+        "advisory": true,
+        "findings": []
+      },
+      "shipped_at": "2026-12-20T17:29:39.574Z",
+      "preview_run_ms": 1797787778153,
+      "warnings": [],
+      "voiced": true
+    }
+  ],
+  "delivered_narration": {
+    "81f552aace0c05c2683d83168c27efb945c44da78cd454bce888f49e86af6284": [
+      "Pour the batter into the center."
+    ],
+    "fd50edf3bfe27143332a421a6ff69231f9d39246d8a06af12e0822f2149d3e02": [
+      "Slide the spatula under the middle."
+    ],
+    "56bf4b4032f6b1199841c66f95eaf8c6fab3166b1fa9bfba761c26e65e7889c7": [
+      "Lift, turn, and let it land."
+    ]
+  }
+}

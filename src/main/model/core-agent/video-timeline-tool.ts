@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 /**
  * The `video_studio` tool for timeline productions. A production is one folder; a
  * video in it is `videos/<id>/` holding `manifest.json` and an optional `index.html`.
@@ -10,6 +11,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 import type { AgentTool, ToolContext, ToolResult } from '#core-agent';
+import { appConversationOwner, userMarketplaceAgentDir } from '../../paths';
 import { getWorkspacePath } from '../../features/user_workspace';
 import { readUpgradeNotes, upgradeWorkspaceOnce } from '../../features/video_project_upgrade';
 import {
@@ -17,7 +19,7 @@ import {
   VIDEO_STUDIO_TOOL_CONTRACT,
 } from '../../features/video_studio_skill_contract';
 import { finalizeProducedFile } from '../../features/produced_output_hooks';
-import { productionRequestStatus } from '../../features/video_production_budget';
+import { productionRequestStatus, prepareAutoReview, prepareChatReview, holdForUserReview, storyboardIssue, bindUnpricedReview, productionBlock, validateTimelinePlan, bindConfiguredQuote, configuredReviewForQuote, configuredQuoteForGeneration, answerConfiguredQuoteFromChat } from '../../features/video_production_budget';
 import {
   importProductionAttachments,
   importProductionFile,
@@ -62,22 +64,72 @@ import { gateOutsideRead } from './outside-read-gate';
 import { createLogger } from '../../logger';
 import { logErrorSummary } from '../../util/log-redact';
 import { sha256OfFileStream } from '../../util/sha256';
+import { configuredProductionRoute } from '../../features/video_production_services';
 import { VIDEO_QUOTE_FAILURE_MESSAGE, videoQuoteFailureDetails } from '../../features/video_production_quote_error';
 import { chatAttachmentDirForConversation } from '../../util/project-layout';
 
+import { BlenderUnavailable, blenderCommand, blenderKitSources, ensureBlender, provideBlenderKit } from '../../features/video_blender';
+
 const log = createLogger('video-timeline-tool');
 
-const SHARED_OPS = new Set(['reference.inspect', 'product.capture', 'speech.capabilities', 'speech.transcribe']);
+const SHARED_OPS = new Set(['reference.inspect', 'product.capture', 'speech.capabilities', 'speech.transcribe', 'speech.review']);
 const OPS = [
   'video.status',
   'video.import',
   'video.request_budget',
+  'blender.prepare',
+  'stock.search',
+  'stock.import',
   'video.check',
   'video.sheet',
   'video.render',
   'video.ship',
   ...SHARED_OPS,
 ];
+/** What to do when Blender cannot be had: the shot is still possible without it. */
+const BLENDER_FALLBACK = 'Make this shot with three.js or HTML instead, and tell the user Blender was not available.';
+
+/**
+ * blender.prepare: Blender on this machine (downloaded on first use) and the scene kit in
+ * the production. Orkas does not run scene scripts itself; the model runs the returned
+ * command through the shell, under the shell's own permission rules.
+ */
+async function blenderPrepare(productionDirAbs: string, roots: string[], opts: VideoStudioToolOpts, ctx: ToolContext,
+  progress: (event: { phase: string; message: string; data?: Record<string, unknown> }) => void): Promise<ToolResult> {
+  const op = 'blender.prepare';
+  let runtime;
+  try {
+    runtime = await ensureBlender({ ...(ctx.signal ? { signal: ctx.signal } : {}), onProgress: progress });
+  } catch (error) {
+    if (!(error instanceof BlenderUnavailable)) throw error;
+    return refuse(op, error.code, error.code === 'E_BLENDER_CANCELLED' ? error.message : `${error.message} ${BLENDER_FALLBACK}`);
+  }
+  if (ctx.signal?.aborted) return refuse(op, 'E_BLENDER_CANCELLED', 'The Blender preparation was stopped.');
+  if (!isPathAllowed(productionDirAbs, roots)) return refuse(op, 'E_PRODUCTION_DIR', 'The production folder moved outside the task workspace.');
+  let kit;
+  try {
+    kit = await provideBlenderKit(productionDirAbs, blenderKitSources(opts.userId ? userMarketplaceAgentDir(opts.userId, VIDEO_STUDIO_AGENT_ID) : undefined));
+  } catch (error) {
+    if (!(error instanceof BlenderUnavailable)) throw error;
+    return refuse(op, error.code, `${error.message} ${BLENDER_FALLBACK}`);
+  }
+  const command = blenderCommand(runtime);
+  const hasCatalog = Number(kit.version) >= 7 && await fs.stat(path.join(productionDirAbs, kit.dir, 'native_assets.py'))
+    .then((entry) => entry.isFile(), () => false);
+  return reply({
+    ok: true,
+    op,
+    blender: { version: runtime.version, engines: runtime.engines, source: runtime.source },
+    kit: kit.dir,
+    kit_version: kit.version,
+    command,
+    ...(hasCatalog ? { catalog_command: `${command} blender/kit/native_assets.py --`, custom_shot_args: ['--review-assets'] } : {}),
+    message: (hasCatalog ? 'Run catalog_command from the production before designing a Blender shot. For each new custom shot, bind suitable assets as in references/blender.md and include custom_shot_args after -- for both previews and renders. ' : '')
+      + `From the production directory, preview a scene script with ${command} blender/<shot>.py -- --stills 0,2 and render it with -- --render, which writes media/blender/<shot>.mp4.`
+      + (runtime.engines.includes('eevee') ? '' : ' EEVEE cannot render on this computer, so add --engine cycles.'),
+  });
+}
+
 const MAX_LISTED_VIDEOS = 32;
 
 const REPLY_LINK_NOTE = 'Link the video in your reply with reply_link exactly as given; change only the words in brackets.';
@@ -482,16 +534,36 @@ async function productionStatus(input: {
 // for is a result, not a mistake.
 const NOTHING_TO_PRICE = 'There is nothing in the plan to generate, so there is no price to confirm. Carry on with what you have.';
 
+const MAX_PLANNED_COUNT = 20;
+const MAX_PLANNED_ITEMS = 300;
+
+function validatePlannedCounts(raw: unknown[], timeline: boolean): string | undefined {
+  if (raw.length > MAX_PLANNED_ITEMS) return `List up to ${MAX_PLANNED_ITEMS} planned services.`;
+  for (const [index, item] of raw.entries()) {
+    const count = (item as { count?: unknown } | null)?.count;
+    if (count !== undefined
+      && (!Number.isSafeInteger(count) || (timeline && Number(count) < 1) || Number(count) > MAX_PLANNED_COUNT)) {
+      return `planned[${index}].count must be an integer from 1 to ${MAX_PLANNED_COUNT}.`;
+    }
+  }
+}
+
 /** One entry of `planned`, in the shape the credit quote reads. Empty when nothing in it costs. */
-function plannedIntents(raw: unknown): Array<{ segment_id: string; kind: 'video' | 'image'; prompt: string; ratio?: string; duration?: number; resolution?: string; quality?: string; generate_audio?: boolean; size?: string }> | string {
+function plannedIntents(raw: unknown): Array<{ segment_id: string; kind: 'video' | 'image'; prompt: string; ratio?: string; duration?: number; resolution?: string; quality?: string; generate_audio?: boolean; size?: string; operation?: 'generate' | 'edit'; reference_image_paths?: string[]; reference_video_paths?: string[] }> | string {
   if (!Array.isArray(raw)) return 'planned must list what you intend to generate.';
   const out: ReturnType<typeof plannedIntents> = [];
   for (const [index, item] of raw.entries()) {
     const entry = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    if (VIDEO_STUDIO_TOOL_CONTRACT >= 4 && entry.kind === 'narration') continue;
     if (entry.kind !== 'video' && entry.kind !== 'image') return `planned[${index}].kind must be video or image.`;
     // A count below one plans none of it: on 2026-11-10 `count: 0` was priced as one image.
     if (Number.isInteger(entry.count) && Number(entry.count) < 1) continue;
-    const count = Number.isInteger(entry.count) ? Math.min(Number(entry.count), 20) : 1;
+    const count = Number(entry.count ?? 1);
+    const references = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 16;
+    if ((entry.reference_images !== undefined && !references(entry.reference_images))
+      || (entry.reference_videos !== undefined && !references(entry.reference_videos))) {
+      return `planned[${index}]: reference counts must be integers from 0 to 16.`;
+    }
     for (let copy = 0; copy < count; copy += 1) {
       out.push({
         segment_id: `planned-${index + 1}-${copy + 1}`,
@@ -501,6 +573,10 @@ function plannedIntents(raw: unknown): Array<{ segment_id: string; kind: 'video'
         ...(typeof entry.duration === 'number' ? { duration: entry.duration } : {}),
         ...(typeof entry.resolution === 'string' ? { resolution: entry.resolution } : {}),
         ...(typeof entry.quality === 'string' ? { quality: entry.quality } : {}),
+        ...(typeof entry.size === 'string' ? { size: entry.size } : {}),
+        ...(entry.operation === 'edit' || entry.operation === 'generate' ? { operation: entry.operation } : {}),
+        ...(entry.reference_images ? { reference_image_paths: Array(Number(entry.reference_images)).fill('reference') } : {}),
+        ...(entry.reference_videos ? { reference_video_paths: Array(Number(entry.reference_videos)).fill('reference') } : {}),
         ...(typeof entry.generate_audio === 'boolean' ? { generate_audio: entry.generate_audio } : {}),
       });
     }
@@ -589,6 +665,73 @@ export function deliveryStem(stem: string): string {
 /** What one delivery counts against: the timeline it was rendered from, or for a video
  *  made with ffmpeg alone the file's name. Several clips shipped in one turn are separate
  *  videos, each with its own repairs. */
+const POLYHAVEN_NOTHING = 'Nothing matched. Try one or two plain English words, such as "sunset", "overcast", "studio", "wood floor" or "concrete".';
+const POLYHAVEN_NOTE = 'Poly Haven files are for Blender scene scripts, not the timeline: use each with its `use` call. When you tell the user what the shot uses, say the sky or texture comes from Poly Haven.';
+
+/** Poly Haven skies and textures for Blender shots, searched and downloaded from this computer. */
+async function polyHavenSearch(op: string, parsed: { query: string; kind: 'hdri' | 'texture'; count: number }, productionDirAbs: string, ctx: ToolContext): Promise<ToolResult> {
+  const haven = await import('../../features/video_polyhaven');
+  const signalOpt = ctx.signal ? { signal: ctx.signal } : {};
+  try {
+    const results = await haven.searchPolyHaven({ ...parsed, ...signalOpt });
+    if (results.length) await haven.savePolyHavenCandidates(productionDirAbs, results);
+    const sheet = await haven.writePolyHavenPreviewSheet({ productionDirAbs, kind: parsed.kind, results, ...signalOpt })
+      .catch((err) => { log.warn('poly haven preview sheet failed', { error: logErrorSummary(err) }); return null; });
+    const visual = sheet ? await prepareVideoStudioModelVisual(sheet) : null;
+    return reply({
+      ok: true,
+      op,
+      results: results.map((row) => ({
+        id: row.id,
+        kind: row.kind,
+        name: row.name,
+        ...(row.description ? { description: row.description } : {}),
+        categories: row.categories,
+        ...(row.size_m ? { size_m: row.size_m } : {}),
+        source: haven.POLYHAVEN_SOURCE,
+        license: haven.POLYHAVEN_LICENSE,
+      })),
+      ...(results.length ? { visual_evidence: { attached: !!visual, role: 'stock_previews' } } : { message: POLYHAVEN_NOTHING }),
+    }, visual ? { images: [visual], imageRetention: 'active_turn' as const } : {});
+  } catch (err) {
+    if (err instanceof haven.PolyHavenError) return refuse(op, err.code, err.message);
+    throw err;
+  }
+}
+
+async function stockOp(op: 'stock.search' | 'stock.import', input: Record<string, unknown>,
+  productionDirAbs: string, opts: VideoStudioToolOpts, ctx: ToolContext): Promise<ToolResult> {
+  if (op === 'stock.search') {
+    const query = typeof input.query === 'string' ? input.query.trim().replace(/\s+/g, ' ') : '';
+    if (!query || query.length > 100) return refuse(op, 'E_STOCK_INPUT', 'Enter a query of 1–100 characters.');
+    if (input.kind !== 'hdri' && input.kind !== 'texture') return refuse(op, 'E_STOCK_INPUT', 'Select hdri or texture.');
+    const count = input.count ?? 8;
+    if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > 12) {
+      return refuse(op, 'E_STOCK_INPUT', 'count must be a whole number from 1 to 12.');
+    }
+    return polyHavenSearch(op, { query, kind: input.kind, count }, productionDirAbs, ctx);
+  }
+  const haven = await import('../../features/video_polyhaven');
+  const ids = input.ids;
+  if (!Array.isArray(ids) || ids.length < 1 || ids.length > 6
+    || ids.some(id => typeof id !== 'string' || !haven.isPolyHavenId(id.trim()))) {
+    return refuse(op, 'E_STOCK_INPUT', 'Choose 1–6 Poly Haven result ids from this production.');
+  }
+  const resolution = (['1k', '2k', '4k', '8k'] as const).find(size => size === input.resolution);
+  if (input.resolution !== undefined && !resolution) return refuse(op, 'E_STOCK_INPUT', 'resolution must be 1k, 2k, 4k or 8k.');
+  try {
+    const files = await haven.importPolyHaven({
+      productionDirAbs, ids: [...new Set(ids.map(id => id.trim()))],
+      ...(resolution ? { resolution } : {}), ...(ctx.signal ? { signal: ctx.signal } : {}),
+    });
+    await notifyWritten(opts, files.flatMap(item => item.files.map(file => path.join(productionDirAbs, file))));
+    return reply({ ok: true, op, polyhaven: files, message: POLYHAVEN_NOTE });
+  } catch (err) {
+    if (!(err instanceof haven.PolyHavenError)) throw err;
+    return refuse(op, err.code, err.message, err.imported.length ? { polyhaven: err.imported } : {});
+  }
+}
+
 function deliveryKey(productionDirAbs: string, videoId: unknown, videoPathAbs: string): string {
   const own = typeof videoId === 'string' && videoId.trim()
     ? `video:${videoId.trim()}`
@@ -623,24 +766,42 @@ export function createVideoTimelineTool(opts: VideoStudioToolOpts, shared: Agent
         op: {
           type: 'string',
           enum: OPS,
-          description: 'video.status: local generation requests, videos and delivered versions. video.import: copy attachments or scoped local media into the production and add them to assets.json. video.request_budget: check that configured services can make what you plan; service accounts bill directly. video.check: structure, files and page layout, no render. video.sheet: frames without rendering. video.render: write the mp4. video.ship: judge the final file and record it as a version.',
+          description: 'video.status: local generation requests, videos and delivered versions. video.import: copy attachments or scoped local media into the production and add them to assets.json. video.request_budget: check that configured services can make what you plan; service accounts bill directly. video.check: structure, files and page layout, no render. video.sheet: frames without rendering. video.render: write the mp4. video.ship: check and record the final version. blender.prepare: get Blender and its kit. stock.search/import: find or fetch Poly Haven skies and textures.',
         },
-        production_dir: { type: 'string', description: 'Folder holding this production, relative to the workspace. Required by video.* ops, except video.status, which without it lists the productions here.' },
+        production_dir: { type: 'string', description: 'Folder holding this production, relative to the workspace. Required by video.* and stock.* except video.status, which lists productions if omitted.' },
+        kind: { type: 'string', enum: ['hdri', 'texture'], description: 'stock.search: sky lighting or a surface texture.' },
+        query: { type: 'string', maxLength: 100, description: 'stock.search: plain English words.' },
+        count: { type: 'integer', minimum: 1, maximum: 12, description: 'stock.search: number of results, default 8.' },
+        ids: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 6, description: 'stock.import: result IDs from this production.' },
+        resolution: { type: 'string', enum: ['1k', '2k', '4k', '8k'], description: 'stock.import: optional size.' },
         video_id: { type: 'string', description: `A folder name under videos/. ${VIDEO_ID_FORMAT} Required by check, sheet and render; on ship, names the timeline the file came from.` },
         names: { type: 'array', items: { type: 'string' }, maxItems: 32, description: 'video.import: attachment file names, instead of paths. Omit both to import all attachments.' },
-        paths: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 32, description: 'video.import: local image, video or audio paths, relative to the workspace or absolute; a file outside the workspace follows the user\'s access setting and may ask the user first. Use instead of names; omit both to import conversation attachments.' },
+        paths: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 32, description: 'speech.review: up to four original sources. video.import: local image, video or audio paths, relative to the workspace or absolute; a file outside the workspace follows the user\'s access setting and may ask the user first. Use instead of names; omit both to import conversation attachments.' },
+        timeline_path: { type: 'string', description: 'video.import: path returned by direction for this video.' },
+        base_revision: { type: 'string', description: 'video.import: base revision from the same direction receipt.' },
+        confirmed_in_chat: { type: 'boolean', description: 'The user confirmed this storyboard in chat. This grants no permission to spend.' },
+        user_review: { type: 'boolean', description: 'The user asked to see or approve this storyboard before production. Wait even for short videos.' },
+        ...(VIDEO_STUDIO_TOOL_CONTRACT >= 4 ? {
+          price_answer: { type: 'string', enum: ['confirm', 'decline'], description: 'The user’s answer in this turn to the earlier configured-service offer.' },
+        } : {}),
         planned: {
           type: 'array',
-          description: 'video.request_budget: everything you intend to generate.',
+          description: 'video.request_budget: planned generations.',
+          maxItems: MAX_PLANNED_ITEMS,
           items: {
             type: 'object',
             properties: {
-              kind: { type: 'string', enum: ['video', 'image'] },
-              count: { type: 'integer', minimum: 1 },
+              kind: { type: 'string', enum: VIDEO_STUDIO_TOOL_CONTRACT >= 4 ? ['video', 'image', 'narration'] : ['video', 'image'] },
+              shot: { type: 'string', description: 'Saved scene ID.' },
+              count: { type: 'integer', minimum: 1, maximum: MAX_PLANNED_COUNT },
               duration: { type: 'number', description: 'Seconds per video.' },
               resolution: { type: 'string' },
               ratio: { type: 'string' },
               quality: { type: 'string' },
+              size: { type: 'string' },
+              operation: { type: 'string', enum: ['generate', 'edit'] },
+              reference_images: { type: 'integer', description: 'Number of reference images.' },
+              reference_videos: { type: 'integer', description: 'Number of reference videos.' },
               generate_audio: { type: 'boolean' },
             },
             required: ['kind'],
@@ -669,6 +830,8 @@ export function createVideoTimelineTool(opts: VideoStudioToolOpts, shared: Agent
         clips: { type: 'array', items: { type: 'object' }, description: 'product.capture: page rects (CSS px, 1440 wide) to save at 2x.' },
         selectors: { type: 'array', items: { type: 'string' }, maxItems: 12, description: 'product.capture: CSS selectors to save at 2x.' },
         sample_times: { type: 'array', items: { type: 'number', minimum: 0 }, minItems: 1, maxItems: 32, description: 'reference.inspect: source seconds; omit to sample each detected shot.' },
+        script: { type: 'string', description: 'speech.review: final narration text.' },
+        source_text: { type: 'string', description: 'speech.review: verbatim source excerpt.' },
         transcript_path: { type: 'string', description: 'speech.transcribe: where to save the transcript JSON.' },
         language: { type: 'string', description: 'speech.transcribe: ASR language or auto. speech.capabilities: narration language to list voices for.' },
         all_voices: { type: 'boolean', description: 'speech.capabilities: list every eligible voice instead of a sample.' },
@@ -679,9 +842,15 @@ export function createVideoTimelineTool(opts: VideoStudioToolOpts, shared: Agent
     },
     async execute(input, ctx) {
       const op = String(input.op || '').trim();
+      const receipt = input.timeline_path !== undefined || input.base_revision !== undefined;
+      if (receipt && (op !== 'video.import' || input.paths !== undefined || input.names !== undefined)) {
+        return refuse(op, 'E_VIDEO_IMPORT_INPUT', 'Use the direction receipt separately from media imports.');
+      }
       // Skills reach users through the marketplace and this tool through app releases,
       // so either can be ahead for a while. Say so, rather than fail on every operation.
-      const installed = checkInstalledVideoStudioContract(opts.userId, VIDEO_STUDIO_AGENT_ID);
+      const canvasRequired = opts.agentId === VIDEO_STUDIO_AGENT_ID && !!opts.cid && !appConversationOwner(opts.cid);
+      const installed = checkInstalledVideoStudioContract(opts.userId, VIDEO_STUDIO_AGENT_ID,
+        canvasRequired && (receipt || op === 'video.request_budget'));
       if (installed.compatible === false) {
         return refuse(op, installed.direction === 'skill_outdated' ? 'E_VIDEO_STUDIO_SKILL_OUTDATED' : 'E_VIDEO_STUDIO_HOST_OUTDATED', installed.direction === 'skill_outdated'
           ? 'The installed VideoStudio agent is older than this app and cannot work with it. Do not retry. Tell the user to update VideoStudio in the marketplace, then ask again.'
@@ -704,6 +873,24 @@ export function createVideoTimelineTool(opts: VideoStudioToolOpts, shared: Agent
       if (typeof located === 'string') return refuse(op, 'E_PRODUCTION_DIR', located);
       const { productionDirAbs, roots } = located;
       const scope = opts.cid || productionDirAbs;
+      if (canvasRequired && (op === 'video.ship' || op === 'video.render')) {
+        const key = { userId: opts.userId, scope, root: productionDirAbs, turnId: opts.turnId };
+        if (input.video_id !== undefined) {
+          if (!videoDirOf(productionDirAbs, input.video_id)) return refuse(op, 'E_VIDEO_ID', VIDEO_ID_ERROR);
+          const reason = await productionBlock({ ...key, video: String(input.video_id).trim() });
+          if (reason) return refuse(op, 'E_STORYBOARD_REQUIRED', 'Review the current storyboard before rendering or delivery.', { reason });
+        } else if (op === 'video.ship') {
+          const folders = await fs.readdir(path.join(productionDirAbs, 'videos'), { withFileTypes: true })
+            .catch(err => { if (err.code !== 'ENOENT') throw err; return []; });
+          const videos = folders.filter(item => item.isDirectory() && VIDEO_ID_RE.test(item.name));
+          if (videos.length > MAX_LISTED_VIDEOS) return refuse(op, 'E_VIDEO_ID', VIDEO_ID_ERROR);
+          for (const folder of videos) {
+            if (await productionBlock({ ...key, video: folder.name })) {
+              return refuse(op, 'E_STORYBOARD_REQUIRED', 'Name the video_id for delivery. A storyboard is awaiting confirmation.');
+            }
+          }
+        }
+      }
       const progress = (event: { phase: string; message: string; data?: Record<string, unknown> }) => {
         ctx.emitProgress?.({ phase: event.phase, message: event.message, ...(event.data ? { data: event.data } : {}) });
       };
@@ -715,6 +902,19 @@ export function createVideoTimelineTool(opts: VideoStudioToolOpts, shared: Agent
       }
 
       if (op === 'video.import') {
+        if (receipt) {
+          if (typeof input.video_id !== 'string' || !VIDEO_ID_RE.test(input.video_id)) return refuse(op, 'E_VIDEO_ID', VIDEO_ID_ERROR);
+          const { importStoryboardTimeline } = await import('../../features/video_canvas');
+          const result = await importStoryboardTimeline(opts.userId, productionDirAbs, input.video_id,
+            input.timeline_path, input.base_revision).catch(() => null);
+          if (!result) return refuse(op, 'E_TIMELINE_SAVE', 'Could not verify or save the project. Keep the storyboard and reread before retrying.');
+          if (result.ok === false) return refuse(op, result.code === 'changed' ? 'E_TIMELINE_CONFLICT' : 'E_VIDEO_IMPORT_INPUT',
+            result.detail ?? (result.code === 'changed'
+              ? 'Read the latest manifest.json and redo the direction request against it.'
+              : 'timeline_path takes only the file a direction receipt names, with that receipt\'s base_revision. Run the direction request again, or for any other change edit videos/<video_id>/manifest.json itself and run video.check.'),
+            { code: result.code });
+          return reply({ op, ...result });
+        }
         if (input.paths !== undefined) {
           if (input.names !== undefined || !Array.isArray(input.paths) || input.paths.length < 1 || input.paths.length > 32
             || input.paths.some(raw => typeof raw !== 'string' || !raw.trim())) {
@@ -770,19 +970,119 @@ export function createVideoTimelineTool(opts: VideoStudioToolOpts, shared: Agent
         });
       }
 
+      if (op === 'stock.search' || op === 'stock.import') return stockOp(op, input, productionDirAbs, opts, ctx);
+
+      if (op === 'blender.prepare') return blenderPrepare(productionDirAbs, roots, opts, ctx, progress);
+
       if (op === 'video.request_budget') {
+        const id = typeof input.video_id === 'string' ? input.video_id.trim() : '';
+        if (VIDEO_STUDIO_TOOL_CONTRACT >= 4 && input.price_answer !== undefined) {
+          const receipt = opts.currentUserMessage?.videoQuoteReply;
+          if (!canvasRequired || !VIDEO_ID_RE.test(id) || !opts.turnId || !receipt?.text.trim()
+            || (input.price_answer !== 'confirm' && input.price_answer !== 'decline')) {
+            return refuse(op, 'E_PRICE_ANSWER', 'A user reply can only answer an earlier offer for this exact video.');
+          }
+          const accepted = input.price_answer === 'confirm';
+          if (accepted && !/^(?:yes(?:,? go ahead(?: at that price)?)?|confirm(?: the offer)?|accept(?: the offer)?|accept and produce|确认(?:报价并制作|报价|制作)?|同意(?:报价)?|确认并制作|可以[，,]?按这个报价做)[.!。！]?$/iu.test(receipt.text.trim())) {
+            return refuse(op, 'E_PRICE_ANSWER', 'Use the confirmation button for this offer. Nothing was sent.');
+          }
+          const saved = await answerConfiguredQuoteFromChat({
+            userId: opts.userId, scope, root: productionDirAbs, video: id, turnId: opts.turnId, accepted, id: receipt.id,
+          });
+          if (!saved) return refuse(op, 'E_PRICE_ANSWER', 'The earlier offer no longer applies. Check the current storyboard.');
+          return reply({ ok: true, op, ...(accepted ? { covered: true } : { declined: true }) });
+        }
+        const list = Array.isArray(input.planned) ? input.planned : null;
+        const countError = list && validatePlannedCounts(list, canvasRequired);
+        if (countError) return refuse(op, 'E_BUDGET_PLAN', countError);
+        const plan = list?.map(item => (item && typeof item === 'object' ? item : {}) as Record<string, unknown>);
+        const narration = VIDEO_STUDIO_TOOL_CONTRACT >= 4 && !!plan?.some(item => item.kind === 'narration');
+        const invalidAudio = narration && plan?.findIndex(item => item.kind === 'narration'
+          && (typeof item.duration !== 'number' || !(item.duration > 0 && item.duration <= 600)));
+        if (typeof invalidAudio === 'number' && invalidAudio >= 0) {
+          return refuse(op, 'E_BUDGET_PLAN', `planned[${invalidAudio}].duration must be a narration length up to 600 seconds.`);
+        }
+        const shotPlan = plan?.some(item => Object.hasOwn(item, 'shot')) || (canvasRequired && !!plan?.length)
+          ? plan?.filter(item => item.kind !== 'narration') : undefined;
         const intents = plannedIntents(input.planned);
         if (typeof intents === 'string') return refuse(op, 'E_BUDGET_PLAN', intents);
+        if (shotPlan && (!canvasRequired || !VIDEO_ID_RE.test(id))) {
+          return refuse(op, 'E_VIDEO_ID', `Name the timeline in videos/<video_id>/manifest.json. ${VIDEO_ID_ERROR}`);
+        }
+        if (input.user_review !== undefined && typeof input.user_review !== 'boolean') return refuse(op, 'E_USER_REVIEW', 'user_review must be a boolean.');
+        if (input.confirmed_in_chat !== undefined && typeof input.confirmed_in_chat !== 'boolean') return refuse(op, 'E_CONFIRMED_IN_CHAT', 'confirmed_in_chat must be a boolean.');
+        let availableReview: {
+          key: Parameters<typeof prepareAutoReview>[0] & { turnId?: string };
+          selected: NonNullable<Awaited<ReturnType<typeof prepareAutoReview>>>['review'];
+          binding: NonNullable<Awaited<ReturnType<typeof prepareChatReview>>> | string;
+        } | undefined;
+        if (canvasRequired && (id || input.user_review || input.confirmed_in_chat)) {
+          if (!VIDEO_ID_RE.test(id)) return refuse(op, 'E_VIDEO_ID', VIDEO_ID_ERROR);
+          const key = { userId: opts.userId, scope, root: productionDirAbs, video: id, turnId: opts.turnId };
+          const wait = (reason: string) => refuse(op, 'E_STORYBOARD_REQUIRED', 'Wait for the current storyboard to be confirmed. No request was sent.', { reason });
+          if (input.user_review && !input.confirmed_in_chat) {
+            await holdForUserReview(key);
+            return wait('review_requested');
+          }
+          const issue = await storyboardIssue(key);
+          if (issue !== 'storyboard_missing' || input.confirmed_in_chat || shotPlan) {
+            const stored = VIDEO_STUDIO_TOOL_CONTRACT >= 4 && intents.length ? await configuredReviewForQuote(key) : undefined;
+            const pending = !stored ? input.confirmed_in_chat ? await prepareChatReview(key) : await prepareAutoReview(key) : undefined;
+            const selected = stored ?? pending?.review;
+            const binding = stored?.id ?? pending;
+            if (!selected || !binding) return wait(issue);
+            if (selected.videoOff && intents.some(intent => intent.kind === 'video')) {
+              return refuse(op, 'E_VIDEO_DISABLED', 'Video generation is disabled for this storyboard.');
+            }
+            if (shotPlan) {
+              const issue = await validateTimelinePlan(opts.userId, selected, shotPlan);
+              if (issue && 'reason' in issue) return refuse(op, 'E_SHOT_PLAN', issue.reason);
+              if (issue && 'disabled' in issue) return refuse(op, 'E_VIDEO_DISABLED', 'Video generation is disabled for this storyboard.');
+            }
+            if (!intents.length) {
+              if (!await bindUnpricedReview(key, binding, narration ? ['narration'] : [])) return wait(issue);
+              return reply({ ok: true, op, covered: true });
+            }
+            availableReview = { key, selected, binding };
+          }
+        }
         if (!intents.length) return reply({ ok: true, op, quoted_credits: 0, message: NOTHING_TO_PRICE });
         let quote;
         try {
-          quote = await quoteProductionIntents(intents, ctx.signal, { userId: opts.userId, ...(opts.cid ? { cid: opts.cid } : {}) });
+          quote = await quoteProductionIntents(intents, ctx.signal,
+            { userId: opts.userId, ...(opts.cid ? { cid: opts.cid } : {}) }, availableReview?.selected.route || undefined);
         } catch (err) {
           const refusal = videoParametersRefusal(err);
           if (refusal) return refuse(op, 'E_VIDEO_PARAMETERS_INVALID', refusal);
           return refuse(op, 'E_BUDGET_QUOTE_FAILED', VIDEO_QUOTE_FAILURE_MESSAGE, { quote_error: videoQuoteFailureDetails(err) });
         }
         if (!quote.sufficient) return refuse(op, 'E_UNAVAILABLE', 'No configured service can make the full plan. Nothing was sent.');
+        if (availableReview && VIDEO_STUDIO_TOOL_CONTRACT >= 4) {
+          const { key, selected, binding } = availableReview;
+          if (!key.turnId) return refuse(op, 'E_BUDGET_REQUIRED', 'Open this production in its task to confirm its configured services.');
+          const items = intents.map(intent => {
+            const index = Number(intent.segment_id.split('-')[1]) - 1;
+            const row = plan?.[index] as Record<string, unknown> | undefined;
+            const route = configuredProductionRoute(intent, intent.kind === 'video' ? selected.route || undefined : undefined);
+            return typeof row?.shot === 'string' && route
+              ? { kind: intent.kind, shot: id + '/' + row.shot, route: route.id, parameters: route.parameters, count: 1 }
+              : null;
+          });
+          if (!items.length || items.some(item => !item)) return refuse(op, 'E_UNAVAILABLE', 'No configured service can make the full plan. Nothing was sent.');
+          const confirmed = await configuredQuoteForGeneration({ ...key, turnId: key.turnId });
+          if (confirmed && !!confirmed.narration === narration && isDeepStrictEqual(confirmed.items, items)) {
+            return reply({ ok: true, op, covered: true, billed_to_own_key: true, external_billing_estimate_available: false });
+          }
+          const offerId = await bindConfiguredQuote({ ...key, turnId: key.turnId }, binding, items.filter(item => item !== null), narration);
+          if (!offerId) return refuse(op, 'E_STORYBOARD_REQUIRED', 'Review the changed storyboard or answer its pending offer. Nothing was sent.', { reason: 'review_changed' });
+          const response = reply({ ok: false, op, errorCode: 'E_BUDGET_REQUIRED', requires_user_decision: true,
+            configured_quote: offerId, billed_to_own_key: true, external_billing_estimate_available: false,
+            message: 'Your configured providers bill their own charges. The amount is unknown. Wait for the user to accept this offer before generating.' });
+          return { ...response, synthesizeAndEndTurn: true };
+        }
+        if (availableReview && !await bindUnpricedReview(availableReview.key, availableReview.binding, [])) {
+          return refuse(op, 'E_STORYBOARD_REQUIRED', 'Review the changed storyboard before checking its generation plan. Nothing was sent.', { reason: 'review_changed' });
+        }
         return reply({ ok: true, op, covered: true, billed_to_own_key: isExternallyBilled(quote), external_billing_estimate_available: false });
       }
 

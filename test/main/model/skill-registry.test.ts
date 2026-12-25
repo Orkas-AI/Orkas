@@ -410,6 +410,56 @@ describe('skill-registry › getSystemPromptBlock(allowlist)', () => {
     expect(configured).not.toContain('Installed Extra');
   });
 
+  it('does not let a stale copy owned by another Agent hide the actor\'s own same-id Skill', async () => {
+    // A legacy copy left in the shared custom tier under an Agent id that no
+    // longer exists, while the installed Agent ships the current version.
+    const installedSkills = path.join(tmpDir, TEST_UID, 'local', 'marketplace', 'agents', 'agent-a', 'skills');
+    writeSkill(customDir(), 'site-report', 'site-report', 'stale');
+    fs.writeFileSync(path.join(customDir(), 'site-report', 'SKILL.md'),
+      '---\nname: site-report\ndescription: STALE-LEGACY-COPY\nownerAgent: retired-agent\n---\nbody');
+    writeSkill(installedSkills, 'site-report', 'site-report', 'CURRENT-TEARDOWN-STEPS');
+    const registry = await loadRegistry();
+
+    const text = await registry.getSystemPromptBlock({ agentId: 'agent-a', allowlist: ['site-report'] });
+    expect(text).toContain('CURRENT-TEARDOWN-STEPS');
+    expect(text).not.toContain('STALE-LEGACY-COPY');
+
+    const rows = await registry.listSkillsForBridge(TEST_UID, 'agent-a');
+    expect(rows.filter((s) => s.id === 'site-report').map((s) => s.skillFile))
+      .toEqual([path.join(installedSkills, 'site-report', 'SKILL.md')]);
+  });
+
+  it('prefers the actor\'s own private Skill over a same-id or same-name shared Skill only for that actor', async () => {
+    writeSkill(customDir(), 'helper', 'helper', 'SHARED-BY-ID');
+    writeSkill(agentPrivateDir('agent-a'), 'helper', 'helper', 'PRIVATE-BY-ID');
+    writeSkill(customDir(), 'shared-report', 'Report', 'SHARED-BY-NAME');
+    writeSkill(agentPrivateDir('agent-a'), 'private-report', 'Report', 'PRIVATE-BY-NAME');
+    writeSkill(customDir(), 'learned', 'learned', 'SHARED-LEARNED');
+    writeSkill(agentEvolvedDir('agent-a'), 'learned', 'learned', 'AGENT-LEARNED');
+    const registry = await loadRegistry();
+
+    const own = await registry.getSystemPromptBlock({ agentId: 'agent-a', allowlist: ['helper', 'shared-report'] });
+    expect(own).toContain('PRIVATE-BY-ID');
+    expect(own).not.toContain('SHARED-BY-ID');
+    expect(own).toContain('PRIVATE-BY-NAME');
+    expect(own).not.toContain('SHARED-BY-NAME');
+
+    const other = await registry.getSystemPromptBlock({ agentId: 'agent-b', allowlist: ['helper', 'shared-report'] });
+    expect(other).toContain('SHARED-BY-ID');
+    expect(other).toContain('SHARED-BY-NAME');
+    expect(other).not.toMatch(/PRIVATE-BY-/);
+    expect(await registry.getSystemPromptBlock()).not.toMatch(/PRIVATE-BY-/);
+
+    const bridge = await registry.listSkillsForBridge(TEST_UID, 'agent-a');
+    expect(bridge.filter((s) => s.id === 'helper').map((s) => s.skillFile))
+      .toEqual([path.join(agentPrivateDir('agent-a'), 'helper', 'SKILL.md')]);
+    // Learned Skills still yield to a same-id shared Skill.
+    expect(bridge.filter((s) => s.id === 'learned').map((s) => s.skillFile))
+      .toEqual([path.join(customDir(), 'learned', 'SKILL.md')]);
+    expect((await registry.listSkillsForBridge(TEST_UID, 'agent-b')).filter((s) => s.id === 'helper').map((s) => s.skillFile))
+      .toEqual([path.join(customDir(), 'helper', 'SKILL.md')]);
+  });
+
   it('does not impose a Skill-count limit while the routing index fits', async () => {
     for (let i = 0; i < 60; i += 1) {
       const id = `small-${String(i).padStart(2, '0')}`;
@@ -640,6 +690,36 @@ describe('skill-registry › getSystemPromptBlock(allowlist)', () => {
     const { getSystemPromptBlock } = await loadRegistry();
     const text = await getSystemPromptBlock();
     expect(text).toContain('**Seeded** (Source: builtin; internal read id: seeded) — desc-builtin');
+  });
+
+  it('keeps a packaged builtin described when its marketplace install predates the bundle', async () => {
+    // Seeding overlays an existing marketplace install only for a newer packaged
+    // version, so this account's data-analysis keeps a marketplace _install.json.
+    const id = '08837be6032e';
+    const packaged = path.resolve(__dirname, '../../../resources/builtin/marketplace/skills', id);
+    const installed = path.join(builtinDir(), id);
+    fs.mkdirSync(installed, { recursive: true });
+    for (const file of ['SKILL.md', '_meta.json']) fs.copyFileSync(path.join(packaged, file), path.join(installed, file));
+    fs.writeFileSync(path.join(installed, '_install.json'), JSON.stringify({
+      bundle_url: 'https://example.invalid/data-analysis.zip', version: '1.2.8', create_uid: '0',
+    }));
+    // Platform rows that sort ahead of it in registry order and overflow the roster.
+    const detail = (marker: string) => `${marker} ${'routing detail '.repeat(35)}`;
+    for (let i = 0; i < 25; i += 1) {
+      writeSkill(builtinDir(), `0-installed-${i}`, `Installed ${i}`, detail(`INSTALLED-DETAIL-${i}`));
+    }
+    const { getSystemPromptBlock } = await loadRegistry();
+    const text = await getSystemPromptBlock({ runtimeBindings: new Map(), includeSkillSearchHint: true });
+
+    expect(estimateBudgetTokens(text)).toBeLessThanOrEqual(SKILL_ROSTER_MAX_TOKENS);
+    expect(text).toMatch(/\*\*Installed \d+\*\* \(Source: platform; read ref: @skill\/0-installed-\d+\)\n/);
+    const row = text.split('\n').find(line => line.includes('Source: builtin; read ref: @skill/data-analysis)'));
+    expect(row).toMatch(/\*\*data-analysis\*\* .* — \S/);
+    expect(row).toMatch(/prorat/i);
+    expect(row).toMatch(/\bround/i);
+    expect(row).toMatch(/threshold/i);
+    expect(row).toMatch(/small data/i);
+    expect(row).toMatch(/exclud\w* formatting-only/i);
   });
 
   // The block embeds a Read-pattern header with resolved ROOT values for

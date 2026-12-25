@@ -4,7 +4,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { defineTool, type AgentTool, type ToolContext, type ToolResult } from "./base.js";
-import { SandboxExecutor } from "../sandbox/executor.js";
+import { SandboxExecutor, type SandboxConfig } from "../sandbox/executor.js";
 import {
   discardStreamedToolOutput,
   type StreamedToolOutput,
@@ -170,12 +170,18 @@ export const writeFileTool: AgentTool = defineTool({
     required: ["path", "content"],
   },
   async execute(input, ctx) {
-    const filePath = path.resolve(ctx.workingDir ?? ".", input.path as string);
+    if (typeof input.path !== "string" || !input.path) {
+      return { content: "E_BAD_INPUT: write_file requires a non-empty path string.", isError: true };
+    }
+    if (typeof input.content !== "string") {
+      return { content: "E_BAD_INPUT: write_file requires content as a string. Use an empty string for an empty file.", isError: true };
+    }
+    const filePath = path.resolve(ctx.workingDir ?? ".", input.path);
     try {
       let beforeContent: string | undefined;
       try { beforeContent = await fs.readFile(filePath, "utf8"); } catch { /* new file */ }
       await fs.mkdir(path.dirname(filePath), { recursive: true });
-      const afterContent = input.content as string;
+      const afterContent = input.content;
       await fs.writeFile(filePath, afterContent, "utf-8");
       return {
         content: `File written: ${filePath}`,
@@ -249,7 +255,10 @@ export const bashTool: AgentTool = defineTool({
     required: ["command"],
   },
   async execute(input, ctx) {
-    const command = input.command as string;
+    if (typeof input.command !== "string") {
+      return { content: "E_BAD_INPUT: bash requires a command string. Use process_session for a returned session_id.", isError: true };
+    }
+    const command = input.command;
     const timeoutMs = normalizeBashTimeoutMs(input.timeoutMs);
     const managed = managedCommandsEnabled(ctx) && input.run_in_background !== true;
     const waitMs = commandSessionWait(input.yield_time_ms);
@@ -267,6 +276,8 @@ export const bashTool: AgentTool = defineTool({
       timeoutMs,
       env: ctx.state.sandboxEnv as Record<string, string> | undefined,
       allowedDirs: sandboxAllowedDirs,
+      checkedFileOperand: typeof ctx.state.checkedShellFileOperand === "function"
+        ? ctx.state.checkedShellFileOperand as SandboxConfig["checkedFileOperand"] : undefined,
       signal: managed && ctx.state.commandSessionSignal instanceof AbortSignal
         ? AbortSignal.any([ctx.signal, ctx.state.commandSessionSignal].filter((s): s is AbortSignal => !!s))
         : ctx.signal,

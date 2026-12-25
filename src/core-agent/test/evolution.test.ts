@@ -34,6 +34,40 @@ async function makeTmpDir(): Promise<string> {
   return tmpDir;
 }
 
+it('protects Commander lessons at capacity while still allowing edits', async () => {
+  const dir = await makeTmpDir();
+  try {
+    const store = new SkillStore(dir, { ...makeConfig(dir), maxSkills: 1 }, { access: 'maintain' });
+    const first = { id: 'first', name: 'First', description: 'Reusable procedure', body: 'Step one' };
+    await store.create(first);
+    await expect(store.create({ ...first, id: 'other' })).rejects.toThrow(/limit/);
+    await store.patch('first', 'one', 'two');
+    expect((await store.read('first'))?.body).toContain('Step two');
+    expect(await store.read('other')).toBeNull();
+  } finally { await cleanTmpDir(); }
+});
+
+it('advertises only the bounded Commander directory without changing usage on read', async () => {
+  const dir = await makeTmpDir();
+  try {
+    const store = new SkillStore(dir, makeConfig(dir), { access: 'maintain' });
+    for (let i = 0; i < 30; i++) {
+      await store.create({ id: 'skill-' + i, name: 'Skill ' + i, description: 'd'.repeat(256), body: 'private body' });
+    }
+    const seen: string[] = [];
+    const prompt = await store.buildIndex(undefined, id => seen.push(id));
+    expect(prompt.length).toBeLessThan(4200);
+    expect(prompt).not.toContain('private body');
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.length).toBeLessThan(30);
+    expect(seen).toEqual([...prompt.matchAll(/\((skill-\d+)\)/g)].map(m => m[1]));
+    const read = createSkillManageTool(new SkillStore(dir, makeConfig(dir), { access: 'read' }));
+    const result = await read.execute({ action: 'read', id: 'skill-0' }, { state: {} } as ToolContext);
+    expect(result.content).toContain('private body');
+    expect((await store.read('skill-0'))?.frontmatter.lastUsedAt).toBeUndefined();
+  } finally { await cleanTmpDir(); }
+});
+
 async function cleanTmpDir(): Promise<void> {
   if (tmpDir) {
     await fs.rm(tmpDir, { recursive: true, force: true });
@@ -466,7 +500,8 @@ describe("Evolution: skill_manage tool", () => {
 
   it("list returns empty message when no skills", async () => {
     const result = await tool.execute({ action: "list" }, ctx);
-    expect(result.content).toContain("No skills found");
+    expect(result.content).toContain("Private learned skills: 0");
+    expect(result.content).toContain("Create one after completing a complex task.");
   });
 
   it("create + list + read round trip", async () => {
@@ -486,6 +521,7 @@ describe("Evolution: skill_manage tool", () => {
     expect(createResult.verbatimDocument).toBeUndefined();
 
     const listResult = await tool.execute({ action: "list" }, ctx);
+    expect(listResult.content).toContain("Private learned skills: 1");
     expect(listResult.content).toContain("test-skill");
     expect(listResult.verbatimDocument).toBeUndefined();
 

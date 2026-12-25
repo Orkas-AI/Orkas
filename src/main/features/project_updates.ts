@@ -1,6 +1,8 @@
-import { appConversationOwner, userUpdateTerminalsFile } from '../paths';
+import { appConversationOwner, userAutomationUpdateTerminalsFile, userUpdateTerminalsFile } from '../paths';
 import { readJson, readJsonlPage, safeId, writeJson } from '../storage';
 import { fileEditLock } from '../util/locks';
+import { sanitizeLogTextForUpload } from '../util/log-sanitize';
+import { redactPaths } from '../util/redact';
 import { createLogger } from '../logger';
 import { FileSnapshotCache, mapFileSnapshots } from '../util/file-snapshot';
 import { conversationMessageReadFile } from '../util/project-layout';
@@ -9,12 +11,12 @@ import * as chats from './chats';
 import * as projects from './projects';
 import { listTasksForUpdates, taskReadNote } from './project_tasks';
 import { COMPLETED_TODO_VISIBLE_MS } from './project_task_record';
-import { listAutomationRunsForUpdates } from './auto_tasks';
+import { listAutomationRunsForUpdates, type AutoTaskRun, type LaunchFailureReason } from './auto_tasks';
 import type { TaskTerminalEvent, TaskTerminalStatus } from './group_chat/bus';
 import { listBlockedTasksForUpdates, listTasks } from './group_chat/task_board';
 import { listLiveCliAsyncQuestions } from './group_chat/cli_async_input';
 import { listLiveCliInputRequests } from './local_agents/cli_user_input';
-import { taskUpdateFailureReason, type TaskUpdateFailureReason } from './task_update_failure';
+import { activityFailureFor, taskUpdateFailureReason, type TaskUpdateFailureReason } from './task_update_failure';
 
 type UpdateType = 'todo' | 'task' | 'automation' | 'connector';
 type UpdateStatus = 'todo' | 'in_progress' | 'review' | 'blocked' | 'waiting_input' | 'failed' | 'stopped'
@@ -26,13 +28,16 @@ const UPDATE_PAGE_SIZE = 15;
 export type UpdatePage = { group: UpdateGroup; after: { at: number; key: string; priority?: UpdatePriority } };
 interface Terminal {
   cid: string;
+  automationId?: string;
   at: number;
   startedAt?: number;
   status: TaskTerminalStatus;
   failureCode?: string;
+  failureNote?: string;
 }
 interface Update {
   id: string;
+  launchFailure?: LaunchFailureReason;
   kind: UpdateType;
   status: UpdateStatus;
   projectId: string;
@@ -59,12 +64,13 @@ const TERMINAL_STATUSES: ReadonlySet<string> = new Set(['completed', 'waiting_in
 
 function parseTerminals(data: unknown): Terminal[] {
   return Array.isArray(data) ? data.filter((row): row is Terminal =>
-    safeId(row?.cid) && !appConversationOwner(row.cid) && Number.isFinite(row.at) && TERMINAL_STATUSES.has(row.status)) : [];
+    safeId(row?.cid) && !appConversationOwner(row.cid) && Number.isFinite(row.at) && TERMINAL_STATUSES.has(row.status)
+    && (row.automationId === undefined || safeId(row.automationId))) : [];
 }
 
-async function readTerminals(uid: string): Promise<{ history: Terminal[]; waits: Terminal[] }> {
+async function readTerminals(file: string): Promise<{ history: Terminal[]; waits: Terminal[] }> {
   let data: unknown;
-  try { data = await readJson(userUpdateTerminalsFile(uid), { strict: true }); }
+  try { data = await readJson(file, { strict: true }); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { history: [], waits: [] };
     throw error;
@@ -82,17 +88,35 @@ async function readTerminals(uid: string): Promise<{ history: Terminal[]; waits:
  * a prior wait. Persist the small receipt before notifying the desktop lists. */
 export async function recordUpdateTerminal(event: TaskTerminalEvent): Promise<boolean> {
   const { user_id: uid, conversation_id: cid, finished_at_ms: at, started_at_ms: startedAt, status } = event;
-  if (!safeId(cid) || appConversationOwner(cid) || event.kind === 'automation' || !Number.isFinite(at) || !TERMINAL_STATUSES.has(status)) return false;
-  const file = userUpdateTerminalsFile(uid);
+  if (event.kind === 'automation') return false;
+  return saveTerminal(userUpdateTerminalsFile(uid), { cid, at, startedAt, status,
+    failureCode: event.failure?.error_code, failureNote: activityFailureFor(event)?.note });
+}
+
+export async function recordAutomationUpdateTerminal(uid: string, automationId: string, run: AutoTaskRun, failureNote?: string): Promise<void> {
+  const { cid, status, started_at, ended_at, failure_code } = run;
+  if (status === 'running' || status === 'unknown' || !ended_at) return;
+  await saveTerminal(userAutomationUpdateTerminalsFile(uid), { cid, automationId, at: Date.parse(ended_at), startedAt: Date.parse(started_at),
+    status, failureCode: failure_code, failureNote });
+}
+
+async function saveTerminal(file: string, input: Terminal): Promise<boolean> {
+  const { cid, automationId, at, startedAt, status, failureCode } = input;
+  if (!safeId(cid) || appConversationOwner(cid) || !Number.isFinite(at) || !TERMINAL_STATUSES.has(status)) return false;
+  const sameTask = (row: Terminal) => automationId ? row.automationId === automationId : row.cid === cid;
+  const note = status === 'failed' && input.failureNote
+    ? redactPaths(sanitizeLogTextForUpload(input.failureNote)).replace(/\s+/g, ' ').trim() : '';
+  const terminal = { cid, at, startedAt, status, ...(automationId ? { automationId } : {}),
+    ...(status === 'failed' && taskUpdateFailureReason(failureCode) ? { failureCode } : {}) };
   return fileEditLock(file).runExclusive(async () => {
-    const { history, waits } = await readTerminals(uid);
-    if (history.some(row => row.cid === cid && row.at >= at) || waits.some(row => row.cid === cid && row.at >= at)) return false;
-    const rest = history.filter(row => row.cid !== cid);
-    const failureCode = status === 'failed' ? event.failure?.error_code : undefined;
-    const terminal = { cid, at, startedAt, status, ...(taskUpdateFailureReason(failureCode) ? { failureCode } : {}) };
-    if (status !== 'waiting_input') rest.push(terminal);
+    const { history, waits } = await readTerminals(file);
+    if (history.some(row => sameTask(row) && row.at >= at) || waits.some(row => sameTask(row) && row.at >= at)) return false;
+    const rest = history.filter(row => !sameTask(row));
+    // Only bounded history needs display text. Closed waits are replay guards.
+    if (status !== 'waiting_input') rest.push(note
+      ? { ...terminal, failureNote: note.length > 180 ? note.slice(0, 179) + '…' : note } : terminal);
     rest.sort((a, b) => b.at - a.at);
-    const active = waits.filter(row => row.cid !== cid);
+    const active = waits.filter(row => !sameTask(row));
     // Keep the last version of a wait even after it closes to reject delayed replays.
     if (status === 'waiting_input' || active.length < waits.length) active.push(terminal);
     await writeJson(file, { history: rest.slice(0, TERMINAL_LIMIT), waits: active });
@@ -192,11 +216,12 @@ export async function listProjectUpdates(
     const cards = await feature.listActivityCards(uid);
     return cards.map(card => ({ card, connectorName: feature.activityConnectorName(card.source.id) }));
   });
-  const [catalog, todos, automations, terminals, cards, blocked] = await Promise.all([
+  const [catalog, todos, automations, terminals, automationTerminals, cards, blocked] = await Promise.all([
     projectNames,
-    readSource('todos', async () => listTasksForUpdates(uid, projectId, await projectNames), []),
+    readSource('todos', async () => listTasksForUpdates(uid, projectId, await projectNames, () => { failedSources.add('todos'); }), []),
     readSource('automations', () => listAutomationRunsForUpdates(uid, projectId), []),
-    readSource('task_results', () => readTerminals(uid), { history: [], waits: [] }),
+    readSource('task_results', () => readTerminals(userUpdateTerminalsFile(uid)), { history: [], waits: [] }),
+    readSource('automation_results', () => readTerminals(userAutomationUpdateTerminalsFile(uid)), { history: [], waits: [] }),
     readSource('connectors', activity, []),
     readSource('blocked_tasks', () => listBlockedTasksForUpdates(uid), []),
   ]);
@@ -231,20 +256,40 @@ export async function listProjectUpdates(
     });
   }
 
-  const runs = new Map<string, { status: string; at: number; startedAt: number; automation: boolean; title?: string; failureCode?: string }>();
+  const localAutomations = new Map<string, Terminal>();
+  for (const row of [...automationTerminals.history, ...automationTerminals.waits.filter(row => row.status === 'waiting_input')]) {
+    if (row.automationId) localAutomations.set(row.automationId, row);
+  }
+  const runs = new Map<string, { status: string; at: number; startedAt: number; automation: boolean;
+    local: boolean; title?: string; failureCode?: string; failureNote?: string }>();
   for (const auto of automations) {
     const run = auto.last_run;
-    if (!run || !visible(auto.project_id || '') || !safeId(run.cid)) continue;
+    const pid = auto.project_id || '';
+    if (!visible(pid)) continue;
+    const launch = auto.launchFailures?.[0];
+    if (launch && (!run || launch.atMs > Date.parse(run.started_at))) {
+      append({ id: auto.id, kind: 'automation', status: 'failed', launchFailure: launch.reason,
+        projectId: pid, projectName: names.get(pid) || '', title: line(auto.title, 160), at: launch.atMs });
+      // Preserve any outstanding interaction with the actual conversation.
+      if (run?.status === 'failed' || run?.status === 'stopped') continue;
+    }
+    if (!run || !safeId(run.cid)) continue;
+
     const at = Date.parse(run.ended_at || run.started_at);
     if (!Number.isFinite(at)) continue;
     const prev = runs.get(run.cid);
     if (prev && prev.at >= at) continue;
-    runs.set(run.cid, { status: run.status, at, startedAt: Date.parse(run.started_at),
-      automation: true, title: line(auto.title, 160), failureCode: run.failure_code });
+    const startedAt = Date.parse(run.started_at);
+    const receipt = localAutomations.get(auto.id);
+    const local = receipt?.cid === run.cid && receipt.startedAt === startedAt && receipt.at === at && receipt.status === run.status;
+    runs.set(run.cid, { status: run.status, at, startedAt, automation: true, local,
+      title: line(auto.title, 160), failureCode: run.failure_code, failureNote: local ? receipt.failureNote : undefined });
   }
-  for (const { cid, at, startedAt, status, failureCode } of [...terminals.history, ...terminals.waits.filter(row => row.status === 'waiting_input')]) {
+  for (const { cid, at, startedAt, status, failureCode, failureNote } of [
+    ...terminals.history, ...terminals.waits.filter(row => row.status === 'waiting_input'),
+  ]) {
     if ((runs.get(cid)?.at ?? 0) >= at) continue;
-    runs.set(cid, { status, at, startedAt: startedAt ?? at, automation: false, failureCode });
+    runs.set(cid, { status, at, startedAt: startedAt ?? at, automation: false, local: true, failureCode, failureNote });
   }
   const liveQuestions = new Map<string, LiveCliQuestion>();
   for (const question of [...listLiveCliInputRequests(uid), ...listLiveCliAsyncQuestions(uid)]) {
@@ -254,9 +299,9 @@ export async function listProjectUpdates(
   }
   // Sync can deliver a newer run in the same conversation without creating a
   // desktop red dot. Match the exact run, not merely a locally unread cid.
-  const candidates = Array.from(runs).filter(([cid, run]) => !liveQuestions.has(cid) && (run.status === 'waiting_input' ||
-    run.status === 'stopped' || run.status === 'failed' ||
-    (run.status === 'completed' && run.at === unreadAtByCid.get(cid))));
+  const candidates = Array.from(runs).filter(([cid, run]) => !liveQuestions.has(cid) && (run.status === 'completed'
+    ? run.at === unreadAtByCid.get(cid)
+    : run.local && (run.status === 'waiting_input' || run.status === 'stopped' || run.status === 'failed')));
   const conversationRows = candidates.length || blocked.length || liveQuestions.size
     ? await readSource('conversation_display', () => chats.listConversationDisplayRows(uid), []) : [];
   const conversations = new Map(conversationRows.map(row => [row.conversation_id, row]));
@@ -302,10 +347,12 @@ export async function listProjectUpdates(
       }
     }
     const pid = task.project_id || '';
-    const failureReason = run.status === 'failed' ? taskUpdateFailureReason(run.failureCode) : undefined;
+    const note = run.status === 'failed' ? line(run.failureNote, 180) : '';
+    const failureReason = run.status === 'failed' && !note ? taskUpdateFailureReason(run.failureCode) : undefined;
     return { id: cid, kind: run.automation ? 'automation' : 'task', status: run.status as UpdateStatus,
       projectId: pid, projectName: names.get(pid) || '',
       title: run.title || line(task.title, 160), at: run.at, ...anchor,
+      ...(note ? { note } : {}),
       ...(failureReason ? { failureReason } : {}) };
   }, null))) {
     if (row) append(row);

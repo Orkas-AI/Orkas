@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createProviderErrorCapture } from '../src/providers/provider-error-capture.js';
-import { providerErrorFacts, providerRequestWasRejected } from '../src/shared/provider-error-facts.js';
+import { providerErrorFacts, providerRequestWasRejected, providerRetryAfterMs } from '../src/shared/provider-error-facts.js';
 import { classifyRetryableError } from '../src/shared/errors.js';
 import { wrapErrorForTest } from '../src/providers/pi-provider.js';
 
@@ -29,6 +29,37 @@ it('retains only the numeric recovery delay from a structured SSE rejection', as
 });
 
 describe('SDK error evidence retention', () => {
+  it('binds fragmented keep-count evidence to an initial rejection without output or retry instructions', async () => {
+    const capture = createProviderErrorCapture('openai-completions');
+    const message = 'Trying to keep the first 5000 tokens when the context overflows. However, the model is loaded with context length of only 4096 tokens.';
+    const frame = 'data: ' + JSON.stringify({ error: { message } }) + '\n\n';
+    const read = async (body: string, headers?: Record<string, string>) => {
+      const response = sseResponse(body);
+      for (const [name, value] of Object.entries(headers ?? {})) response.headers.set(name, value);
+      const observed = await capture.wrapFetch(async () => response)('https://fixture.invalid');
+      expect(await observed.text()).toBe(body);
+      return capture.contextRejectionMessage(capture.cause());
+    };
+    expect(await read(': ping\n\n' + frame)).toEqual({ keepTokens: 5000, windowTokens: 4096 });
+    expect(await read(frame, { 'retry-after-ms': '300' })).toBeUndefined();
+    expect(await read(frame, { 'retry-after': '30' })).toBeUndefined();
+    expect(await read('data: broken\n\n' + frame)).toBeUndefined();
+    expect(await read('data: ' + JSON.stringify({ choices: [{}], error: { message } }) + '\n\n')).toBeUndefined();
+    expect(await read(frame.slice(0, -1))).toBeUndefined();
+  });
+
+  it.each(['application/problem+json; charset=utf-8', 'Application/Vnd.gateway+JSON'])(
+    'keeps explicit waits and output barriers from %s rejections', async contentType => {
+      const capture = createProviderErrorCapture();
+      await capture.wrapFetch(async () => new Response(JSON.stringify({
+        error: { code: 'insufficient_quota', retryAfterMs: 3500 }, output: [{ type: 'function_call' }],
+      }), { status: 429, headers: { 'content-type': contentType } }))('https://fixture.invalid');
+      expect(providerErrorFacts(capture.cause(), false)).toMatchObject({
+        status: 429, codes: expect.arrayContaining(['insufficient_quota', 'PROVIDER_OUTPUT_UNCERTAIN']),
+      });
+      expect(providerRetryAfterMs(capture.cause())).toBe(3500);
+    });
+
   it('distinguishes actual upstream rejection from a local payload failure', async () => {
     const capture = createProviderErrorCapture();
     await capture.wrapFetch(async () => new Response('{"error":{"type":"server_error"}}', {
@@ -337,4 +368,36 @@ describe('bounded stream machine facts', () => {
     const original = sseResponse(text);
     expect(await createProviderErrorCapture().wrapFetch(async () => original)('https://fixture.invalid')).toBe(original);
   });
+});
+
+
+it.each(['openai-responses', 'openai-completions'] as const)(
+  'retains the additive managed exhaustion fact through %s SDK flattening', async protocol => {
+    const error = { code: 'upstream_error', orkas_retry_exhausted: true };
+    const capture = createProviderErrorCapture(protocol);
+    const payload = protocol === 'openai-responses'
+      ? { type: 'response.failed', response: { status: 'failed', output: [], error } } : { error };
+    const response = await capture.wrapFetch(async () => sseResponse('data: ' + JSON.stringify(payload) + '\n\n'))('https://fixture.invalid');
+    await response.text();
+    expect(classifyRetryableError(capture.cause())).toBeNull();
+    expect(providerErrorFacts(capture.cause(), false).codes).toContain('PROVIDER_RETRIES_EXHAUSTED');
+    await capture.wrapFetch(async () => new Response(JSON.stringify({ error }), {
+      status: 503, headers: { 'content-type': 'application/json' },
+    }))('https://fixture.invalid');
+    expect(classifyRetryableError(capture.cause())).toBeNull();
+  });
+
+// The UI may name a service window only from numeric, explicit protocol evidence.
+it.each([8192, 31999, 32000, 0, -1, 8.5, '8192', null])('retains an exact service window without changing the response (%s)', async n_ctx => {
+  const capture = createProviderErrorCapture();
+  const body = JSON.stringify({ error: { type: 'exceed_context_size_error', n_ctx, message: 'private fixture' } });
+  const response = await capture.wrapFetch(async () => new Response(body, {
+    status: 400, headers: { 'content-type': 'application/json' },
+  }))('https://fixture.invalid');
+  expect((capture.cause() as any)?.error?.serviceContextWindow).toBe(
+    typeof n_ctx === 'number' && Number.isSafeInteger(n_ctx) && n_ctx > 0 ? n_ctx : undefined);
+  expect(await response.text()).toBe(body);
+  expect(JSON.stringify(capture.cause())).not.toContain('private fixture');
+  await capture.wrapFetch(async () => new Response('{}'))('https://fixture.invalid');
+  expect(capture.cause()).toBeUndefined();
 });

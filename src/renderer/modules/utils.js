@@ -351,7 +351,7 @@ function _renderMarkdownFullInner(md, blockCache) {
   const formatInline = (text) => {
     // Media/link rendering can depend on whole-message deduplication and UI
     // locale. Re-evaluate those lines; ordinary prose/code tokens are pure.
-    if (!nextInline || text.includes('[')) return inlineFormat(text);
+    if (!nextInline || text.includes('[')) return inlineFormat(text, !!blockCache);
     const html = nextInline.get(text) ?? previousInline?.get(text) ?? inlineFormat(text);
     nextInline.set(text, html);
     return html;
@@ -1102,7 +1102,7 @@ function _dbAlert(props, children = []) {
   const titleRaw = props.title ?? props.heading ?? props.label ?? props.name;
   const bodyRaw = props.body ?? props.message ?? props.text ?? props.content ?? props.description;
   const titleText = String(titleRaw == null ? '' : titleRaw);
-  const bodyText = String(bodyRaw == null ? '' : bodyRaw);
+  const bodyText = _dbNormalizeLiteralNewlines(String(bodyRaw == null ? '' : bodyRaw));
   // Fallback: some models put the alert copy in child nodes (e.g. a nested
   // Markdown) instead of a text prop. Render those as the body so the alert
   // body is retained even when a title is supplied. Explicit body text wins.
@@ -1161,12 +1161,42 @@ function _dbCode(props) {
   return `<pre class="db-code"${langAttr}><code>${code}</code></pre>`;
 }
 
+// Models sometimes escape line breaks twice inside the dashboard JSON
+// (`\\n` in the source), so after JSON.parse a text prop holds the two
+// characters `\` `n` instead of a newline and the card shows "\n\n" verbatim
+// (2026-12-13: "…偏正面。\n\n**大范围…" in a Markdown card). Convert them only
+// when the text has no real line break at all AND a literal `\n` sits where a
+// break is obvious: doubled, before a Markdown block marker, or after
+// sentence-ending punctuation. That keeps look-alikes such as `C:\new\notes`
+// or a regex example intact. Inline code spans (1–2 backticks) are left as
+// written; fence runs (3+) are converted so a one-line fence becomes real.
+const _DB_LITERAL_BREAK_HINT_RE = /(?<!\\)\\n(?:\\n|[ \t]*(?:[-*+][ \t]|#{1,6}[ \t]|>|\||\d+[.)][ \t]|\*\*|```))|[。！？；.!?;](?:\\r)?\\n/;
+// A break elsewhere in the card must not turn drive path segments into lines.
+// Stop before an escaped paragraph or a standalone trailing line break.
+const _DB_LITERAL_BREAK_RE = /((?:\b|(?<=\\n))[A-Za-z]:(?:\\(?!r\\n|n(?:\\n|$|[ \t*#>|\x60]|\d+[.)][ \t]))[^\\\s/:*?"<>|。！？；，、]+)+)|(?<!\\)\\r\\n|(?<!\\)\\n/g;
+
+function _dbNormalizeLiteralNewlines(text) {
+  if (!text || text.indexOf('\\n') === -1 || /[\r\n]/.test(text)) return text;
+  if (!_DB_LITERAL_BREAK_HINT_RE.test(text)) return text;
+  const convert = (s) => s.replace(_DB_LITERAL_BREAK_RE, (_, path) => path || '\n');
+  let out = '';
+  let last = 0;
+  const spanRe = /(`+)[\s\S]*?\1(?!`)/g;
+  let m;
+  while ((m = spanRe.exec(text))) {
+    out += convert(text.slice(last, m.index));
+    out += m[1].length >= 3 ? convert(m[0]) : m[0];
+    last = m.index + m[0].length;
+  }
+  return out + convert(text.slice(last));
+}
+
 function _dbMarkdown(props) {
   // Accept `text` (schema name) or `content` (common model guess) — without
   // this alias the model's `{ Markdown: { content: "..." } }` silently
   // collapses to an empty bubble and the section disappears.
   const raw = props.text != null ? props.text : props.content;
-  const text = String(raw == null ? '' : raw);
+  const text = _dbNormalizeLiteralNewlines(String(raw == null ? '' : raw));
   // Recursive call back into renderMarkdownFull keeps the same feature set
   // (tables / lists / inline code / autolinks); strip leading `:::dashboard`
   // re-entry to prevent an infinite-render loop if the model nests one.
@@ -1199,20 +1229,21 @@ function _dbPie(data) {
   const total = items.reduce((a, d) => a + Number(d.value), 0);
   if (!total) return '<div class="db-chart-empty"></div>';
   const cx = 50, cy = 50, r = 45;
+  const point = angle => `${(cx + r * Math.cos(angle)).toFixed(6)},${(cy + r * Math.sin(angle)).toFixed(6)}`;
   let acc = 0;
   const segs = items.map((d, i) => {
     const v = Number(d.value);
     const startAngle = (acc / total) * Math.PI * 2 - Math.PI / 2;
     acc += v;
     const endAngle = (acc / total) * Math.PI * 2 - Math.PI / 2;
-    const large = (v / total) > 0.5 ? 1 : 0;
-    const x1 = cx + r * Math.cos(startAngle), y1 = cy + r * Math.sin(startAngle);
-    const x2 = cx + r * Math.cos(endAngle),   y2 = cy + r * Math.sin(endAngle);
     // A full turn has coincident endpoints; SVG needs two arcs to paint it.
     if (items.length === 1) {
       return `<path d="M${cx},${cy - r} A${r},${r} 0 1 1 ${cx},${cy + r} A${r},${r} 0 1 1 ${cx},${cy - r} Z" class="db-chart-slice" data-idx="0"></path>`;
     }
-    return `<path d="M${cx},${cy} L${x1.toFixed(2)},${y1.toFixed(2)} A${r},${r} 0 ${large} 1 ${x2.toFixed(2)},${y2.toFixed(2)} Z" class="db-chart-slice" data-idx="${i % 6}"></path>`;
+    // Split major arcs so even near-full turns survive endpoint rounding.
+    const arc = angle => `A${r},${r} 0 0 1 ${point(angle)}`;
+    const mid = v > total / 2 ? arc((startAngle + endAngle) / 2) + ' ' : '';
+    return `<path d="M${cx},${cy} L${point(startAngle)} ${mid}${arc(endAngle)} Z" class="db-chart-slice" data-idx="${i % 6}"></path>`;
   }).join('');
   const legend = items.map((d, i) =>
     `<li data-idx="${i % 6}"><span class="db-chart-swatch"></span>${escapeHtml(d.label || '')} <span class="db-chart-val">${escapeHtml(String(d.value))}</span></li>`
@@ -1224,50 +1255,72 @@ function _dbPie(data) {
 }
 
 function _dbXyChart(kind, data) {
-  // data: [{x, y}, ...] — x is label (string), y is numeric.
-  const points = data.map(d => ({ x: String((d && d.x) ?? ''), y: Number((d && d.y) ?? 0) }))
-    .filter(p => Number.isFinite(p.y));
-  if (!points.length) return '<div class="db-chart-empty"></div>';
-  const W = 320, H = 140, padL = 32, padR = 16, padT = 8, padB = 22;
+  // Keep category positions even when a measurement is unavailable.
+  let minY = 0, maxY = 0, hasValues = false;
+  const points = data.map(d => {
+    const raw = d?.y;
+    const y = typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
+    const x = String(d?.x ?? '');
+    if (!Number.isFinite(y)) return { x, y: null };
+    hasValues = true;
+    minY = Math.min(minY, y);
+    maxY = Math.max(maxY, y);
+    return { x, y };
+  });
+  if (minY === maxY) maxY = 1;
+  const span = maxY - minY;
+  const W = 320, H = 140, padR = 16, padT = 12, padB = 22;
+  const ticks = hasValues ? [minY, minY / 2 + maxY / 2, maxY].map(value => {
+    const rounded = Number(value.toPrecision(4));
+    return String(Number.isFinite(rounded) ? rounded : value);
+  }) : [];
+  const padL = Math.max(32, ...ticks.map(label => 8 + label.length * 8));
   const innerW = W - padL - padR, innerH = H - padT - padB;
-  const maxY = Math.max(...points.map(p => p.y), 0);
-  const minY = Math.min(...points.map(p => p.y), 0);
-  const span = (maxY - minY) || 1;
-  // Bars occupy bands, while line/area points span the plot endpoints. Center
-  // each bar inside its band so the first/last bar cannot cover the axis or
-  // extend outside the SVG. Values and the y scale are unchanged.
   const xOf = (i) => padL + (kind === 'bar'
     ? ((i + 0.5) / points.length) * innerW
     : (points.length === 1 ? innerW / 2 : (i / (points.length - 1)) * innerW));
-  const yOf = (y) => padT + innerH - ((y - minY) / span) * innerH;
-  const yTicks = [0, 0.5, 1].map((ratio) => {
-    const y = padT + innerH - ratio * innerH;
-    const val = minY + ratio * span;
-    const label = Math.abs(val) >= 10 ? Math.round(val) : Number(val.toFixed(1));
+  const yOf = (y) => padT + innerH - (Number.isFinite(span)
+    ? (y - minY) / span : (y / 2 - minY / 2) / (maxY / 2 - minY / 2)) * innerH;
+  const yTicks = ticks.map((label, i) => {
+    const y = padT + innerH - i * innerH / 2;
     return `<line x1="${padL}" y1="${y.toFixed(2)}" x2="${W - padR}" y2="${y.toFixed(2)}" class="db-chart-gridline"></line>` +
-      `<text x="${(padL - 6).toFixed(2)}" y="${(y + 3).toFixed(2)}" class="db-chart-ylabel" text-anchor="end">${escapeHtml(String(label))}</text>`;
+      `<text x="${(padL - 6).toFixed(2)}" y="${(y + 3).toFixed(2)}" class="db-chart-ylabel" text-anchor="end">${escapeHtml(label)}</text>`;
   }).join('');
   const axis = `<line x1="${padL}" y1="${padT + innerH}" x2="${W - padR}" y2="${padT + innerH}" class="db-chart-axis"></line>`;
-  let body = '';
-  if (kind === 'bar') {
-    const barW = innerW / points.length * 0.6;
-    body = points.map((p, i) => {
-      const x = xOf(i) - barW / 2;
+  const body = [], marks = [];
+  const barW = innerW / points.length * 0.6;
+  let segment = [];
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    const x = xOf(i);
+    if (p.y === null) {
+      body.push(`<text x="${x.toFixed(2)}" y="${padT + innerH / 2}" class="db-chart-xlabel" text-anchor="middle">—</text>`);
+      continue;
+    }
+    if (kind === 'bar') {
       const y = yOf(Math.max(p.y, 0));
       const h = Math.abs(yOf(p.y) - yOf(0));
-      return `<rect x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${barW.toFixed(2)}" height="${h.toFixed(2)}" rx="3" class="db-chart-bar-rect" data-idx="${i % 6}"></rect>`;
-    }).join('');
-  } else {
-    const path = points.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(i).toFixed(2)},${yOf(p.y).toFixed(2)}`).join(' ');
-    if (kind === 'area') {
-      const area = `M${xOf(0).toFixed(2)},${yOf(minY).toFixed(2)} ` +
-        points.map((p, i) => `L${xOf(i).toFixed(2)},${yOf(p.y).toFixed(2)}`).join(' ') +
-        ` L${xOf(points.length - 1).toFixed(2)},${yOf(minY).toFixed(2)} Z`;
-      body = `<path d="${area}" class="db-chart-area"></path><path d="${path}" class="db-chart-line"></path>`;
-    } else {
-      body = `<path d="${path}" class="db-chart-line"></path>` +
-        points.map((p, i) => `<circle cx="${xOf(i).toFixed(2)}" cy="${yOf(p.y).toFixed(2)}" r="2.5" class="db-chart-dot" data-idx="${i % 6}"></circle>`).join('');
+      body.push(`<rect x="${(x - barW / 2).toFixed(2)}" y="${y.toFixed(2)}" width="${barW.toFixed(2)}" height="${h.toFixed(2)}" rx="3" class="db-chart-bar-rect" data-idx="${i % 6}"></rect>`);
+      continue;
     }
+    // End each contiguous run at a gap. A singleton has no stroke or area.
+    const end = points[i + 1]?.y == null;
+    const xy = `${x.toFixed(2)},${yOf(p.y).toFixed(2)}`;
+    segment.push(xy);
+    if (kind === 'line' || (end && segment.length === 1)) {
+      marks.push(`<circle cx="${x.toFixed(2)}" cy="${yOf(p.y).toFixed(2)}" r="2.5" class="db-chart-dot" data-idx="${i % 6}"></circle>`);
+    }
+    if (!end) continue;
+    if (segment.length > 1) {
+      const path = segment.join(' L');
+      if (kind === 'area') {
+        const start = xOf(i + 1 - segment.length);
+        const base = yOf(minY).toFixed(2);
+        body.push(`<path d="M${start.toFixed(2)},${base} L${path} L${x.toFixed(2)},${base} Z" class="db-chart-area"></path>`);
+      }
+      body.push(`<path d="M${path}" class="db-chart-line"></path>`);
+    }
+    segment = [];
   }
   const labels = points.map((p, i) => {
     if (points.length > 8 && i % Math.ceil(points.length / 6) !== 0 && i !== points.length - 1) return '';
@@ -1275,7 +1328,7 @@ function _dbXyChart(kind, data) {
   }).join('');
   return `<div class="db-chart" data-kind="${kind}">
     <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" class="db-chart-svg">
-      ${yTicks}${axis}${body}${labels}
+      ${yTicks}${axis}${body.join('')}${marks.join('')}${labels}
     </svg>
   </div>`;
 }
@@ -2263,7 +2316,12 @@ function _collectEmbeddedMediaKeys(md) {
   return keys;
 }
 
-function inlineFormat(text) {
+function inlineFormat(text, streaming = false) {
+  // A chunk may end inside the app-local URL. Keep the link label visible
+  // while its destination is incomplete. Code spans are already protected.
+  if (streaming && text.includes('](chat-media://')) {
+    text = text.replace(/!?\[([^[\]\r\n]*)\]\(chat-media:\/\/(?:local|cid)\/[^)\s]*$/, '$1');
+  }
   // Phase 1: media + markdown links + `<url>` / `<email>` autolinks + emphasis.
   const phase1 = text
     // Media: ![alt](src) — dispatch to <video> when src looks like a video
@@ -2273,6 +2331,9 @@ function inlineFormat(text) {
         const src = _normalizeLocalMediaSrc(rawSrc.startsWith('<') ? rawSrc.slice(1, -1) : rawSrc);
         const mediaMeta = _parseOrkasMediaTitle(title);
         if (_isHtmlSrc(src)) return _markdownHtmlEmbedHtml(src, alt, title);
+        // Main resolves task-relative media at send time. During streaming
+        // Chromium would otherwise fetch from the renderer's file directory.
+        if (streaming && !URL.canParse(src)) return escapeHtml(_markdownMediaLabel(src, alt, ''));
         if (mediaMeta ? mediaMeta.kind === 'video' : _isVideoSrc(src)) {
           // `preload=metadata` so listings don't auto-fetch the whole file;
           // controls visible so user can play/seek.
@@ -2287,9 +2348,8 @@ function inlineFormat(text) {
         if (rawUrl.startsWith('<')) rawUrl = rawUrl.slice(1, -1);
         // Media links get the same rewrite as `![](…)`: an agent delivering a
         // finished file writes `[视频成片](<path>)` as often as an embed.
-        const url = _isImageSrc(rawUrl) || _isVideoSrc(rawUrl) || _isAudioSrc(rawUrl)
-          ? _normalizeLocalMediaSrc(rawUrl)
-          : rawUrl;
+        const media = _isImageSrc(rawUrl) || _isVideoSrc(rawUrl) || _isAudioSrc(rawUrl);
+        const url = media ? _normalizeLocalMediaSrc(rawUrl) : rawUrl;
         // …but an agent also writes both: a download link *and* the embed for
         // one file, which rendered that file twice in the same bubble
         // (2026-08-27, ImageStudio: `[下载卡片图](…png?v=…)` on one line and
@@ -2299,9 +2359,8 @@ function inlineFormat(text) {
         // is dropped. Scoped to link-upgraded media only: two explicit embeds of
         // one path still render twice, and a link with no matching embed still
         // upgrades — that case is why the upgrade exists.
-        if (_mdEmbeddedMediaKeys
-          && (_isImageSrc(url) || _isVideoSrc(url) || _isAudioSrc(url))
-          && _mdEmbeddedMediaKeys.has(_mediaDedupKey(url))) return '';
+        if (media && _mdEmbeddedMediaKeys?.has(_mediaDedupKey(url))) return '';
+        if (streaming && media && !URL.canParse(url)) return escapeHtml(txt);
         if (_isImageSrc(url)) return _markdownImageHtml(url, txt, title);
         if (_isVideoSrc(url)) return _markdownVideoHtml(url, txt, title);
         if (_isAudioSrc(url)) return _markdownAudioHtml(url, txt, title);
@@ -2442,6 +2501,16 @@ function formatTime(iso) {
   } catch (e) {
     return String(iso).replace('T', ' ').substring(0, 16);
   }
+}
+
+/** Private memory identifies the local writer type and the saved revision time. */
+function memoryEntryMetaText(item, translate) {
+  if (!item) return '';
+  const tr = translate || t;
+  const who = !item.author ? ''
+    : item.author === 'commander' ? tr('chat.recipient_commander') : tr(`memory.author_${item.author}`);
+  const when = item.updatedAt ? formatTime(new Date(item.updatedAt).toISOString()) : '';
+  return [who, when].filter(Boolean).join(' · ');
 }
 
 // ─── Custom dropdown (AiSelect) ───────────────────────────────────────────
@@ -3047,6 +3116,7 @@ function _aiSelectPick(api, value) {
 if (typeof module !== 'undefined' && typeof module.exports === 'object') {
   module.exports = {
     formatTime,
+    memoryEntryMetaText,
     _BARE_URL_RE,
     _BARE_EMAIL_RE,
     _linkifyBareUrls,

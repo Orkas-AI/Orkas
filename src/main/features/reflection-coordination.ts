@@ -1,5 +1,5 @@
-/** Account-scoped reflection handoff. Foreground work cancels model inference
- * immediately and drains only tool executions that already entered storage.
+/** Only one reflection cycle per account, including outstanding tool writes.
+ * Foreground tasks run independently. The host can still cancel the cycle.
  * The registry is shared by the CJS host and ESM-loaded host adapters. */
 interface ReflectionLease {
   signal: AbortSignal;
@@ -14,11 +14,9 @@ const key = Symbol.for('orkas.reflection-coordination');
 const root = globalThis as typeof globalThis & { [key]?: Map<string, ActiveReflection> };
 const active = root[key] ??= new Map<string, ActiveReflection>();
 
-function yieldedError(): Error {
-  return Object.assign(new Error('Reflection yielded to foreground work'), { code: 'REFLECTION_YIELDED' });
-}
-export function isReflectionYield(reason: unknown): boolean {
-  return (reason as { code?: unknown } | undefined)?.code === 'REFLECTION_YIELDED';
+/** Keep the lease until already-running tools drain, even after a quick re-enable. */
+export function cancelReflection(uid: string): void {
+  active.get(uid)?.controller.abort();
 }
 
 export function beginReflection(uid: string, parent?: AbortSignal): ReflectionLease | null {
@@ -50,12 +48,4 @@ export function beginReflection(uid: string, parent?: AbortSignal): ReflectionLe
       if (active.get(uid) === entry) active.delete(uid);
     },
   };
-}
-
-/** No Promise and no admission delay when no reflection tool is in flight. */
-export function yieldReflectionForTask(uid: string): Promise<void> | undefined {
-  const entry = active.get(uid);
-  if (!entry) return;
-  entry.controller.abort(yieldedError());
-  if (entry.tools.size) return Promise.allSettled([...entry.tools]).then(() => undefined);
 }

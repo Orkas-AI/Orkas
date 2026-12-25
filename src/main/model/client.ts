@@ -27,8 +27,10 @@ import {
 } from './core-agent/client';
 
 export interface StreamEvent {
-  type: 'progress' | 'event' | 'delta' | 'commentary-finalized' | 'final' | 'error' | 'done';
+  type: 'progress' | 'event' | 'delta' | 'draft-discard' | 'commentary-finalized' | 'final' | 'error' | 'done';
   text?: string;
+  /** For draft-discard: expected length of the settled body prefix. */
+  keepChars?: number;
   /** Assistant text presentation channel. Pending drafts are visible before
    * a structured boundary classifies them as commentary or a final answer. */
   phase?: 'commentary' | 'final_answer' | 'pending';
@@ -71,6 +73,11 @@ export interface ChatAttachmentMetadata {
   attachmentTypes: string[];
 }
 
+export type CurrentUserMessage = {
+  text: string;
+  videoQuoteReply?: { id: string; text: string };
+};
+
 export interface ChatOptions {
   userId: string;
   message: string;
@@ -89,6 +96,7 @@ export interface ChatOptions {
   resumeActiveTurn?: boolean;
   /** Explicit retry of a failed conversation task, set by the host. */
   retryLocalCooldown?: boolean;
+  agentModel?: import('../features/auth').AgentModelTurn;
   /** Extra system prompt prepended to core-agent's auto-generated skills block.
    * Use this for conversation-level rules that must stay in context for every
    * turn (kept on the system channel, not duplicated into each user message). */
@@ -258,6 +266,8 @@ export interface ChatOptions {
    * user-confirmed server. Group chat uses the stable id to offer a review
    * shortcut; the callback is not part of installation authorization. */
   onCustomConnectorAdded?: (connectorId: string) => void;
+  /** A created project, for a click-to-open shortcut on the owning reply. */
+  onProjectCreated?: (projectId: string) => void;
   /** A saved automation, so the host can offer the user a route to it. */
   onAutoTaskSaved?: (taskId: string, title: string) => void;
   onTodoTaskSaved?: (taskId: string, projectId: string, content: string) => void;
@@ -296,7 +306,7 @@ export interface ChatOptions {
    *  top-level turn = current behavior. */
   nested?: boolean;
   /** Host-owned approval source, refreshed only after a real user steer is durably applied. */
-  currentUserMessage?: { text: string };
+  currentUserMessage?: CurrentUserMessage;
   /** interrupt-steer (G9). Called at each safe model/tool-loop boundary. The
    * group-chat host may asynchronously hydrate rich queued content before it
    * is atomically folded into this run. */

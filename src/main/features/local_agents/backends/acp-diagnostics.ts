@@ -25,7 +25,7 @@ export class AcpDiagnostics {
 
   sent(method: string): void {
     const stage = ({ initialize: 'initialize', 'session/new': 'session_new',
-      'session/resume': 'session_resume', 'session/set_model': 'model',
+      'session/resume': 'session_resume', 'session/load': 'session_resume', 'session/set_model': 'model',
       'session/prompt': 'prompt' } as Record<string, string>)[method];
     if (stage) { this.stage = stage; this.stageAt = this.now(); }
   }

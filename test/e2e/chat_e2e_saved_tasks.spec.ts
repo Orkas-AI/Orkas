@@ -443,6 +443,20 @@ test('keeps saved automation and todo shortcuts usable live and after restart', 
   await expect(page.locator('#chat-header-task-links')).toBeHidden();
   await page.locator('#chat-history [data-saved-task-key]', { hasText: 'Nightly review' }).click();
   await expectAutomationFocused();
+
+  app.clearModelToolScenario();
+  app.setModelTextReplies(['The nightly review is complete.']);
+  await autoCard().hover();
+  await autoCard().locator('.auto-row-more').click();
+  await page.locator('.auto-row-menu-item[data-action="run-now"]').click();
+  await expect(page.locator('#panel-conversation')).toHaveClass(/\bactive\b/);
+  const executionMessage = page.locator('#chat-history .chat-message.user', { hasText: 'Review changes' });
+  await expect(executionMessage).toHaveCount(1);
+  // The automation was created in this chat, so its run lands here.
+  expect(await page.evaluate<string>('currentCid')).toBe(cid);
+  await expect(page.locator('#chat-history .chat-message.assistant .markdown-body').last())
+    .toContainText('The nightly review is complete.');
+  await expect(page.locator('#chat-history [data-saved-task-key]', { hasText: 'Nightly review' })).toBeVisible();
 });
 
 test('shows conversation source icons and header shortcuts together without crowding navigation', async ({ orkas: app }, testInfo) => {

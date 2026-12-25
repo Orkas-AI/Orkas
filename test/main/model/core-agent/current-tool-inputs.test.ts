@@ -21,15 +21,22 @@ describe('current-only model tool inputs', () => {
     expect(result.content).toContain('unsupported_fields');
   });
 
-  it.each([{ query: 'Cedar export', k: 5 }, { search: { query: 'Cedar export' }, k: 5 }])('rejects the observed top-level history k shape: %j', async selectors => {
+  it.each([
+    { selectors: { query: 'Cedar export', k: 5 }, invalid: ['query', 'k'] },
+    { selectors: { search: { query: 'Cedar export' }, k: 5 }, invalid: ['k'] },
+  ])('reports each unsupported top-level history selector: $selectors', async ({ selectors, invalid }) => {
     const tool = createChatHistoryTool({ userId: 'retired-input-fixture', currentCid: 'fixture', allowedScopes: ['current'] });
     const result = await tool.execute({ action: 'search', scope: 'current', ...selectors }, { state: {} });
     expect(result.isError).toBe(true);
-    expect(JSON.parse(result.content)).toMatchObject({
+    const error = JSON.parse(result.content);
+    expect(error).toMatchObject({
       code: 'unsupported_fields',
-      fields: expect.arrayContaining(['k']),
-      issues: [{ field: 'k', expected_path: 'search.k' }],
+      fields: expect.arrayContaining(invalid),
+      issues: expect.arrayContaining(invalid.map(field => expect.objectContaining({
+        field, expected_path: `search.${field}`,
+      }))),
     });
+    expect(error.issues).toHaveLength(invalid.length);
   });
 
   it('does not clear a plan through an operation absent from the current snapshot contract', async () => {

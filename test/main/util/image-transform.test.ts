@@ -1,9 +1,10 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import {
   flattenTransparentImageToJpeg,
   prepareFeedbackUploadImage,
   toCompressedJpeg,
 } from '../../../src/main/util/image-transform';
+import { closeImageRuntime } from '../../../src/main/util/sharp-runtime';
 
 let sourcePng: Buffer;
 
@@ -19,6 +20,8 @@ beforeAll(async () => {
   });
   sourcePng = await img.getBuffer('image/png');
 });
+
+afterAll(closeImageRuntime);
 
 describe('image-transform › toCompressedJpeg', () => {
   it('downscales long edge to maxDim and emits JPEG', async () => {
@@ -55,12 +58,40 @@ describe('image-transform › toCompressedJpeg', () => {
   });
 
   it('reports source and preview in the displayed orientation of a rotated JPEG', async () => {
-    const { default: sharp } = await import('sharp');
+    const { default: sharp } = await import('../../helpers/fixture-sharp');
     const input = await sharp({ create: { width: 600, height: 400, channels: 3, background: '#324c69' } })
       .jpeg().withMetadata({ orientation: 6 }).toBuffer();
     const result = await toCompressedJpeg(input, { maxDim: 300 });
     expect(result).toMatchObject({ sourceWidth: 400, sourceHeight: 600, width: 200, height: 300 });
     expect(await sharp(result.buf).metadata()).toMatchObject({ width: 200, height: 300 });
+  });
+
+  it('uses displayed dimensions for a rotated WebP that needs downscaling', async () => {
+    const { default: sharp } = await import('../../helpers/fixture-sharp');
+    const input = await sharp({ create: { width: 600, height: 400, channels: 3, background: '#324c69' } })
+      .webp().withMetadata({ orientation: 6 }).toBuffer();
+    const result = await toCompressedJpeg(input, { maxDim: 300 });
+    expect(result).toMatchObject({ sourceWidth: 400, sourceHeight: 600, width: 200, height: 300 });
+    expect(await sharp(result.buf).metadata()).toMatchObject({ format: 'jpeg', width: 200, height: 300 });
+  });
+
+  it.each([false, true])('decodes AVIF pixels with transparency=%s and preserves its input', async transparent => {
+    const { default: sharp } = await import('../../helpers/fixture-sharp');
+    const input = await sharp({ create: { width: 160, height: 80, channels: 4,
+      background: { r: 32, g: 80, b: 160, alpha: transparent ? 0 : 1 } } }).avif({ lossless: true }).toBuffer();
+    const original = Buffer.from(input);
+    const result = await toCompressedJpeg(input, { maxDim: 100, quality: 90 });
+    expect(result).toMatchObject({ sourceWidth: 160, sourceHeight: 80, width: 100, height: 50, mimeType: 'image/jpeg' });
+    const { Jimp } = await import('jimp' as any);
+    const decoded: any = await Jimp.read(result.buf);
+    const pixel = decoded.getPixelColor(20, 20);
+    const expected = transparent ? [255, 255, 255] : [32, 80, 160];
+    [24, 16, 8].forEach((shift, index) => expect(Math.abs(((pixel >>> shift) & 255) - expected[index])).toBeLessThan(15));
+    expect(input.equals(original)).toBe(true);
+  });
+
+  it('rejects a truncated AVIF brand header without producing a preview', async () => {
+    await expect(toCompressedJpeg(Buffer.from('0000001866747970617669660000000061766966', 'hex'))).rejects.toThrow();
   });
 
   it('flattens transparent images onto white before JPEG encoding', async () => {

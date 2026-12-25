@@ -7,7 +7,7 @@ let _composerModelEntries = [];
 let _composerModelEntriesEpoch = 0;
 let _composerModelMenu = null;
 let _composerModelOpening = null;
-let _composerModelBusy = false;
+let _composerModelMutation = null;
 let _composerModelOptionsByProvider = new Map();
 const _composerModelLog = createLogger('composer-model-picker');
 
@@ -145,7 +145,7 @@ function _createComposerModelChip(target, compact) {
   const chip = document.createElement('button');
   chip.type = 'button';
   chip.className = `composer-model-chip${compact ? ' is-compact' : ''}`;
-  chip.dataset.composerModelChip = target;
+  if (target) chip.dataset.composerModelChip = target;
   if (compact) chip.setAttribute('data-action-tooltip', '');
   chip.setAttribute('aria-haspopup', 'menu');
   chip.setAttribute('aria-expanded', 'false');
@@ -176,6 +176,89 @@ function _mountComposerModelChips() {
     container.appendChild(chip);
   }
   _renderComposerModelChips();
+}
+
+// The details picker shares the composer menu but has its own selection
+// and lifecycle. A late read/write never targets another agent's button.
+function _mountAgentModelChip(slot, agentId) {
+  if (!slot) return;
+  const current = slot.firstElementChild;
+  if (agentId && current?.dataset.modelAgentId === agentId) {
+    void _refreshAgentModelChip(current);
+    return;
+  }
+  if (current && (_composerModelMenu || _composerModelOpening)?.anchor === current) _closeComposerModelMenu();
+  slot.replaceChildren();
+  if (!agentId) return;
+  const chip = _createComposerModelChip(null, false);
+  chip.dataset.modelAgentId = agentId;
+  slot.appendChild(chip);
+  void _refreshAgentModelChip(chip);
+}
+
+function _renderAgentModelChip(chip, selection) {
+  chip._agentSelection = selection;
+  const title = document.createElement('span');
+  title.className = 'model-title';
+  title.textContent = selection?.modelName || t('agents.cli_default');
+  const level = document.createElement('span');
+  level.className = 'thinking-level';
+  level.textContent = _modelLabelWithThinking('', selection?.thinkingLevel);
+  chip.querySelector('.composer-model-chip-name').replaceChildren(title, level);
+  chip.title = title.textContent + level.textContent;
+  chip.setAttribute('aria-label', t('agents.execution_model') + ' ' + chip.title);
+}
+
+async function _refreshAgentModelChip(chip = document.querySelector('[data-model-agent-id]')) {
+  if (!chip || chip.disabled) return;
+  const revision = chip._modelRevision = (chip._modelRevision || 0) + 1;
+  try {
+    const res = await window.orkas.invoke('auth.getAgentModel', { agentId: chip.dataset.modelAgentId });
+    if (!res?.ok) throw new Error('agent model read failed');
+    if (!chip.isConnected || revision !== chip._modelRevision) return;
+    // The open menu captured the old selection. A preference sync can replace it.
+    const previous = chip._agentSelection;
+    if (_composerModelMenu?.anchor === chip &&
+        (previous?.entryId !== res.selection?.entryId || previous?.model !== res.selection?.model ||
+         previous?.thinkingLevel !== res.selection?.thinkingLevel)) {
+      _closeComposerModelMenu();
+    }
+    _renderAgentModelChip(chip, res.selection);
+  } catch (_) {
+    if (revision === chip._modelRevision && chip._agentSelection === undefined) {
+      chip.querySelector('.composer-model-chip-name').textContent = t('new_chat.model_picker.unavailable');
+    }
+  }
+}
+
+async function _saveAgentModel(chip, entry, { model = entry.model, thinkingLevel, keepOpen = false } = {}) {
+  if (!chip.isConnected || chip.disabled) return;
+  const menu = _composerModelMenu;
+  if (!keepOpen) _closeComposerModelMenu();
+  chip.disabled = true;
+  chip._modelRevision++;
+  try {
+    // Omitting a level keeps the provider preference. Only an explicit
+    // Default click in the thinking bar clears it.
+    const selection = entry.entryId ? { entryId: entry.entryId, model, thinkingLevel } : null;
+    const result = await window.orkas.invoke('auth.setAgentModel', { agentId: chip.dataset.modelAgentId, selection });
+    if (!result?.ok) throw new Error('agent model save failed');
+    if (chip.isConnected) _renderAgentModelChip(chip, result.selection);
+    if (keepOpen && menu && menu === _composerModelMenu) {
+      Object.assign(entry, result.selection);
+      for (const row of menu.element.querySelectorAll('.composer-model-menu-item')) {
+        _setComposerModelItemActive(row, row.dataset.entryId === entry.entryId);
+      }
+    }
+    return { ok: true, level: result.selection?.thinkingLevel };
+  } catch (_) {
+    if (thinkingLevel === undefined) uiToast(t('new_chat.model_picker.switch_failed'), { variant: 'error' });
+    return { ok: false };
+  } finally {
+    chip.disabled = false;
+    if (!chip.isConnected) void _refreshAgentModelChip();
+    else if (!keepOpen) chip.focus({ preventScroll: true });
+  }
 }
 
 function _renderComposerModelChips() {
@@ -221,7 +304,7 @@ function _composerModelVersionOptions(entry) {
   return options;
 }
 
-async function _refreshComposerModelOptions(entries) {
+async function _refreshComposerModelOptions(entries, publish = true) {
   const providers = Array.from(new Set((Array.isArray(entries) ? entries : [])
     .filter((entry) => (
       entry
@@ -240,7 +323,9 @@ async function _refreshComposerModelOptions(entries) {
       return [provider, []];
     }
   }));
-  _composerModelOptionsByProvider = new Map(results);
+  const options = new Map(results);
+  if (publish) _composerModelOptionsByProvider = options;
+  return options;
 }
 
 function _closeComposerModelMenu() {
@@ -388,7 +473,14 @@ function _openComposerModelVersionMenu(owner, versionMenu, { focusFirst = false 
 }
 
 async function _selectComposerModel(entry) {
-  if (_composerModelBusy || !entry || !entry.entryId || entry.selectable === false) return;
+  if (!entry || !entry.entryId || entry.selectable === false) return;
+  if (_composerModelMutation) {
+    // Resolve the last row clicked during a save against the updated model list.
+    if (_composerModelMutation.kind === 'version') {
+      _composerModelMutation.entryId = entry.entryId;
+    }
+    return;
+  }
   const requestedModel = String(entry.model || '').trim();
   const activeEntry = _composerModelEntries.find((candidate) => (
     candidate && candidate.selectable !== false
@@ -398,7 +490,7 @@ async function _selectComposerModel(entry) {
     && activeEntry.entryId === entry.entryId
     && (!requestedModel || requestedModel === String(activeEntry.model || '').trim())
   ) return;
-  _composerModelBusy = true;
+  _composerModelMutation = { kind: 'selection' };
   const previousEntries = _composerModelEntries.slice();
   try {
     const res = await window.orkas.invoke('auth.selectEntry', {
@@ -423,7 +515,7 @@ async function _selectComposerModel(entry) {
       uiToast(t('new_chat.model_picker.switch_failed'), { variant: 'error' });
     }
   } finally {
-    _composerModelBusy = false;
+    _composerModelMutation = null;
   }
 }
 
@@ -443,11 +535,23 @@ function _setComposerModelVersionItemCurrent(item, current) {
   }
 }
 
+function _renderComposerModelVersion(item, versionList, requestedModel, modelName) {
+  item?.querySelector('.composer-model-menu-current-model')?.replaceChildren(modelName);
+  versionList?.querySelectorAll('.composer-model-menu-version-item').forEach((versionItem) => {
+    _setComposerModelVersionItemCurrent(
+      versionItem,
+      versionItem.dataset.model === requestedModel,
+    );
+  });
+  versionList?._refreshThinking?.();
+}
+
 async function _updateComposerModelVersion(entry, _target, version, item, versionList) {
-  if (_composerModelBusy || !entry || !entry.entryId || entry.selectable === false || !version) return;
+  if (_composerModelMutation || !entry || !entry.entryId || entry.selectable === false || !version) return;
   const requestedModel = String(version.id || '').trim();
   if (!requestedModel || requestedModel === String(entry.model || '').trim()) return;
-  _composerModelBusy = true;
+  const save = { kind: 'version', entryId: null };
+  _composerModelMutation = save;
   try {
     const res = await window.orkas.invoke('auth.updateEntryModel', {
       entryId: entry.entryId,
@@ -480,9 +584,19 @@ async function _updateComposerModelVersion(entry, _target, version, item, versio
     if (typeof uiToast === 'function') {
       uiToast(t('new_chat.model_picker.switch_failed'), { variant: 'error' });
     }
+    return;
   } finally {
-    _composerModelBusy = false;
+    _composerModelMutation = null;
   }
+  if (!save.entryId) return;
+  const selected = _composerModelEntries.find(candidate => candidate.entryId === save.entryId);
+  if (!selected || selected.selectable === false) {
+    if (typeof uiToast === 'function') {
+      uiToast(t('new_chat.model_picker.switch_failed'), { variant: 'error' });
+    }
+    return;
+  }
+  await _selectComposerModel(selected);
 }
 
 function _openComposerModelSettings() {
@@ -509,6 +623,8 @@ function _composerModelOfficialDescription(entry) {
     key = 'new_chat.model_picker.official_standard_description';
   } else if (entry.model === 'orkas-llm-1.5-pro') {
     key = 'new_chat.model_picker.official_pro_description';
+  } else if (entry.model === 'orkas-llm-1.5-max') {
+    key = 'new_chat.model_picker.official_max_description';
   }
   if (!key) return '';
   const taskDescription = t(key);
@@ -521,10 +637,26 @@ function _composerModelOfficialDescription(entry) {
     : taskDescription;
 }
 
+function _setComposerModelItemActive(item, isActive) {
+  const select = item.querySelector('.composer-model-menu-select');
+  item.classList.toggle('is-active', isActive);
+  select.setAttribute('aria-checked', String(isActive));
+  const existing = select.querySelector('.composer-model-menu-check');
+  if (!isActive) existing?.remove();
+  else if (!existing) {
+    const check = document.createElement('span');
+    check.className = 'composer-model-menu-check';
+    check.innerHTML = typeof window.uiIconHtml === 'function'
+      ? window.uiIconHtml('check', 'ui-icon')
+      : '✓';
+    select.appendChild(check);
+  }
+}
+
 function _buildComposerModelMenuItem(entry, activeEntryId, anchor) {
-  const isActive = entry.entryId === activeEntryId;
+  const forAgent = !!anchor.dataset.modelAgentId;
   const item = document.createElement('div');
-  item.className = `composer-model-menu-item${isActive ? ' is-active' : ''}`;
+  item.className = 'composer-model-menu-item';
   item.dataset.entryId = entry.entryId;
   const disabled = entry.selectable === false;
   if (disabled) item.classList.add('is-disabled');
@@ -533,7 +665,6 @@ function _buildComposerModelMenuItem(entry, activeEntryId, anchor) {
   select.type = 'button';
   select.className = 'composer-model-menu-select';
   select.setAttribute('role', 'menuitemradio');
-  select.setAttribute('aria-checked', isActive ? 'true' : 'false');
   select.disabled = disabled;
   select.setAttribute('aria-disabled', disabled ? 'true' : 'false');
 
@@ -562,7 +693,7 @@ function _buildComposerModelMenuItem(entry, activeEntryId, anchor) {
   const account = official
     ? _composerModelOfficialIncludedBody(entry)
     : String((entry && entry.profileLabel) || '').trim();
-  const currentModelName = official ? '' : _composerModelEntryLabel(entry);
+  const currentModelName = official || !entry.entryId ? '' : _composerModelEntryLabel(entry);
   if (officialDescription) {
     const description = document.createElement('span');
     description.className = 'composer-model-menu-description';
@@ -607,23 +738,17 @@ function _buildComposerModelMenuItem(entry, activeEntryId, anchor) {
   }
   select.appendChild(copy);
 
-  if (isActive) {
-    const check = document.createElement('span');
-    check.className = 'composer-model-menu-check';
-    check.innerHTML = typeof window.uiIconHtml === 'function'
-      ? window.uiIconHtml('check', 'ui-icon')
-      : '✓';
-    select.appendChild(check);
-  }
   select.addEventListener('click', async () => {
     if (disabled) return;
+    if (forAgent) return _saveAgentModel(anchor, entry);
     _closeComposerModelMenu();
     await _selectComposerModel(entry);
     anchor.focus();
   });
   item.appendChild(select);
+  _setComposerModelItemActive(item, entry.entryId === activeEntryId);
 
-  const canChooseThinking = !official && ['new-chat', 'conversation', 'project'].includes(anchor.dataset.composerModelChip);
+  const canChooseThinking = !!entry.entryId && !official && (forAgent || ['new-chat', 'conversation', 'project'].includes(anchor.dataset.composerModelChip));
   const versions = !official && entry.modelEditable !== false
     ? _composerModelVersionOptions(entry)
     : canChooseThinking ? [{ id: entry.model, name: _composerModelEntryLabel(entry) }] : [];
@@ -653,10 +778,15 @@ function _buildComposerModelMenuItem(entry, activeEntryId, anchor) {
       versionList._thinkingWidth = 248;
       const thinking = _createModelThinkingBar({
         read: async () => {
-          const result = await window.orkas.invoke('auth.getEntryThinking', { entryId: entry.entryId });
+          const result = await window.orkas.invoke('auth.getEntryThinking', {
+            entryId: entry.entryId,
+            ...(forAgent ? { agentModel: { agentId: anchor.dataset.modelAgentId, model: entry.model } } : {}),
+          });
           return result?.model === entry.model ? result : null;
         },
-        save: (model, level) => _saveModelThinking(entry.entryId, model, level),
+        save: (model, level) => forAgent
+          ? _saveAgentModel(anchor, entry, { model, thinkingLevel: level, keepOpen: true })
+          : _saveModelThinking(entry.entryId, model, level),
         onLayout: width => {
           versionList._thinkingWidth = width;
           if (_composerModelMenu?.versionMenu === versionList) _positionComposerModelVersionMenu(versionList, item);
@@ -681,6 +811,13 @@ function _buildComposerModelMenuItem(entry, activeEntryId, anchor) {
       _setComposerModelVersionItemCurrent(versionItem, current);
       versionItem.addEventListener('click', async (event) => {
         event.stopPropagation();
+        if (forAgent) {
+          const result = await _saveAgentModel(anchor, entry, { model: version.id, keepOpen: true });
+          if (result?.ok && item.isConnected) {
+            _renderComposerModelVersion(item, versionList, entry.model, _composerModelEntryLabel(entry));
+          }
+          return;
+        }
         await _updateComposerModelVersion(
           entry,
           anchor.dataset.composerModelChip,
@@ -753,7 +890,8 @@ async function _toggleComposerModelMenu(anchor) {
 
   const opening = { anchor };
   _composerModelOpening = opening;
-  await _refreshComposerModelEntries();
+  const forAgent = !!anchor.dataset.modelAgentId;
+  await Promise.all([_refreshComposerModelEntries(), forAgent && _refreshAgentModelChip(anchor)]);
   if (_composerModelOpening !== opening) return;
   await _refreshComposerModelOptions(_composerModelEntries);
   if (_composerModelOpening !== opening) return;
@@ -765,9 +903,19 @@ async function _toggleComposerModelMenu(anchor) {
   menu.setAttribute('role', 'menu');
   menu.setAttribute('aria-label', t('new_chat.model_picker.aria_label'));
 
+  const selection = anchor._agentSelection;
+  const activeEntryId = forAgent ? selection?.entryId || ''
+    : _composerModelEntries.find((entry) => entry.selectable !== false)?.entryId || '';
+  if (forAgent) {
+    menu.appendChild(_buildComposerModelMenuItem({
+      entryId: '', modelEditable: false, modelName: t('agents.cli_default'),
+    }, activeEntryId, anchor));
+  }
   if (_composerModelEntries.length) {
-    const activeEntryId = _composerModelEntries[0]?.entryId || '';
-    _composerModelMenuGroups(_composerModelEntries).forEach((group) => {
+    const entries = forAgent ? _composerModelEntries.map(entry => ({
+      ...entry, ...(entry.entryId === activeEntryId ? selection : {}),
+    })) : _composerModelEntries;
+    _composerModelMenuGroups(entries).forEach((group) => {
       menu.appendChild(_buildComposerModelMenuGroup(group, activeEntryId, anchor));
     });
   } else {
@@ -861,10 +1009,20 @@ document.addEventListener('DOMContentLoaded', () => {
     _renderComposerModelChips();
   });
   window.addEventListener('orkas:model-entries-changed', (event) => {
-    const entries = event && event.detail && event.detail.entries;
-    if (Array.isArray(entries)) {
+    const entries = event?.detail?.entries;
+    const next = Array.isArray(entries)
+      ? entries.filter(entry => entry && entry.profileType !== 'managed')
+      : null;
+    // The local model guard republishes the current list on refresh. Keep an
+    // open picker attached when its backing entries are still identical.
+    const anchor = (_composerModelMenu || _composerModelOpening)?.anchor;
+    if (anchor?.dataset.modelAgentId && (!next || JSON.stringify(next) !== JSON.stringify(_composerModelEntries))) {
+      _closeComposerModelMenu();
+    }
+    void _refreshAgentModelChip();
+    if (next) {
       _composerModelEntriesEpoch += 1;
-      _composerModelEntries = entries.filter((entry) => entry && entry.profileType !== 'managed');
+      _composerModelEntries = next;
       _renderComposerModelChips();
     } else {
       _refreshComposerModelEntries().catch(() => {});
@@ -872,15 +1030,32 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   try {
     if (window.orkas && typeof window.orkas.onPushEvent === 'function') {
-      window.orkas.onPushEvent('client-config:changed', (payload) => {
+      window.orkas.onPushEvent('client-config:changed', async (payload) => {
         const keys = Array.isArray(payload && payload.keys) ? payload.keys : [];
         if (!keys.includes('model_catalog')) return;
-        _closeComposerModelMenu();
-        _refreshComposerModelEntries().catch(() => {});
+        const active = _composerModelMenu || _composerModelOpening;
+        void _refreshAgentModelChip();
+        if (!active?.anchor.dataset.modelAgentId) {
+          _closeComposerModelMenu();
+          _refreshComposerModelEntries().catch(() => {});
+          return;
+        }
+        // A background catalog update can arrive while the user is choosing a
+        // thinking level. Invalidate that menu only if its choices changed.
+        const previous = JSON.stringify(_composerModelEntries);
+        const entries = await _refreshComposerModelEntries();
+        if (active !== (_composerModelMenu || _composerModelOpening)) return;
+        const options = await _refreshComposerModelOptions(entries, false);
+        if (active !== (_composerModelMenu || _composerModelOpening)) return;
+        if (previous !== JSON.stringify(entries)
+            || JSON.stringify([...options]) !== JSON.stringify([..._composerModelOptionsByProvider])) {
+          _closeComposerModelMenu();
+        }
       });
     }
   } catch (_) {}
   window.addEventListener('i18n-change', () => {
+    void _refreshAgentModelChip();
     _renderComposerModelChips();
     _closeComposerModelMenu();
   });

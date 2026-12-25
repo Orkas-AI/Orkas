@@ -4,12 +4,14 @@ import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ProxyAgent, fetch } from 'undici';
-import { availableReplaySites, selectionNeedsSiteReplay, startSiteReplay } from '../../scripts/model-eval-site-replay.mjs';
+import { availableReplaySites, markSiteReplayCase, selectionNeedsSiteReplay, siteReplayCaseRecords, startSiteReplay } from '../../scripts/model-eval-site-replay.mjs';
 import { bundledRuntimeEnv, bundledRuntimePathEntries } from '../../src/main/util/bundled-runtime';
 import { buildSandboxEnv } from '../../src/core-agent/src/sandbox/executor';
+import { recordedReplayPythonEnv } from '../helpers/replay-python';
 
 const hasOpenssl = (() => {
   try { execFileSync('openssl', ['version'], { stdio: 'ignore' }); return true; } catch { return false; }
@@ -40,6 +42,37 @@ describe('site replay selection', () => {
     }
   });
 
+  it('binds served records to the latest start of a case, up to the next case', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-replay-marker-'));
+    try {
+      const log = path.join(dir, 'served.jsonl');
+      const served = (record: object) => fs.appendFileSync(log, `${JSON.stringify(record)}\n`);
+      served({ origin: 'https://linear.app', path: '/', mode: 'replay', status: 200 });
+      markSiteReplayCase(log, 'seo-site-linear');
+      served({ origin: 'https://linear.app', path: '/', mode: 'replay', status: 200, attempt: 1 });
+      markSiteReplayCase(log, 'research-resume-durable-ledger');
+      served({ origin: 'https://linear.app', path: '/robots.txt', mode: 'replay', status: 200 });
+      // The automatic retry of the failed case starts again in the same log.
+      markSiteReplayCase(log, 'seo-site-linear');
+      served({ origin: 'https://linear.app', path: '/pricing', mode: 'live', status: 200 });
+      fs.appendFileSync(log, 'not json\n');
+      markSiteReplayCase(log, 'seo-site-apple');
+      const text = fs.readFileSync(log, 'utf8');
+      expect(siteReplayCaseRecords(text, 'seo-site-linear')).toEqual([
+        expect.objectContaining({ path: '/pricing', mode: 'live' }),
+      ]);
+      expect(siteReplayCaseRecords(text, 'research-resume-durable-ledger')).toEqual([
+        expect.objectContaining({ path: '/robots.txt' }),
+      ]);
+      expect(siteReplayCaseRecords(text, 'seo-site-apple')).toEqual([]);
+      expect(siteReplayCaseRecords(text, 'seo-site-feishu-cn')).toBeNull();
+      // Without a replay log there is nothing to mark.
+      expect(() => markSiteReplayCase(undefined, 'seo-site-linear')).not.toThrow();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('does not start catalog site replay for a single custom product-runtime task', () => {
     expect(selectionNeedsSiteReplay(['--product-runtime-spec', '/tmp/local-file-task.json'])).toBe(false);
     expect(selectionNeedsSiteReplay(['--product-runtime-spec=/tmp/local-file-task.json'])).toBe(false);
@@ -56,9 +89,14 @@ describe.runIf(hasOpenssl && process.platform !== 'win32')('site replay proxy', 
   let tlsPort = 0;
   let tlsCa = Buffer.alloc(0);
   let replay: Awaited<ReturnType<typeof startSiteReplay>>;
+  const liveRequests: string[] = [];
 
   beforeAll(async () => {
-    liveServer = http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end(`live ${req.url}`); });
+    liveServer = http.createServer((req, res) => {
+      liveRequests.push(`${req.method} ${req.url}`);
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(`live ${req.url}`);
+    });
     await new Promise<void>(resolve => liveServer.listen(0, '127.0.0.1', resolve));
     liveOrigin = `http://127.0.0.1:${(liveServer.address() as { port: number }).port}`;
     // A local HTTPS origin the snapshot does not hold, reached by tunnel.
@@ -124,6 +162,103 @@ describe.runIf(hasOpenssl && process.platform !== 'win32')('site replay proxy', 
       expect.objectContaining({ origin: liveOrigin, path: '/not-recorded', mode: 'live', status: 200 }),
       expect.objectContaining({ origin: 'https://demo.replay-test.example', path: '/', mode: 'replay', status: 301 }),
     ]));
+  });
+
+  it('logs which client each recorded path was served to', async () => {
+    const crawler = 'OrkasSEOBot/1.0 (+https://orkas.ai; SEO/GEO diagnostics)';
+    const dispatcher = new ProxyAgent(replay.proxyUrl);
+    await (await fetch(`${liveOrigin}/recorded`, { dispatcher, headers: { 'user-agent': crawler } })).text();
+    await (await fetch(`${liveOrigin}/fetched-by-tool`, { dispatcher, headers: { 'user-agent': 'OrkasWebFetch/1.0' } })).text();
+    await dispatcher.close();
+    const served = fs.readFileSync(replay.servedLog, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    expect(served).toEqual(expect.arrayContaining([
+      expect.objectContaining({ origin: liveOrigin, path: '/recorded', mode: 'replay', userAgent: crawler }),
+      expect.objectContaining({ origin: liveOrigin, path: '/fetched-by-tool', mode: 'live', userAgent: 'OrkasWebFetch/1.0' }),
+    ]));
+  });
+
+  it('refuses requests other than GET and HEAD on recorded origins instead of answering them as a GET', async () => {
+    const ca = fs.readFileSync(replay.env.NODE_EXTRA_CA_CERTS);
+    const plain = new ProxyAgent(replay.proxyUrl);
+    const secure = new ProxyAgent({ uri: replay.proxyUrl, requestTls: { ca } });
+    // A recorded path, an unrecorded path (formerly fetched live without its
+    // body) and a recorded HTTPS origin.
+    for (const [url, dispatcher, method] of [
+      [`${liveOrigin}/recorded`, plain, 'POST'],
+      [`${liveOrigin}/submit`, plain, 'POST'],
+      ['https://demo.replay-test.example/home', secure, 'PUT'],
+    ] as const) {
+      const res = await fetch(url, { dispatcher, method, body: 'name=Ada', headers: { 'content-type': 'application/x-www-form-urlencoded' } });
+      expect(res.status, url).toBe(405);
+      expect(res.headers.get('allow')).toBe('GET, HEAD');
+      expect(await res.text()).toBe('');
+    }
+    // Reads keep their behavior.
+    const head = await fetch(`${liveOrigin}/recorded`, { dispatcher: plain, method: 'HEAD' });
+    expect(head.status).toBe(200);
+    await plain.close();
+    await secure.close();
+    expect(liveRequests.filter(request => !request.startsWith('GET '))).toEqual([]);
+    const served = fs.readFileSync(replay.servedLog, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    expect(served).toEqual(expect.arrayContaining([
+      expect.objectContaining({ origin: liveOrigin, path: '/recorded', mode: 'refused', method: 'POST' }),
+      expect.objectContaining({ origin: liveOrigin, path: '/submit', mode: 'refused', method: 'POST' }),
+      expect.objectContaining({ origin: 'https://demo.replay-test.example', path: '/home', mode: 'refused', method: 'PUT' }),
+      expect.objectContaining({ origin: liveOrigin, path: '/recorded', mode: 'replay', status: 200 }),
+    ]));
+  });
+
+  // 2026-12-13 requester decision D: seo-crawl's link check sends HEAD
+  // requests. The snapshot cannot answer an unrecorded one, and a live
+  // answer would put live traffic into the evaluation, so the replay
+  // declines it as an intermediary (RFC 9209 Proxy-Status), which the check
+  // reports as not checked rather than broken.
+  it('declines an unrecorded HEAD instead of fetching it live, and still answers a recorded one', async () => {
+    const ca = fs.readFileSync(replay.env.NODE_EXTRA_CA_CERTS);
+    const plain = new ProxyAgent(replay.proxyUrl);
+    const secure = new ProxyAgent({ uri: replay.proxyUrl, requestTls: { ca } });
+    const before = liveRequests.length;
+    for (const [url, dispatcher] of [
+      [`${liveOrigin}/head-not-recorded`, plain],
+      ['https://demo.replay-test.example/missing', secure],
+    ] as const) {
+      const res = await fetch(url, { dispatcher, method: 'HEAD' });
+      expect(res.status, url).toBe(403);
+      expect(res.headers.get('proxy-status'), url).toMatch(/;\s*error=http_request_denied\b/);
+    }
+    const recorded = await fetch('https://demo.replay-test.example/home', { dispatcher: secure, method: 'HEAD' });
+    expect(recorded.status).toBe(200);
+    await plain.close();
+    await secure.close();
+    expect(liveRequests.slice(before)).toEqual([]);
+    const served = fs.readFileSync(replay.servedLog, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    expect(served).toEqual(expect.arrayContaining([
+      expect.objectContaining({ origin: liveOrigin, path: '/head-not-recorded', mode: 'unrecorded', method: 'HEAD' }),
+      expect.objectContaining({ origin: 'https://demo.replay-test.example', path: '/missing', mode: 'unrecorded', method: 'HEAD' }),
+      expect.objectContaining({ origin: 'https://demo.replay-test.example', path: '/home', mode: 'replay', status: 200, method: 'HEAD' }),
+    ]));
+  });
+
+  it('lets seo-crawl check recorded links from the snapshot and report an unrecorded one as not checked', async () => {
+    const wrapper = replay.env.ORKAS_BUNDLED_PYTHON;
+    if (!wrapper) return;
+    const before = liveRequests.length;
+    const script = path.join(PC_ROOT, 'resources', 'builtin', 'marketplace', 'agents', 'e064dca9e1bd', 'skills', 'seo-crawl', 'scripts', 'crawl.py');
+    // The replay answers from this process: the child must not block it.
+    const { stdout } = await promisify(execFile)(wrapper, [script,
+      '--check-link', 'https://demo.replay-test.example/',
+      '--check-link', 'https://demo.replay-test.example/home',
+      '--check-link', 'https://demo.replay-test.example/not-in-snapshot',
+    ], { encoding: 'utf8', env: recordedReplayPythonEnv(replay.origins) });
+    const out = JSON.parse(stdout);
+    expect(out.links.map((link: { url: string; result: string; status: number | null }) => [link.url, link.result, link.status]),
+      JSON.stringify(out.links)).toEqual([
+      ['https://demo.replay-test.example/', 'ok', 200],
+      ['https://demo.replay-test.example/home', 'ok', 200],
+      ['https://demo.replay-test.example/not-in-snapshot', 'not_checked', null],
+    ]);
+    expect(out.requests).toBe(4);
+    expect(liveRequests.slice(before)).toEqual([]);
   });
 
   it('tunnels an HTTPS host the snapshot does not hold', async () => {

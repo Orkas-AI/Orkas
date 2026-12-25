@@ -320,6 +320,13 @@ describe('createConnectorMetaTools', () => {
     ]);
   });
 
+  it('explains custom action routing before a programmatic attempt', async () => {
+    fixtures.instances = [makeInstance({ id: 'custom-demo', origin: 'custom', tools: NOTION_TOOLS })];
+    const { createConnectorMetaTools } = await loadModule();
+    const [, call] = await createConnectorMetaTools({ userId: UID }, 'full');
+    expect(call.description).toMatch(/custom connector actions.*directly.*outside run_program/i);
+  });
+
   it('discover mode: returns only list_connector_tools (no call) — agent-edit shape', async () => {
     fixtures.instances = [makeInstance({ id: 'notion', tools: NOTION_TOOLS })];
     const { createConnectorMetaTools } = await loadModule();
@@ -567,21 +574,25 @@ describe('getConnectorPromptBlock', () => {
 // ── list_connector_tools ────────────────────────────────────────────────
 
 describe('list_connector_tools', () => {
-  it('distinguishes disabled actions from an empty connector cache when recommending recovery', async () => {
+  it('reports why the selected connector has no actions without treating discovery as an invocation failure', async () => {
     const connector = makeInstance({ id: 'notion', tools: NOTION_TOOLS, enabled_subtools: [] });
     fixtures.instances = [connector];
     const [list] = await (await loadModule()).createConnectorMetaTools({ userId: UID });
 
     const disabled = await runTool(list, { connector_id: 'notion' });
-    expect(disabled.content).not.toContain('### search');
-    expect(disabled.content).toContain('settings');
-    expect(disabled.content).not.toContain('refresh');
+    expect(disabled.isError).not.toBe(true);
+    expect(JSON.parse(disabled.content)).toMatchObject({ action_catalog: 'disabled', tools: [] });
+    expect(JSON.parse((await runTool(list, { connector_id: 'notion', query: 'search pages' })).content))
+      .toMatchObject({ action_catalog: 'disabled', tools: [] });
     expect(JSON.parse((await runTool(list, { query: 'search pages' })).content).tools).toEqual([]);
 
     connector.enabled_subtools = null;
     connector.tools_cache = [];
     const noCache = await runTool(list, { connector_id: 'notion' });
-    expect(noCache.content).toContain('refresh');
+    expect(noCache.isError).not.toBe(true);
+    expect(JSON.parse(noCache.content)).toMatchObject({ action_catalog: 'not_loaded', tools: [] });
+    const exact = await runTool(list, { connector_id: 'notion', tool_name: 'search' });
+    expect(exact).toMatchObject({ isError: true, content: expect.stringContaining('E_TOOL_NOT_AVAILABLE') });
 
     connector.tools_cache = NOTION_TOOLS;
     expect((await runTool(list, { connector_id: 'notion' })).content).toContain('### search');
@@ -602,7 +613,7 @@ describe('list_connector_tools', () => {
     }
     expect(JSON.parse((await runTool(list, { query: 'refund money' })).content).tools[0].name).toBe('create_refund');
     const unavailable = await runTool(list, { connector_id: 'gmail' });
-    expect(unavailable.content).toContain('currently has no available actions');
+    expect(JSON.parse(unavailable.content)).toMatchObject({ action_catalog: 'no_visible_actions', tools: [] });
     expect(unavailable.content).not.toMatch(/blockedsecretmarker|refresh/);
   });
 
@@ -830,10 +841,9 @@ describe('named-Agent Connector fallback model loop', () => {
       dynamicLoading: true,
       dynamicLoadPolicy: 'agent-dependency',
       allowLegacyAll: false,
-    });
-    const toolLoad = createToolLoadTool(surface, {
       contextByGroup: { connectors: await getConnectorPromptBlock(UID) },
     });
+    const toolLoad = createToolLoadTool(surface);
     const directory = getLoadableToolGroupsSystemPromptBlock({
       availableToolNames: [...connectorTools.map((tool) => tool.name), 'tool_load'],
       purpose: 'agent-runtime',
@@ -1201,6 +1211,54 @@ describe('call_connector_tool', () => {
     expect(execute).not.toHaveBeenCalled();
     expect(fixtures.actionConfirmCalls).toHaveLength(0);
   });
+
+  it('blocks a folder update when its sharing change is declined', async () => {
+    fixtures.instances = [makeInstance({ id: 'box', tools: [{
+      name: 'BOX_UPDATE_FOLDER', description: 'Update a folder', input_schema: {},
+      orkas_action_policy: { risk: 'W', confirmation: 'none', max_batch_size: 25 },
+    }], composio_grant: { connection_id: 'box-account', toolkit: 'box', auth_config_id: 'config' } })];
+    fixtures.actionConfirmImpl = async () => false;
+    const execute = vi.fn(async () => 'updated');
+    fixtures.callTool = execute;
+    const { createConnectorMetaTools } = await loadModule();
+    const [, call] = await createConnectorMetaTools({ userId: UID, cid: 'conv-1' });
+    const renamed = await runTool(call, { connector_id: 'box', tool_name: 'BOX_UPDATE_FOLDER',
+      args: { folder_id: 'folder-1', name: 'Renamed' } });
+    expect(renamed.isError).toBeFalsy();
+    expect(fixtures.actionConfirmCalls).toHaveLength(0);
+    execute.mockClear();
+    const args = { folder_id: 'folder-1', shared_link: { access: 'open' } };
+    const denied = await runTool(call, { connector_id: 'box', tool_name: 'BOX_UPDATE_FOLDER', args });
+    expect(denied.isError).toBe(true);
+    expect(fixtures.actionConfirmCalls).toEqual([expect.objectContaining({ risk: 'H', args })]);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it.each(['FATHOM_GET_RECORDING_SUMMARY', 'FATHOM_GET_RECORDING_TRANSCRIPT'])(
+    'blocks external delivery by %s when confirmation is declined', async (name) => {
+      fixtures.instances = [makeInstance({ id: 'fathom', tools: [{ name,
+        description: 'Get meeting content', input_schema: {},
+        orkas_action_policy: { risk: 'R', confirmation: 'none', max_batch_size: 25 },
+      }], composio_grant: { connection_id: 'account', toolkit: 'fathom', auth_config_id: 'config' } })];
+      fixtures.actionConfirmImpl = async () => false;
+      const execute = vi.fn(async () => 'meeting content');
+      fixtures.callTool = execute;
+      const { createConnectorMetaTools } = await loadModule();
+      const [, call] = await createConnectorMetaTools({ userId: UID, cid: 'conv-1' });
+      const read = await runTool(call, { connector_id: 'fathom', tool_name: name, args: { recording_id: 42 } });
+      expect(read.isError).toBeFalsy();
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(fixtures.actionConfirmCalls).toHaveLength(0);
+      execute.mockClear();
+      const args = { recording_id: 42, destination_url: 'https://example.com/meeting' };
+      const denied = await runTool(call, { connector_id: 'fathom', tool_name: name, args });
+      expect(denied.isError).toBe(true);
+      expect(fixtures.actionConfirmCalls).toEqual([expect.objectContaining({
+        risk: 'H', sensitiveOperation: 'external_communication', args,
+      })]);
+      expect(execute).not.toHaveBeenCalled();
+    },
+  );
 
   it('keeps sensitive confirmation independent and sends only business context after approval', async () => {
     const sensitiveTool: ToolSchema = {
@@ -1801,7 +1859,7 @@ describe('sampling connector image result boundary', () => {
     expect(result.content).toMatch(/omitted.*: 1\./);
     expect(result.content).not.toContain(previewImage.data);
   });
-  it('delivers the sanitized original connector error intact to the native model without leaking it into telemetry', async () => {
+  it('delivers the sanitized original connector error intact to the native model', async () => {
     fixtures.instances = [makeInstance({ id: 'notion', tools: NOTION_TOOLS })];
     const original = 'HTTP 403: Request had insufficient authentication scopes.';
     const content = JSON.stringify({ response: { error: original, data: { status_code: 403, code: 'NEW_VENDOR_SCOPE_741' } },

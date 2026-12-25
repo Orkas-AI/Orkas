@@ -45,6 +45,29 @@ afterEach(async () => {
   expect(warnings.splice(0), 'all worker failures must be asserted by their scenario').toEqual([]);
 });
 
+it('indexes the sent to-do snapshot on append and after rebuilding without exposing private identifiers', async () => {
+  const cid = 'forwarded-card';
+  const card = { project_id: 'privatescope', task_id: 't_123456abcdef', status: 'todo',
+    content: 'Review northstarpolicy', owner_agent_id: 'privateagentid',
+    owner_agent: 'ResearchDesk', due_at: '2026-12-27' };
+  const row = await append(cid, { id: 'sent', from: 'user', text: 'Please review', ts: 't',
+    todo_cards: [card] });
+  await ix.indexChatMessage(uid, cid, row.msgIndex, row.source!);
+  const check = async () => {
+    for (const term of ['northstarpolicy', 'ResearchDesk', '2026-12-27']) {
+      const hits = await search.searchChats(uid, term);
+      expect(hits, term).toMatchObject([{ cid, msg_index: 0 }]);
+      expect(hits[0].snippet).toContain(term);
+    }
+    for (const term of ['privatescope', 'privateagentid']) expect(await search.searchChats(uid, term)).toEqual([]);
+  };
+  await check();
+  await ix.dropChatConversation(uid, cid);
+  expect(await search.searchChats(uid, 'northstarpolicy')).toEqual([]);
+  await ix.reconcileChatsIndex(uid);
+  await check();
+});
+
 it('immediately searches the full tool-output tail while live indexing leaves the main timer responsive', async () => {
   const warm = await append('warm', { text: 'warmmarker' });
   await ix.indexChatMessage(uid, 'warm', warm.msgIndex, warm.source!);

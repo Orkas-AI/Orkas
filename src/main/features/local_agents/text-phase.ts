@@ -91,7 +91,11 @@ export function resolvedPhasedText(state: PhasedTextState, terminalText = ''): s
 export function resolvedUnsuccessfulPhasedText(
   state: PhasedTextState,
   terminalText = '',
+  terminalPhase?: LocalTextPhase,
 ): string {
+  // Codex can identify a fully streamed answer only at item completion.
+  if (terminalPhase === 'final_answer') return terminalText;
+  if (terminalPhase === 'commentary') return '';
   if (state.sawFinalAnswer) return terminalText || state.finalAnswerText;
   if (state.commentaryText) return '';
   return terminalText || state.allText;

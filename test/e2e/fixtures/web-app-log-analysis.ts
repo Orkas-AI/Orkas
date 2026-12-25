@@ -3,7 +3,7 @@ import { createModelEvalLogCollector } from '../../../scripts/model-eval-log-pol
 
 export interface RecoveredRendererRange {
   start: number; end: number; diagnosticIndex: number;
-  reason?: 'expected-resource-denial' | 'expected-browser-denial' | 'expected-ipc-failure' | 'expected-renderer-failure' | 'expected-navigation-failure'; requestHash?: string; status?: number;
+  reason?: 'expected-resource-denial' | 'expected-browser-denial' | 'expected-ipc-failure' | 'expected-renderer-failure' | 'expected-navigation-failure' | 'expected-context-overflow'; requestHash?: string; status?: number;
   messageHash?: string; channel?: string;
 }
 
@@ -25,6 +25,15 @@ export function navigationFailureReceipt(line: string, expectedMessage?: string)
   const normalized = normalizeMainLogLine(line);
   const match = /^\[\d{2}:\d{2}:\d{2}\.\d{3}\] \[error\]\s+\[\s*\(console\)\] (\(node:\d+\) electron: Failed to load URL: .+ with error: ERR_[A-Z_]+)$/.exec(normalized);
   return match && (expectedMessage === undefined || match[1] === expectedMessage)
+    ? createHash('sha256').update(normalized).digest('hex') : undefined;
+}
+
+/** Exact native terminal fault, only after the case verifies its failed task,
+ * HTTP400 context evidence, reminder and absence of replay. Timestamped console
+ * and persisted copies must both match; no general error allowlist. */
+export function contextOverflowReceipt(line: string): string | undefined {
+  const normalized = normalizeMainLogLine(line);
+  return /^\[\d{2}:\d{2}:\d{2}\.\d{3}\] \[error\]\s+\[\s*\(console\)\] \[agent-runner\] context overflow with nothing to recover \{$/.test(normalized)
     ? createHash('sha256').update(normalized).digest('hex') : undefined;
 }
 
@@ -95,10 +104,11 @@ export function analyzeWebAppLogs(log: string, recovered: readonly RecoveredRend
   const invokeLines = new Set<number>();
   const invokeFailures = new Map<string, { reason: string; expected: number; console: number; file: number }>();
   for (const range of recovered) {
-    if (range.reason === 'expected-ipc-failure' || range.reason === 'expected-navigation-failure') {
+    if (range.reason === 'expected-ipc-failure' || range.reason === 'expected-navigation-failure' || range.reason === 'expected-context-overflow') {
       const line = lines[range.start - 1] || '';
       const hash = range.reason === 'expected-ipc-failure'
-        ? range.channel && invokeFailureReceipt(line, range.channel) : navigationFailureReceipt(line);
+        ? range.channel && invokeFailureReceipt(line, range.channel) : range.reason === 'expected-context-overflow'
+          ? contextOverflowReceipt(line) : navigationFailureReceipt(line);
       if (!Number.isInteger(range.start) || range.start < 1 || range.end !== range.start
         || /^\[\d{4}-\d{2}-\d{2} /.test(line)
         || !/^[a-f0-9]{64}$/.test(range.messageHash || '')
@@ -163,7 +173,7 @@ export function analyzeWebAppLogs(log: string, recovered: readonly RecoveredRend
       continue;
     }
     line = line.replace(/^\[\d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2}\.\d{3})\]/, '[$1]');
-    const invokeReceipt = invokeFailures.size && (line.includes('] invoke ') || line.includes('electron: Failed to load URL:'))
+    const invokeReceipt = invokeFailures.size && (line.includes('] invoke ') || line.includes('electron: Failed to load URL:') || line.includes('[agent-runner] context overflow with nothing to recover {'))
       ? invokeFailures.get(createHash('sha256').update(line).digest('hex')) : undefined;
     if (invokeReceipt) {
       if (!fileLogs && stream === 'stderr') {
@@ -190,6 +200,7 @@ export function analyzeWebAppLogs(log: string, recovered: readonly RecoveredRend
     recoveredRendererErrorCount: starts.size, expectedResourceDenialCount: denials.size,
     expectedBrowserDenialCount: browserDenials.size, expectedInvokeFailureCount: [...invokeFailures.values()].filter(value => value.reason === 'expected-ipc-failure').reduce((count, value) => count + value.expected, 0),
     expectedNavigationFailureCount: [...invokeFailures.values()].filter(value => value.reason === 'expected-navigation-failure').reduce((count, value) => count + value.expected, 0),
+    expectedContextOverflowCount: [...invokeFailures.values()].filter(value => value.reason === 'expected-context-overflow').reduce((count, value) => count + value.expected, 0),
     expectedRendererFailureCount: rendererFailures.size,
     recoveredRendererRanges: recovered };
 }

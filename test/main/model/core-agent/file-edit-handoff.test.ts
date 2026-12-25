@@ -251,6 +251,39 @@ it('hands the refreshed source byte size from a raced read to one replay-safe ap
   expect(fs.readFileSync(target, 'utf8')).toBe(current + input.content);
 });
 
+it('keeps an append revision bound to its target across an intervening file read', async () => {
+  const { workingDir, target, call } = await setup();
+  const reference = path.join(workingDir, 'reference.py');
+  const original = 'value = 1\n';
+  fs.writeFileSync(target, original);
+  fs.writeFileSync(reference, original);
+
+  const withoutRevision = await call('read_files', { raw_text: true, paths: [{ path: 'target.py' }] });
+  expect(withoutRevision.isError).toBeFalsy();
+  expect(JSON.parse(withoutRevision.content).files[0]).not.toHaveProperty('revision');
+
+  const readRevision = async (path: string) => {
+    const result = await call('read_files', { raw_text: true, paths: [{ path, include_revision: true }] });
+    expect(result.isError).toBeFalsy();
+    const { revision } = JSON.parse(result.content).files[0];
+    expect(revision).toMatch(/^file_rev_[A-Za-z0-9_-]{16}$/);
+    return revision;
+  };
+  const targetRevision = await readRevision('target.py');
+  const referenceRevision = await readRevision('reference.py');
+  const input = { path: 'target.py', content: 'last = 300\n', base_revision: targetRevision };
+
+  const rejected = await call('append_file', { ...input, base_revision: referenceRevision });
+  expect(rejected.isError).toBe(true);
+  expect(rejected.content).toContain('E_REVISION_PATH_MISMATCH');
+  expect(fs.readFileSync(target, 'utf8')).toBe(original);
+
+  expect((await call('append_file', input)).isError).toBeFalsy();
+  expect((await call('append_file', input)).isError).toBeFalsy();
+  expect(fs.readFileSync(target, 'utf8')).toBe(original + input.content);
+  expect(fs.readFileSync(reference, 'utf8')).toBe(original);
+});
+
 it.each(['write_file', 'apply_patch'])('continues editing after a dedicated %s creates the file without another read', async creator => {
   const { target, call, patch } = await setup();
   const input = creator === 'write_file'

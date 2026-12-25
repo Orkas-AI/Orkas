@@ -510,6 +510,8 @@ test('offers Square browser sign-in and the existing personal token setup on one
   });
 
   test('switches ten locales in the merchant connector form without losing credentials or selected region', async ({ appPage }) => {
+    // The ten live locale changes and their assertions run sequentially.
+    test.setTimeout(120_000);
     await openSidebarEntry(appPage, '#connectors-btn');
     const shopee = appPage.locator('.connector-card[data-id="shopee"]');
     await shopee.locator('[data-act="connect"]').click();

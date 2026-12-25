@@ -266,6 +266,10 @@ describe('grouped history operations', () => {
       const result = await tool.execute({ action: 'read', scope: 'current', ...selector }, ctxFor());
       expect(result.isError).toBe(true);
       expect(JSON.parse(result.content)).toMatchObject({ code: 'unsupported_fields', fields: Object.keys(selector) });
+      const key = Object.keys(selector)[0];
+      if (['page', 'record_id', 'turn_id'].includes(key)) {
+        expect(JSON.parse(result.content).issues).toContainEqual(expect.objectContaining({ expected_path: 'read.' + key }));
+      }
       expect(result.content).not.toContain('RECORD_');
     });
 
@@ -803,6 +807,7 @@ describe('chat-history-tools › chat_history(read)', () => {
     const missingSelector = await tool.execute(request, ctxFor());
     expect(missingSelector.isError).toBe(true);
     expect(missingSelector.content).toContain('valid `cid` is required');
+    expect(missingSelector.content).toContain('project');
 
     const current = await tool.execute({ ...request, scope: 'current' }, ctxFor());
     expect(current.isError).toBeFalsy();
@@ -829,6 +834,8 @@ describe('chat-history-tools › chat_history(read)', () => {
     const result = await chatRead.execute({ cid: '../nope' }, ctxFor());
     expect(result.isError).toBe(true);
     expect(result.content).toMatch(/valid `cid`/);
+    expect(result.content).toContain('A-Z');
+    expect(result.content).not.toContain('nope');
   });
 
   it('rejects out-of-range message indexes', async () => {
@@ -1025,6 +1032,7 @@ describe('chat-history-tools › shape', () => {
     const [, , tool] = await createChatHistoryActions({ userId: TEST_UID, projectId: 'project-a' });
     const properties = tool.inputSchema.properties as any;
     expect(properties.search.required).toEqual(['query']);
+    expect(properties.cid.description).toContain('A-Z');
     const example = JSON.parse(properties.search.description?.match(/\{.*\}/)?.[0] ?? '{}');
     expect(example).toEqual({ action: 'search', scope: 'current', search: { query: expect.any(String), k: 5 } });
     for (const group of ['read', 'process', 'output']) {
@@ -1037,6 +1045,7 @@ describe('chat-history-tools › shape', () => {
     expect(properties.process.required).toEqual(['record_id', 'process_index']);
     expect(properties.output.required).toEqual(['record_id', 'tool_call_id']);
     expect(properties.process.properties.process_index.minimum).toBe(0);
+    expect(properties.process.properties.process_index.description).toMatch(/process_read.*gaps/);
     // The JS safe-integer bound constrains nothing a model sends; execution
     // still rejects an unsafe index before reading.
     expect(JSON.stringify(tool.inputSchema)).not.toContain(String(Number.MAX_SAFE_INTEGER));
@@ -1534,6 +1543,13 @@ describe('chat history discovery and evidence recovery', () => {
       expect(result.isError, JSON.stringify(delta)).toBe(true);
       expect(result.content).not.toMatch(/PRIVATE_SENTINEL|PUBLIC_SENTINEL|WHOLE_MESSAGE_SENTINEL/);
     }
+    const rejected = await Promise.all([0, 9].map(process_index => tool.execute({
+      action: 'read_process', scope: 'current', process: { record_id: 'report', process_index },
+    }, ctxFor())));
+    expect(rejected[0].isError).toBe(true);
+    expect(rejected[0].content).toMatch(/process_read.*search/);
+    expect(rejected[0].content).not.toMatch(/SENTINEL/);
+    expect(rejected[1]).toEqual(rejected[0]);
     const valid = await tool.execute({action: 'read_process', scope: 'current', process: {record_id: 'report', tool_call_id: 'public-call', process_index: 1}}, ctxFor());
     expect(valid.isError).toBeFalsy();
     expect(valid.content).toContain('PUBLIC_SENTINEL');
@@ -1675,6 +1691,26 @@ describe('chat history discovery and evidence recovery', () => {
     const result = await tool.execute({action: 'search', scope: 'current', search: {query: 'absentuniqueterm'}}, ctxFor());
     expect(result.content).toContain('index_complete=true');
     expect(result.content).toContain('No conversation-history results');
+  });
+
+  it('reports insufficient page capacity without returning a non-advancing history locator', async () => {
+    const record = answer();
+    record.text = 'long original dialogue '.repeat(100);
+    writeConversation('bounded', 'Long record', [record, { id: 'now', from: 'user', text: 'Status' }]);
+    const [, , tool] = await createChatHistoryActions({ userId: TEST_UID, currentCid: 'bounded', currentMessageId: 'now', allowedScopes: ['current'] });
+    const { estimateToolResultTokens } = await import('../../../../src/main/util/tool-result-cap');
+    for (const max_tokens of [80, 240, 1000]) {
+      const result = await tool.execute({ action: 'read', scope: 'current', read: { record_id: 'answer', max_tokens } }, ctxFor());
+      expect(estimateToolResultTokens(result.content)).toBeLessThanOrEqual(max_tokens);
+      if (max_tokens === 1000) {
+        expect(result.isError).toBeFalsy();
+        expect(result.content).toContain('<msg ');
+      } else {
+        expect(result.isError).toBe(true);
+        expect(result.content).toContain('insufficient tool-result budget');
+        expect(result.content).not.toMatch(/<chat-history|next_read|Retry/);
+      }
+    }
   });
 
   it('budgets process locators together with paged contents without recursive persistence', async () => {

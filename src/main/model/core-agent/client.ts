@@ -21,6 +21,7 @@ import { terminalOutputSnapshot, type TerminalOutput } from '../../util/terminal
  *   - Returned event shapes + final reply accumulation
  */
 
+import { CHROMIUM_CERTIFICATE_CODES, CHROMIUM_TLS_PROTOCOL_CODES, NODE_CERTIFICATE_CODES, NODE_TLS_PROTOCOL_CODES } from '../../../core-agent/src/shared/tls-codes';
 import { notifyAgentRunFinished, notifyAgentRunStarted } from './run-hooks';
 import { getAgentIdleClock } from '../../util/system-activity';
 import {
@@ -81,7 +82,8 @@ function startRecording(_input: unknown): NoopRecorder {
 function modelPreflightFailureCode(err: unknown): string {
   const code = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
   return typeof code === 'string'
-    && ['provider_auth', 'provider_permission', 'provider_rate_limit', 'provider_balance'].includes(code)
+    && (['provider_auth', 'provider_permission', 'provider_rate_limit', 'provider_balance'].includes(code)
+      || /^provider_http_[45]\d{2}$/.test(code))
     ? code : '';
 }
 
@@ -388,6 +390,7 @@ export type LiveRunTimingPhase = 'provider' | 'tool' | 'compaction' | 'retry_wai
 export type LiveRunTimingState = {
   phase: LiveRunTimingPhase;
   phaseStartedAtMs: number;
+  waitLimitMs?: number;
   providerMs: number;
   toolMs: number;
   compactionMs: number;
@@ -415,15 +418,28 @@ export function createLiveRunTimings(startedAtMs = Date.now()): LiveRunTimingSta
   };
 }
 
+// The next event may arrive long after the runner's explicit sleep ended.
+// Charge that silent tail to the model, including snapshots taken on abort.
+function addLiveElapsed(target: AgentRunTimings, state: LiveRunTimingState, nowMs: number): void {
+  const elapsed = Math.max(0, nowMs - state.phaseStartedAtMs);
+  if (state.phase === 'retry_wait' && state.waitLimitMs !== undefined) {
+    const waited = Math.min(elapsed, state.waitLimitMs);
+    target.retryWaitMs += waited;
+    target.providerMs += elapsed - waited;
+  } else {
+    target[liveTimingKey(state.phase)] += elapsed;
+  }
+}
+
 export function transitionLiveRunTimings(
   state: LiveRunTimingState,
   phase: LiveRunTimingPhase,
   nowMs = Date.now(),
+  waitLimitMs?: number,
 ): void {
-  const elapsed = Math.max(0, nowMs - state.phaseStartedAtMs);
-  const key = liveTimingKey(state.phase);
-  state[key] += elapsed;
+  addLiveElapsed(state, state, nowMs);
   state.phase = phase;
+  state.waitLimitMs = waitLimitMs;
   state.phaseStartedAtMs = nowMs;
 }
 
@@ -438,7 +454,7 @@ export function snapshotLiveRunTimings(
     retryWaitMs: state.retryWaitMs,
     otherMs: state.otherMs,
   };
-  snapshot[liveTimingKey(state.phase)] += Math.max(0, nowMs - state.phaseStartedAtMs);
+  addLiveElapsed(snapshot, state, nowMs);
   return snapshot;
 }
 
@@ -535,17 +551,18 @@ interface ProviderFailureDiagnostics {
 
 // Mirror the adapter's closed-world codes at the local diagnostic boundary.
 const PROVIDER_FAILURE_CODES = new Set([
+  ...[...NODE_CERTIFICATE_CODES, ...NODE_TLS_PROTOCOL_CODES,
+    ...CHROMIUM_CERTIFICATE_CODES, ...CHROMIUM_TLS_PROTOCOL_CODES].map(code => code.toLowerCase()),
+  'err_http2_protocol_error',
   'reference_error', 'eperm', 'eacces',
   'econnreset', 'econnrefused', 'etimedout', 'enotfound', 'eai_again',
   'epipe', 'enetunreach', 'ehostunreach', 'und_err_connect_timeout',
   'und_err_headers_timeout', 'und_err_body_timeout', 'und_err_socket',
-  'cert_has_expired', 'depth_zero_self_signed_cert',
-  'unable_to_verify_leaf_signature', 'err_tls_cert_altname_invalid', 'unknown',
+  'unknown',
   'err_empty_response', 'err_ssl_protocol_error', 'err_connection_closed',
   'err_connection_reset', 'err_connection_refused', 'err_connection_timed_out',
   'err_timed_out', 'err_name_not_resolved', 'err_internet_disconnected',
   'err_network_changed', 'err_proxy_connection_failed', 'err_tunnel_connection_failed',
-  'err_cert_authority_invalid', 'err_cert_date_invalid', 'err_cert_common_name_invalid',
   'invalid_request_error', 'invalid_function_parameters', 'invalid_json_schema',
   'unsupported_parameter', 'unsupported_value', 'missing_required_parameter',
   'context_length_exceeded', 'context_capacity_insufficient', 'model_not_found', 'authentication_error',
@@ -590,7 +607,7 @@ function sanitizeProviderFailureDiagnostics(t: ProviderFailureDiagnostics): Prov
 /** The caller keeps one aggregate per run, including auxiliary model calls.
  * A completed run may still contain recovered failures. Abort observations
  * stay separate and never overwrite the last genuine failure. */
-function recordProviderRequestFailure(stats: ProviderFailureDiagnostics, failure: {
+export function recordProviderRequestFailure(stats: ProviderFailureDiagnostics, failure: {
   code: string; phase: string; elapsedMs: number; httpStatus?: number; aborted: boolean;
   source?: string; lastEvent?: string; requestSequence?: number;
 }): void {
@@ -1186,6 +1203,20 @@ function formatToolTimelineEntryForLog(entry: ToolTimelineLogEntry): string {
   return parts.join(' ');
 }
 
+// Keep the existing redacted timeline within the logger's per-record limits.
+const TOOL_TIMELINE_ENTRIES_PER_RECORD = 16;
+type ToolTimelineSummary = { toolTimeline: string[]; toolTimelineTruncated: number };
+export function toolTimelineRecordsForLog(summary: ToolTimelineSummary) {
+  const lines = summary.toolTimeline;
+  const parts = Math.ceil(lines.length / TOOL_TIMELINE_ENTRIES_PER_RECORD);
+  return Array.from({ length: parts }, (_, index) => ({
+    part: index + 1,
+    parts,
+    omitted: summary.toolTimelineTruncated,
+    timeline: lines.slice(index * TOOL_TIMELINE_ENTRIES_PER_RECORD, (index + 1) * TOOL_TIMELINE_ENTRIES_PER_RECORD),
+  }));
+}
+
 function retryKindForLog(rawReason: unknown): string {
   const reason = String(rawReason || '').toLowerCase();
   if (!reason) return 'unknown';
@@ -1549,7 +1580,7 @@ export function recordModelStreamEventForLog(stats: ModelRunLogDiagnostics, ev: 
   }
 }
 
-export function summarizeModelRunForLog(stats: ModelRunLogDiagnostics, nowMs = Date.now()): Record<string, unknown> {
+export function summarizeModelRunForLog(stats: ModelRunLogDiagnostics, nowMs = Date.now()): Record<string, unknown> & ToolTimelineSummary {
   const toolNames = Object.keys(stats.toolCounts).sort();
   const toolResultErrorsWithoutObservedRecovery = Math.max(
     0,
@@ -1750,6 +1781,13 @@ export function modelTurnContextForLog(input: {
     session_kind: sessionKind,
     cid: maskId(input.cid),
     turn_id: maskId(input.turnId),
+    // Keep this small field ahead of the logger's bounded object snapshot.
+    ...(sessionKind === 'gconv' && input.toolDefs ? {
+      dispatch_tools: {
+        dispatch_to: toolDefs.some((tool) => tool.name === 'dispatch_to'),
+        hand_off_to: toolDefs.some((tool) => tool.name === 'hand_off_to'),
+      },
+    } : {}),
     agent_id: maskId(input.agentId),
     project_id: maskId(input.projectId),
     provider: input.providerId || undefined,
@@ -1858,6 +1896,7 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
     hasProducedPath,
     onArtifactCreated,
     onCustomConnectorAdded,
+    onProjectCreated,
     onAutoTaskSaved,
     onTodoTaskSaved,
     onAutoTaskDeleted,
@@ -2155,6 +2194,7 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
     log.info('model turn build start', turnLogContext);
     const built = await buildRunner({
       sessionId,
+      agentModel: opts.agentModel,
       ...(retryLocalCooldown ? { retryLocalCooldown: true } : {}),
       persistenceSignal: controller.signal,
       systemPrompt,
@@ -2205,6 +2245,7 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
       ...(hasProducedPath ? { hasProducedPath } : {}),
       ...(onArtifactCreated ? { onArtifactCreated } : {}),
       ...(onCustomConnectorAdded ? { onCustomConnectorAdded } : {}),
+      ...(onProjectCreated ? { onProjectCreated } : {}),
       ...(onAutoTaskSaved ? { onAutoTaskSaved } : {}),
       ...(onTodoTaskSaved ? { onTodoTaskSaved } : {}),
       ...(onAutoTaskDeleted ? { onAutoTaskDeleted } : {}),
@@ -2398,7 +2439,7 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
     async function* captureResult(events: AsyncIterable<import('#core-agent').AgentRunEvent>) {
       for await (const ev of events) {
         const liveNow = Date.now();
-        if (liveRunTimings.phase === 'retry_wait' && ev.type !== 'retry') {
+        if (liveRunTimings.phase === 'retry_wait') {
           transitionLiveRunTimings(liveRunTimings, 'provider', liveNow);
         }
         if (ev.type === 'context_status') {
@@ -2407,8 +2448,8 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
           } else if (liveRunTimings.phase === 'compaction') {
             transitionLiveRunTimings(liveRunTimings, 'provider', liveNow);
           }
-        } else if (ev.type === 'retry') {
-          transitionLiveRunTimings(liveRunTimings, 'retry_wait', liveNow);
+        } else if (ev.type === 'retry' && typeof ev.waitMs === 'number' && Number.isFinite(ev.waitMs) && ev.waitMs > 0) {
+          transitionLiveRunTimings(liveRunTimings, 'retry_wait', liveNow, ev.waitMs);
         } else if (ev.type === 'tool_start' && toolDepth === 0) {
           transitionLiveRunTimings(liveRunTimings, 'tool', liveNow);
         }
@@ -2708,6 +2749,7 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
     const observedUsage = settledProviderUsage.observedCalls ? settledProviderUsage
       : diagnostics.providerUsage.observedCalls ? diagnostics.providerUsage : undefined;
     const runUsage = diagnostics.usage ?? observedUsage;
+    const finishLogSummary = summarizeModelRunForLog({ ...diagnostics, usage: runUsage });
     log.info('model turn finish', {
       session_id: turnLogContext.session_id,
       turn_id: turnLogContext.turn_id,
@@ -2726,9 +2768,12 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
       failure_code: terminalFailureCode || undefined,
       error: errText ? logErrorRef(new Error(errText)) : undefined,
       timings: timingSummary,
-      diagnostics: summarizeModelRunForLog({ ...diagnostics, usage: runUsage }),
+      diagnostics: finishLogSummary,
       context: turnLogContext,
     });
+    for (const record of toolTimelineRecordsForLog(finishLogSummary)) {
+      log.info('model turn tools', record);
+    }
     try { recorder.finish({ text: finalText, aborted: abortedFlag, error: errText }); }
     catch (err) { log.warn('archive finish failed', { error: logErrorRef(err) }); }
     yield doneEvent;
@@ -2743,7 +2788,11 @@ export async function chatWithModel(opts: ChatOptions): Promise<ChatResult> {
   let aborted = false;
   for await (const ev of streamChatWithModel(opts)) {
     if (ev.type === 'delta' && typeof ev.text === 'string') partialText += ev.text;
-    else if (ev.type === 'final') finalText = ev.text || '';
+    else if (ev.type === 'draft-discard' && ev.text && partialText.endsWith(ev.text)) {
+      // Blocking callers have no display segments; retain process text but
+      // exclude the abandoned invocation from an eventual partial failure.
+      partialText = partialText.slice(0, -ev.text.length);
+    } else if (ev.type === 'final') finalText = ev.text || '';
     else if (ev.type === 'error' && !errText) errText = ev.text || '';
     if (ev.aborted) aborted = true;
   }

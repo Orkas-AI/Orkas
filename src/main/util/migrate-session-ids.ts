@@ -44,15 +44,14 @@ const log = createLogger('migrate');
 // scan also covers local/sessions/ (was cloud-only in v1).
 const MIGRATION_TAG = 'drop-session-id-uid-prefix-v2';
 
-/** Strip any prefix segments BEFORE a known kind keyword. The lookahead anchors on the kind +
- *  the boundary that follows it (`-` for kinds-with-tail, `$` for kinds-without-tail like
- *  `anon` standalone). The lazy `.+?-` matches the smallest prefix that lets the lookahead
- *  succeed. Order in the alternation: longest first so `extract-img` matches whole, not as
- *  `extract` + leftover. */
-const FILENAME_PREFIX_RE =
-  /^.+?-(?=(?:gmember|gconv|extract-img|reflect|skill|agent|anon|cli|sub|organizer|conv)(?:-|\.jsonl$))/;
-const SID_PREFIX_RE =
-  /^.+?-(?=(?:gmember|gconv|extract-img|reflect|skill|agent|anon|cli|sub|organizer|conv)(?:-|$))/;
+// The first complete kind anchors the session. A later kind can be part
+// of a user-chosen Skill name, including the last word of the name.
+const SESSION_KIND_RE = /(?:^|-)(?:gmember|gworker|gconv|extract-img|reflect|skill|agent|anon|cli|sub|organizer|conv)(?=-|$)/;
+
+function stripLegacyPrefix(sid: string): string {
+  const kind = SESSION_KIND_RE.exec(sid);
+  return kind && kind.index > 0 ? sid.slice(kind.index + 1) : sid;
+}
 
 function migrationsFile(uid: string): string {
   // userLocalConfigDir = <uid>/local/config; up one to <uid>/local/
@@ -100,7 +99,7 @@ function migrateOneDir(dir: string, stats: MigrationStats): boolean {
   for (const name of entries) {
     if (!name.endsWith('.jsonl')) continue;
     stats.scanned += 1;
-    const newName = name.replace(FILENAME_PREFIX_RE, '');
+    const newName = stripLegacyPrefix(name.slice(0, -'.jsonl'.length)) + '.jsonl';
     if (newName === name) {
       // Already in `<kind>-<tail>.jsonl` form — no prefix to strip.
       stats.alreadyMigrated += 1;
@@ -130,7 +129,7 @@ function migrateOneDir(dir: string, stats: MigrationStats): boolean {
  *  prefix is present. */
 function _stripSidPrefix(sid: unknown): { sid: string; changed: boolean } | null {
   if (typeof sid !== 'string' || !sid) return null;
-  const stripped = sid.replace(SID_PREFIX_RE, '');
+  const stripped = stripLegacyPrefix(sid);
   return { sid: stripped, changed: stripped !== sid };
 }
 

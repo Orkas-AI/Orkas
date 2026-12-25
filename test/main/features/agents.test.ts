@@ -1231,6 +1231,14 @@ describe('agents › validateAgentInputs', () => {
 });
 
 describe('agents › extractAgentFieldBlocks › inputs', () => {
+  it('does not clear existing fields through self-closing examples or attributed wrappers', async () => {
+    const a = await loadAgents();
+    const { blocks } = a.extractAgentFieldBlocks(
+      '<agent><inputs/><skills/><runtime kind="example"><name>Nested</name></runtime><name>Real</name></agent>',
+    );
+    expect(blocks).toEqual([{ name: 'Real' }]);
+  });
+
   it('parses <inputs> JSON into validated schema', async () => {
     const a = await loadAgents();
     const txt = [
@@ -1907,6 +1915,48 @@ describe('agents › getAgent', () => {
 });
 
 describe('agents › updateCustomAgent', () => {
+  it('keeps concurrent model and permission edits when the Agent is reopened', async () => {
+    writeCustomAgent('abc', {
+      name: 'Runtime settings',
+      runtime: {
+        kind: 'cli', cli: 'codex', model_override: 'previous-model',
+        thinking_level: 'high', custom_args: ['--profile', 'review'],
+      },
+    });
+    const a = await loadAgents();
+
+    await Promise.all([
+      a.updateCustomAgent('abc', { cli_runtime_patch: { cli: 'codex', model_override: 'new-model' } }),
+      a.updateCustomAgent('abc', { cli_runtime_patch: { cli: 'codex', permission_policy: 'ask' } }),
+    ]);
+
+    expect((await a.getAgent('abc'))?.runtime).toEqual({
+      kind: 'cli', cli: 'codex', model_override: 'new-model', permission_policy: 'ask',
+      custom_args: ['--profile', 'review'],
+    });
+  });
+
+  it('rejects a setting from an old CLI or model and accepts edits after reopening', async () => {
+    writeCustomAgent('abc', { name: 'Runtime settings', runtime: { kind: 'cli', cli: 'claude' } });
+    const a = await loadAgents();
+    await a.updateCustomAgent('abc', { runtime: { kind: 'cli', cli: 'codex', model_override: 'new-model' } });
+
+    await expect(a.updateCustomAgent('abc', {
+      cli_runtime_patch: { cli: 'claude', permission_policy: 'full_access' },
+    })).rejects.toThrow('CLI runtime settings have changed');
+    await expect(a.updateCustomAgent('abc', {
+      cli_runtime_patch: { cli: 'codex', expected_model: 'previous-model', thinking_level: 'high' },
+    })).rejects.toThrow('CLI runtime settings have changed');
+    expect((await a.getAgent('abc'))?.runtime).toEqual({ kind: 'cli', cli: 'codex', model_override: 'new-model' });
+
+    await a.updateCustomAgent('abc', {
+      cli_runtime_patch: { cli: 'codex', expected_model: 'new-model', thinking_level: 'low' },
+    });
+    expect((await a.getAgent('abc'))?.runtime).toEqual({
+      kind: 'cli', cli: 'codex', model_override: 'new-model', thinking_level: 'low',
+    });
+  });
+
   it('updates only the supplied fields', async () => {
     writeCustomAgent('abc', { name: 'Old', description: 'oldDesc', workflow: 'wf' });
     const a = await loadAgents();
@@ -2912,6 +2962,24 @@ describe('agents › streamSendToAgentEditChat synthesized progress', () => {
       text: 'Inspect the agent.',
       event: { stream: 'assistant', data: { phase: 'commentary' } },
     });
+  });
+
+  it('does not persist a discarded draft when a recovered edit chat is later interrupted', async () => {
+    const controller = new AbortController(); controller.abort();
+    streamImpl.current = async function* () {
+      yield { type: 'delta', text: 'Checking the workflow.', phase: 'commentary' };
+      yield { type: 'delta', text: 'Abandoned draft.', phase: 'final_answer' };
+      yield { type: 'draft-discard', text: 'Abandoned draft.', keepChars: 0 };
+      yield { type: 'delta', text: 'Latest partial.', phase: 'final_answer' };
+    };
+    writeCustomAgent('abc', { name: 'N' });
+    const a = await loadAgents();
+    for await (const _event of a.streamSendToAgentEditChat('u1', 'abc', 'hi', { abortSignal: controller.signal })) { /* drain */ }
+    const chatPath = path.join(tmpDir, TEST_UID, 'cloud', 'chats', 'agent', 'abc', 'chat.jsonl');
+    const rows = fs.readFileSync(chatPath, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    expect(rows.at(-1)?.content).toContain('Latest partial.');
+    expect(rows.at(-1)?.content).not.toContain('Abandoned draft.');
+    expect(JSON.stringify(rows.at(-1)?.process)).toContain('Checking the workflow.');
   });
 
   it('does not promote interrupted commentary into the assistant reply', async () => {

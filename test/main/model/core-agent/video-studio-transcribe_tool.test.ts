@@ -286,7 +286,7 @@ describe.skipIf(process.platform === 'win32')('video_studio speech.transcribe fr
         segments.map(([from, to, text]) => ({ offsets: { from, to }, text })))} }));`,
     ]);
 
-  it.skipIf(!fs.existsSync(realBin('ffmpeg')))('attaches the picture in the middle of each phrase, labelled with its start', async () => {
+  it.skipIf(!fs.existsSync(realBin('ffmpeg')))('attaches the picture in the middle of each phrase, labelled with its time range', async () => {
     process.env.ORKAS_BUNDLED_FFMPEG = realBin('ffmpeg');
     process.env.ORKAS_BUNDLED_FFPROBE = realBin('ffprobe');
     const source = path.join(workspace, 'project', 'raw', 'episode.mp4');
@@ -298,10 +298,13 @@ describe.skipIf(process.platform === 'win32')('video_studio speech.transcribe fr
     expect(made.status, made.stderr).toBe(0);
     fakeWhisper([[200, 1600, ' The contract was changed.'], [2400, 3800, ' The recording was deleted.']]);
 
-    const result: any = await (await tool()).execute({ op: 'speech.transcribe', input_path: source }, { workingDir: workspace, state: {} } as any);
+    const reviewSpeech = vi.fn().mockResolvedValue('{"issues":[]}');
+    const studio = await tool({ reviewStudio: reviewSpeech });
+    const result: any = await studio.execute({ op: 'speech.transcribe', input_path: source }, { workingDir: workspace, state: {} } as any);
     const data = body(result);
     expect(data).toMatchObject({ ok: true, visual_evidence: { attached: true, role: 'phrase_frames' }, phrase_frames: { frames: 2, phrases: 2 } });
-    expect(data.phrase_frames.note).toContain('start time');
+    expect(data.phrase_frames.note).toContain('start and end times');
+    expect(data.phrase_frames.note).toMatch(/heading[^.]*subtitle[^.]*together/i);
     expect(data).not.toHaveProperty('phrase_lines');
     // A large result is stored and shown by its start: the note on the attached picture comes first.
     const content = String(result.content);
@@ -320,6 +323,23 @@ describe.skipIf(process.platform === 'win32')('video_studio speech.transcribe fr
     };
     expect(await colour(16 + 100)).toBe('red');
     expect(await colour(16 + 270 + 16 + 100)).toBe('blue');
+    const request = { op: 'speech.review', script: 'The recording was deleted.', paths: [source] };
+    const review = body(await studio.execute(request, { workingDir: workspace, state: {} } as any));
+    expect(review).toMatchObject({ ok: true, advisory: true, issues: [] });
+    const [raw] = reviewSpeech.mock.calls[0][0].sources;
+    expect(raw.text).toContain('The recording was deleted.');
+    expect(raw.image.data === result.images[0].data).toBe(true);
+    // A separate runner can still review original frames, without inheriting the earlier transcript.
+    const fresh = vi.fn().mockResolvedValue('{"issues":[]}');
+    const next = await tool({ reviewStudio: fresh });
+    const sampled = body(await next.execute(request, { workingDir: workspace, state: {} } as any));
+    expect(sampled).toMatchObject({ ok: true, evidence: [{ text: false, sampled_frames: true }] });
+    expect(fresh.mock.calls[0][0].sources[0].image.data).toBeTruthy();
+    // Removing the file invalidates both the phrase picture and the earlier review.
+    fs.unlinkSync(source);
+    const missing = body(await studio.execute(request, { workingDir: workspace, state: {} } as any));
+    expect(missing.ok).toBe(false);
+    expect(reviewSpeech).toHaveBeenCalledTimes(1);
   }, 60_000);
 
   it('attaches no frames to a recording with no picture', async () => {

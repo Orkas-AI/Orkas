@@ -77,13 +77,23 @@ export function sanitizeLogText(value: unknown): string {
   return text;
 }
 
+/** Filesystem errors repeat their exact `path`/`dest` in the message. Mask those
+ * values whole: a file name can contain the quotes, commas or words that end a
+ * path for the pattern matcher. */
+function maskErrorPaths(message: string, err: any): string {
+  const values = [err?.path, err?.dest]
+    .filter((value): value is string => typeof value === 'string' && value.length > 1)
+    .sort((a, b) => b.length - a.length);
+  return values.reduce((text, value) => text.split(value).join(`<abs-path:${hashForLog(normalizePathForLog(value))}>`), message);
+}
+
 export function logErrorRef(err: unknown): Record<string, unknown> {
   const e = err as any;
   return {
     name: e?.name ? String(e.name) : undefined,
     code: e?.code || e?.Code || undefined,
     status: e?.status || e?.statusCode || undefined,
-    message: sanitizeLogText(e?.message || String(err ?? '')),
+    message: sanitizeLogText(maskErrorPaths(String(e?.message || (err ?? '')), e)),
   };
 }
 

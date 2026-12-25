@@ -8,7 +8,7 @@ import type {
 import type { HistoryResource } from "./session.js";
 import type { CommandExecutionObservation, ToolObservations } from "../tools/base.js";
 
-/** A user-authored message admitted into an already-running AgentRunner.
+/** A host update admitted into an already-running AgentRunner.
  *
  * The host resolves UI/domain objects (attachments, references, skills,
  * connectors) before they cross this boundary. CoreAgent only persists the
@@ -19,6 +19,8 @@ import type { CommandExecutionObservation, ToolObservations } from "../tools/bas
 export type AgentRunSteerMessage = {
   /** Stable host id used to make repeated drains idempotent within one run. */
   id: string;
+  /** Host provenance for scheduling. Legacy inputs remain user instructions. */
+  source?: "user" | "task-change" | "dispatch-result";
   /** Provider-facing user content. At least one non-empty text or image block. */
   content: MessageContent[];
   /** Host-verified resources that must survive turn compaction/history trim. */
@@ -93,11 +95,9 @@ export type AgentRunParams = {
    * caching silently ignore. */
   cacheRetention?: "none" | "short" | "long";
   /**
-   * interrupt-steer hook. Called at each successful tool-loop boundary (after
-   * tool results are committed, before the next LLM call). Return any user
-   * messages the host wants folded into THIS run — each becomes a `user` turn
-   * so the agent course-corrects mid-task instead of finishing the now-stale
-   * work and handling the message as a separate follow-up turn. The hook may
+   * Called before a proposed tool batch, after its results are committed and
+   * at the terminal boundary. Updates use the provider's user channel, but a
+   * delegated result carries no authority to answer a user prompt. The hook may
    * asynchronously hydrate attachments/skills/references; the runner never
    * calls it while a provider request or tool mutation is being committed.
    */
@@ -206,6 +206,8 @@ export type AgentRunMeta = {
     statusCode?: number;
     /** Bounded structured code from the upstream response, for local display. */
     providerCode?: string;
+    /** Diagnostic only. The last candidate refused the request without an HTTP error status. */
+    requestRejected?: true;
   };
   /** Names of tools actually called during this run. */
   toolNames?: string[];
@@ -311,7 +313,7 @@ export type AgentRunEvent =
         | "overflow_recovery";
       data?: Record<string, unknown>;
     }
-  | { type: "retry"; attempt: number; reason: string; waitMs?: number; httpStatus?: number; model?: string; providerId?: string }
+  | { type: "retry"; attempt: number; reason: string; resetDraft?: boolean; silent?: boolean; waitMs?: number; httpStatus?: number; model?: string; providerId?: string }
   | { type: "images_omitted"; count: number; providerId: string }
   | {
       type: "provider_fallback";

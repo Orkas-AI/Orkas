@@ -97,6 +97,13 @@ jobs:
           npm run test:js -- --maxWorkers=1
           test/main/features/local_agents/registry.test.ts
           -t "native Antigravity install|native Windows install location"
+      - name: Verify MiniMax Code discovery, ACP launch and upgrade
+        run: >-
+          npm run test:js -- --maxWorkers=1
+          test/main/features/local_agents/registry.test.ts
+          test/main/features/local_agents/expanded-acp.test.ts
+          test/main/features/local_agents/upgrade.test.ts
+          -t "MiniMax Code|@minimax-ai/code|keeps an expanded ACP run scoped across (resume|load)"
       - name: Verify running sidebar indicator placement and transitions
         run: >-
           npm run test:js -- --maxWorkers=1

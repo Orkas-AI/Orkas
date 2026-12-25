@@ -1,7 +1,7 @@
 {
-  "version": "1.0.12",
-  "updated_at": "2026-12-08T11:25:12.469Z",
+  "version": "1.0.13",
+  "updated_at": "2026-12-23T14:10:01.003Z",
   "category": "office",
-  "min_app_version": "1.6.1",
+  "min_app_version": "1.6.6",
   "reseed_if_deleted_before": "2026-07-21T12:34:01Z"
 }

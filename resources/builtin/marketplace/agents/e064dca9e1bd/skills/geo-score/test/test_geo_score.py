@@ -224,5 +224,32 @@ class RobotsMultiUAGroupTest(unittest.TestCase):
         self.assertEqual(_robots_blocks_ai(txt), ["GPTBot"])
 
 
+
+class OpeningNotFoundTest(unittest.TestCase):
+    """2026-12-13 requester decision A: no prose opening outside page chrome
+    means the answer-first signal is unknown: citability is not assessed and
+    no recommendation is ranked for it."""
+
+    TITLE = "No extractable answer up top"
+
+    def test_no_prose_opening_is_not_assessed(self):
+        result = score_geo(crawl(dict(STRONG, first_paragraph="", opening_found=False)))
+        self.assertNotIn(self.TITLE, [r["title"] for r in result["geo_recommendations"]])
+        self.assertIn({"dimension": "citability", "check": "answer_first"},
+                      [{k: e[k] for k in ("dimension", "check")} for e in result["not_assessed"]])
+        self.assertIsNone(result["geo_dimensions"]["citability"])
+        # Nothing was deducted for the unknown opening.
+        self.assertEqual(result["geo_score"], score_geo(crawl(STRONG))["geo_score"])
+
+    def test_a_found_short_opening_still_deducts(self):
+        result = score_geo(crawl(dict(STRONG, first_paragraph="Apple is committed to your privacy.", opening_found=True)))
+        self.assertIn(self.TITLE, [r["title"] for r in result["geo_recommendations"]])
+        self.assertEqual(result["geo_dimensions"]["citability"], 60)
+
+    def test_crawls_without_the_field_keep_their_behavior(self):
+        result = score_geo(crawl(WEAK))
+        self.assertIn(self.TITLE, [r["title"] for r in result["geo_recommendations"]])
+
+
 if __name__ == "__main__":
     unittest.main()

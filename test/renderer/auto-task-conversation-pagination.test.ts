@@ -9,6 +9,25 @@ const ipcSource = fs.readFileSync(path.join(root, 'src/main/ipc/index.ts'), 'utf
 const html = fs.readFileSync(path.join(root, 'src/renderer/index.html'), 'utf8');
 
 describe('automation execution-history pagination', () => {
+  it('refreshes a renamed task in every cached automation history without changing offsets', () => {
+    const context = vm.createContext({
+      createLogger: () => ({ warn() {} }),
+      document: { readyState: 'loading', addEventListener() {} },
+      window: { addEventListener() {} },
+    });
+    vm.runInContext(rendererSource, context);
+    const pages = vm.runInContext(`
+      _autoTaskConversationPages.set('one', { items: [{ conversation_id: 'shared', title: 'Before' }], nextOffset: 3 });
+      _autoTaskConversationPages.set('two', { items: [{ conversation_id: 'shared', title: 'Before' }, { conversation_id: 'other', title: 'Other' }], nextOffset: null });
+      _autoUpdateCachedConversation({ conversation_id: 'shared', title: 'After' });
+      Array.from(_autoTaskConversationPages.values());
+    `, context);
+    expect(pages).toEqual([
+      { items: [{ conversation_id: 'shared', title: 'After' }], nextOffset: 3 },
+      { items: [{ conversation_id: 'shared', title: 'After' }, { conversation_id: 'other', title: 'Other' }], nextOffset: null },
+    ]);
+  });
+
   it('shows loading for uncached local history, reports failure and recovers on retry', async () => {
     let release!: (value: unknown) => void;
     const warn = vi.fn();

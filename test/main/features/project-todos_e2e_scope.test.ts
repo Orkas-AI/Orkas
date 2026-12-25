@@ -27,6 +27,10 @@ beforeEach(async () => {
   const profile = await auth.addApiKey('anthropic', 'synthetic-no-network-key', 'Fixture');
   await auth.addEntry({ provider: 'anthropic', model: 'claude-opus-4-8', profileId: profile.profileId });
   cid = (await (await import('../../../src/main/features/chats')).createConversation(uid, { title: 'Release work' })).conversation_id;
+});
+
+// Keep setup of the session and the cold runner import independently bounded.
+beforeEach(async () => {
   const { buildRunner } = await import('../../../src/main/model/core-agent/runner');
   const built = await buildRunner({ sessionId: 'gconv-project-todo-scope', userId: uid, cid });
   tools = (built.runner as any).tools;

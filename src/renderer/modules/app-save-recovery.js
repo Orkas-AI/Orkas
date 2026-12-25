@@ -1,4 +1,4 @@
-// All authoring surfaces share the same explicit export/clear recovery flow.
+// Shared recovery and validation feedback for manual app saves.
 (function () {
   'use strict';
   async function save(channel, payload, label) {
@@ -35,5 +35,24 @@
       recovery: { appId: impact.appId, clearVersion: impact.version, clearFingerprint: impact.fingerprint },
     });
   }
-  window.OrkasAppSave = { save };
+  function showValidationError(result, label) {
+    if (result?.ok !== false || typeof uiToast !== 'function') return false;
+    if (result.code === 'app_edit_entry_missing') {
+      uiToast(label('apps.save_entry_missing', 'The original app’s entry file is missing from this version.'), { variant: 'error' });
+      return true;
+    }
+    if (result.code === 'app_edit_entry_mismatch') {
+      uiToast(label('apps.save_entry_mismatch', 'The selected entry file differs from the original app’s entry file.'), { variant: 'error' });
+      return true;
+    }
+    if (result.code !== 'app_invalid_manifest') return false;
+    const field = result.manifestField;
+    const message = field
+      ? label('apps.save_manifest_fix_field', `App not saved. Check ${field} in orkas-app.json and try again.`, { field })
+      : label('apps.save_manifest_invalid', 'App not saved. Fix orkas-app.json and try again.');
+    uiToast(message, { variant: 'error' });
+    return true;
+  }
+
+  window.OrkasAppSave = { save, showValidationError };
 })();

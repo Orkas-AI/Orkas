@@ -54,4 +54,15 @@ describe('ACP diagnostic evidence', () => {
     expect(JSON.stringify(s)).not.toMatch(/private|secret/);
     expect(`ACP ${JSON.stringify(s)}`.length).toBeLessThanOrEqual(500);
   });
+
+  it('identifies a timed-out legacy session load as session recovery after a successful handshake', () => {
+    let now = 100;
+    const d = new AcpDiagnostics(() => now);
+    d.received({ id: 1, result: {} });
+    now += 250;
+    d.sent('session/load');
+    now += 500;
+    expect(d.snapshot('timeout', 'protocol', 'open', null))
+      .toMatchObject({ stage: 'session_resume', stageMs: 500, initAck: true });
+  });
 });

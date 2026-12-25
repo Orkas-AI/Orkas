@@ -1,13 +1,19 @@
 import { Worker } from 'node:worker_threads';
 import * as path from 'node:path';
 import { WS_ROOT } from '../paths';
+import type { FinishedArchive, CliTranscriptIdentity, OldCliReceiptScan, OldCliRunArchive } from './local_agents/archive-maintenance';
 
 export type ProducedPathRecord = { stored: string[]; cited: string[] };
 export type ProducedPathPage = { records: ProducedPathRecord[]; nextCursor: number | null };
 export const HISTORY_REQUEST_MS = 120_000;
 
+type CliArchiveMaintenanceKind = 'cli-deleted-purge' | 'cli-archive-inventory' | 'cli-archive-batch' | 'cli-archive-verify';
+const cleanupCommands = new Set<HistoryCommand['kind']>([
+  'purge', 'deleted-cache-candidates', 'cli-events-purge', 'cli-deleted-purge', 'cli-archive-inventory', 'cli-archive-batch', 'cli-archive-verify',
+]);
+
 export type HistoryCommand = {
-  kind: 'page' | 'window' | 'window-at-message' | 'project' | 'purge' | 'turns' | 'turn-purge' | 'process-page' | 'produced-paths' | 'produced-paths-page';
+  kind: 'page' | 'window' | 'window-at-message' | 'project' | 'purge' | 'turns' | 'turn-purge' | 'process-page' | 'produced-paths' | 'produced-paths-page' | 'deleted-cache-candidates' | 'cli-events-purge' | CliArchiveMaintenanceKind;
   userId: string;
   sourceFile: string;
   cid?: string;
@@ -19,6 +25,14 @@ export type HistoryCommand = {
   messageId?: string;
   processRef?: string;
   processCursor?: number;
+  onlyIfSourceMissing?: boolean;
+  cliArchive?: import('./local_agents/persist').CompletedRunArchive;
+  cliArchiveIds?: string[];
+  cliFinished?: FinishedArchive[];
+  cliArchives?: OldCliRunArchive[];
+  cliTranscript?: string;
+  cliTranscriptIdentity?: CliTranscriptIdentity;
+  cliReceiptScan?: OldCliReceiptScan;
   records?: import('./group_chat/visibility').GroupMessage[];
 };
 
@@ -104,21 +118,22 @@ type HistoryWaiter = {
   resolve: (value: any) => void;
   reject: (error: Error) => void;
   settled: boolean;
+  lane: 'read' | 'cleanup';
 };
 type HistorySlot = {
   worker: ConversationHistoryWorker;
+  lane: HistoryWaiter['lane'];
   active?: HistoryWaiter;
   closing?: Promise<void>;
 };
 
-/** Persisted history has locator-only commands. Keep waiters here rather than
- * behind a busy Worker's raw parse/projection, with the original global cap.
+/** One maintenance worker handles scans and unlinks independently of paging.
  * Same-user/source commands own their key until completion or actual exit. */
 class PersistedHistoryQueue {
   private slots: HistorySlot[] = [];
   private queue: HistoryWaiter[] = [];
   private activeKeys = new Set<string>();
-  private pending = 0;
+  private pending = { read: 0, cleanup: 0 };
   private stopped = false;
   private closing?: Promise<void>;
   private growth?: NodeJS.Timeout;
@@ -126,15 +141,16 @@ class PersistedHistoryQueue {
 
   request<T>(command: HistoryCommand, deadline: number): Promise<T> {
     if (this.stopped) return Promise.reject(new Error('Conversation history worker stopped'));
-    if (this.pending >= 128) return Promise.reject(new Error('Conversation history worker busy'));
+    const lane = cleanupCommands.has(command.kind) ? 'cleanup' : 'read';
+    if (this.pending[lane] >= (lane === 'cleanup' ? 32 : 128)) return Promise.reject(new Error('Conversation history worker busy'));
     const remaining = deadline - performance.now();
     if (remaining <= 0) return Promise.reject(new Error('Conversation history deadline exceeded'));
     const sourceFile = path.resolve(command.sourceFile);
-    this.pending++;
+    this.pending[lane]++;
     return new Promise((resolve, reject) => {
       const job: HistoryWaiter = { command: { ...command, sourceFile },
         key: JSON.stringify([command.userId, sourceFile]), deadline,
-        resolve, reject, settled: false };
+        resolve, reject, settled: false, lane };
       // Waiting and execution consume one budget, not a fresh timeout per slot.
       job.timer = setTimeout(() => this.expire(job), remaining);
       job.timer.unref();
@@ -147,7 +163,7 @@ class PersistedHistoryQueue {
     if (job.settled) return;
     job.settled = true;
     clearTimeout(job.timer);
-    this.pending--;
+    this.pending[job.lane]--;
     if (error) job.reject(error);
     else job.resolve(value);
   }
@@ -202,23 +218,33 @@ class PersistedHistoryQueue {
       if (!slot.worker.available) void this.retire(slot).catch(() => {});
     }
     while (this.queue.length) {
-      const index = this.queue.findIndex(job => !this.activeKeys.has(job.key));
+      const readers = this.slots.filter(slot => slot.lane === 'read');
+      const cleaners = this.slots.filter(slot => slot.lane === 'cleanup');
+      const available = (slot: HistorySlot) => !slot.active && !slot.closing && slot.worker.available;
+      const reader = readers.find(available);
+      const cleaner = cleaners.find(available);
+      const blockedKeys = new Set<string>();
+      const index = this.queue.findIndex(job => {
+        if (this.activeKeys.has(job.key) || blockedKeys.has(job.key)) return false;
+        const ready = job.lane === 'cleanup' ? cleaner || !cleaners.length
+          : reader || !readers.length || (readers.length < 2 && this.growReady);
+        if (ready) return true;
+        // A later read of this source must not overtake its queued purge.
+        blockedKeys.add(job.key);
+        if (job.lane === 'read' && readers.length === 1 && !this.growth) {
+          // Warm reads usually finish before a second bootstrap pays for itself.
+          this.growth = setTimeout(() => { this.growth = undefined; this.growReady = true; this.pump(); }, 25);
+          this.growth.unref();
+        }
+        return false;
+      });
       if (index < 0) return;
       const job = this.queue[index];
       if (performance.now() >= job.deadline) { this.expire(job); continue; }
-      let slot = this.slots.find(current => !current.active && !current.closing && current.worker.available);
-      if (!slot && this.slots.length < 2) {
-        // Warm reads usually release the first slot before another bootstrap
-        // pays for itself. Keep this wait inside the job's total deadline.
-        if (this.slots.length && !this.growReady) {
-          if (!this.growth) {
-            this.growth = setTimeout(() => { this.growth = undefined; this.growReady = true; this.pump(); }, 25);
-            this.growth.unref();
-          }
-          return;
-        }
+      let slot = job.lane === 'cleanup' ? cleaner : reader;
+      if (!slot) {
         try {
-          slot = { worker: new ConversationHistoryWorker() };
+          slot = { worker: new ConversationHistoryWorker(), lane: job.lane };
           this.slots.push(slot);
         } catch {
           this.queue.splice(index, 1);
@@ -226,10 +252,11 @@ class PersistedHistoryQueue {
           continue;
         }
       }
-      if (!slot) return;
-      clearTimeout(this.growth);
-      this.growth = undefined;
-      this.growReady = false;
+      if (job.lane === 'read') {
+        clearTimeout(this.growth);
+        this.growth = undefined;
+        this.growReady = false;
+      }
       this.queue.splice(index, 1);
       slot.active = job;
       this.activeKeys.add(job.key);

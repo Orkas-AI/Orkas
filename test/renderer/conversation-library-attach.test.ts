@@ -39,7 +39,7 @@ function harness(invoke: ReturnType<typeof vi.fn>) {
     uiAlert,
   });
   const functions = [
-    '_chatAttachList', '_chatAttachRevision', '_chatAttachMarkMutation',
+    '_queueAttachmentOptions', '_chatAttachList', '_chatAttachRevision', '_chatAttachMarkMutation',
     '_chatAttachBeginOperation', '_chatAttachHasPendingWork', '_chatAttachTryBeginSend',
     '_chatAttachSet', '_chatAttachRenderChips', '_chatMediaUrl', '_addReadyDraftAttachment',
   ].map(name => declaration(`function ${name}(`));
@@ -64,6 +64,7 @@ function harness(invoke: ReturnType<typeof vi.fn>) {
     remove: (index: number) => context._chatAttachRemove('main_chat', index),
     beginSend: () => context._chatAttachTryBeginSend('main_chat'),
     apiFetch,
+    context,
     uiAlert,
     warn, focus, consume,
     select: (scope: string) => context._triggerLibraryFile({
@@ -75,6 +76,19 @@ function harness(invoke: ReturnType<typeof vi.fn>) {
 const imported = { ok: true, info: { name: 'note.md', kind: 'text', bytes: 4, mtime: 1 } };
 
 describe('Library attachment draft lifecycle', () => {
+  it.each(['global', 'project'])('keeps the displaced draft safe during %s Library selection and removal', async scope => {
+    const invoke = vi.fn().mockResolvedValue(imported);
+    const fixture = harness(invoke);
+    fixture.context._queueComposerEditFor = () => ({ previous: { attachments: [{ name: 'note.md' }] } });
+    fixture.context._libraryPickerDraftCidFor = () => 'library-edit';
+    await fixture.select(scope);
+    expect(invoke.mock.calls[0][1]).toMatchObject({ cid: 'library-edit', displacedNames: ['note.md'] });
+    // An older editor may have stored the displaced name without a reuse marker.
+    await fixture.context._chatAttachRemove('library-edit', 0);
+    expect(fixture.names('library-edit')).toEqual([]);
+    expect(fixture.apiFetch).not.toHaveBeenCalled();
+  });
+
   it('keeps consecutive Library selections in user order when the first import finishes last', async () => {
     let release!: (value: typeof imported) => void;
     const invoke = vi.fn().mockImplementationOnce(() => new Promise(resolve => { release = resolve; }))

@@ -66,6 +66,8 @@ export function createToolSurfaceController(input: {
    * available executor. Hosts may retain a broader dormant executor set for
    * explicit runtime grants without advertising those tools to tool_load. */
   dynamicLoadableToolNames?: readonly string[];
+  /** Extra host context returned only on successful group loads. */
+  contextByGroup?: Partial<Record<ToolGroupId, string>>;
   configuredGroups?: readonly string[];
   hostPreloadGroups?: readonly string[];
   /** Mutable, host-owned current-turn grants. Trusted ingress may extend this
@@ -93,7 +95,7 @@ export function createToolSurfaceController(input: {
     (input.dynamicLoadableToolNames ?? input.availableToolNames)
       .filter((name) => available.has(name)),
   );
-  const dynamicLoading = input.dynamicLoading !== false;
+  const allowLoading = input.dynamicLoading !== false;
   const allowLegacyAll = input.allowLegacyAll !== false;
   const dynamicLoadPolicy = input.dynamicLoadPolicy ?? 'loadable';
   const acceptsDynamicGroup = (id: ToolGroupId): boolean => (
@@ -101,7 +103,7 @@ export function createToolSurfaceController(input: {
       ? isAgentFallbackToolGroup(id)
       : isLoadableToolGroup(id)
   );
-  const legacy = !input.scopedEligible || (dynamicLoading && allowLegacyAll && (
+  const legacy = !input.scopedEligible || (allowLoading && allowLegacyAll && (
     configuredToolLoadingMode() === 'legacy'
     || input.restoredState?.mode === 'legacy_all'
     || input.preserveLegacySession === true
@@ -137,13 +139,6 @@ export function createToolSurfaceController(input: {
   // Dynamic loads are deliberately scoped to this controller, which is built
   // once per user turn. Persisted v1/v2 groups are ignored so an optional tool
   // must be selected again on a later turn.
-  const dynamicGroupCandidates = dynamicLoadPolicy === 'agent-dependency'
-    ? AGENT_FALLBACK_TOOL_GROUP_IDS
-    : LOADABLE_TOOL_GROUP_IDS;
-  const availableDynamicGroupRefs = dynamicGroupCandidates.filter((group) => (
-    toolNamesForGroups([group]).some((name) => dynamicLoadable.has(name))
-  ));
-  const availableDynamicGroups = new Set(availableDynamicGroupRefs);
   let turnLoadedGroupRefs: ToolGroupId[] = [];
   let loadCalls = 0;
   const toolLoadActivatedToolNames = new Set<string>();
@@ -170,6 +165,23 @@ export function createToolSurfaceController(input: {
     runtimeGrantedGroupRefs,
     turnLoadedGroupRefs,
   );
+  // Freeze discovery at turn start so repeated dynamic loads stay idempotent.
+  // An Agent may also be missing the directory for an exposed Connector.
+  const candidates = dynamicLoadPolicy === 'agent-dependency'
+    ? AGENT_FALLBACK_TOOL_GROUP_IDS
+    : LOADABLE_TOOL_GROUP_IDS;
+  const availableDynamicGroupRefs = candidates.filter((group) => {
+    const addsContext = dynamicLoadPolicy === 'agent-dependency' && !!input.contextByGroup?.[group]?.trim();
+    return toolNamesForGroups([group]).some((name) =>
+      dynamicLoadable.has(name) && (!active.has(name) || addsContext));
+  });
+  const availableDynamicGroups = new Set(availableDynamicGroupRefs);
+  const dynamicLoading = allowLoading && availableDynamicGroupRefs.length > 0;
+  if (!dynamicLoading && dynamicLoadPolicy === 'agent-dependency') {
+    required.delete('tool_load');
+    active.delete('tool_load');
+  }
+
   const refreshRuntimeGrants = (): void => {
     const key = JSON.stringify(input.runtimeGrantedGroups ?? []);
     if (key === runtimeGrantedGroupsKey) return;
@@ -218,10 +230,12 @@ export function createToolSurfaceController(input: {
       return [...effectiveGroupRefs];
     },
     loadableGroups: () => dynamicLoading ? [...availableDynamicGroupRefs] : [],
-    loadableGroupsForTool: (name) => dynamicLoading && dynamicLoadable.has(name)
-      ? (getToolCatalogEntry(name)?.loadGroups ?? [])
-        .filter((group) => availableDynamicGroups.has(group))
-      : [],
+    loadableGroupsForTool: (name) => {
+      refreshRuntimeGrants();
+      if (!dynamicLoading || !dynamicLoadable.has(name)) return [];
+      if (active.has(name)) return [];
+      return (getToolCatalogEntry(name)?.loadGroups ?? []).filter((group) => availableDynamicGroups.has(group));
+    },
     runtimeStats: () => ({
       loadCalls,
       newlyLoadedGroups: [...turnLoadedGroupRefs],
@@ -306,9 +320,15 @@ export function createToolSurfaceController(input: {
           if (!activeBeforeLoad.has(name)) toolLoadActivatedToolNames.add(name);
         }
       }
+      const context: Partial<Record<ToolGroupId, string>> = {};
+      for (const group of requested) {
+        const value = input.contextByGroup?.[group]?.trim();
+        if (value) context[group] = value;
+      }
       return {
         content: JSON.stringify({
           ok: unavailable.length === 0,
+          ...(Object.keys(context).length ? { loaded_group_context: context } : {}),
           newly_loaded: newlyLoaded,
           already_loaded: alreadyLoaded,
           unavailable,
@@ -344,13 +364,7 @@ function recomputeActive(
   return active;
 }
 
-export function createToolLoadTool(
-  controller: ToolSurfaceController,
-  options: {
-    /** Bounded host context that lets the model use a group immediately after loading it. */
-    contextByGroup?: Partial<Record<ToolGroupId, string>>;
-  } = {},
-): AgentTool {
+export function createToolLoadTool(controller: ToolSurfaceController): AgentTool {
   const policy = controller.dynamicLoadPolicy;
   const allowedGroups = controller.loadableGroups();
   const description = policy === 'agent-dependency'
@@ -376,32 +390,7 @@ export function createToolLoadTool(
     },
     async execute(raw) {
       const groups = Array.isArray(raw?.groups) ? raw.groups : [];
-      const result = controller.load(groups);
-      if (result.isError || !options.contextByGroup || typeof result.content !== 'string') {
-        return result;
-      }
-      const activeGroups = new Set(expandToolGroups(controller.loadedGroups()));
-      const loadedGroupContext: Partial<Record<ToolGroupId, string>> = {};
-      for (const rawGroup of groups) {
-        const group = typeof rawGroup === 'string' ? rawGroup.trim() as ToolGroupId : undefined;
-        const context = group ? options.contextByGroup[group]?.trim() : '';
-        if (group && context && activeGroups.has(group)) loadedGroupContext[group] = context;
-      }
-      if (!Object.keys(loadedGroupContext).length) return result;
-      try {
-        const receipt = JSON.parse(result.content) as Record<string, unknown>;
-        return {
-          ...result,
-          content: JSON.stringify({
-            ...receipt,
-            loaded_group_context: loadedGroupContext,
-          }),
-        };
-      } catch {
-        // Controller receipts are JSON by contract. Preserve the original
-        // result if a future controller implementation violates that shape.
-        return result;
-      }
+      return controller.load(groups);
     },
   };
 }

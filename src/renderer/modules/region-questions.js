@@ -5,7 +5,9 @@
   let editor = null;
   let sourceOpenEpoch = 0, referenceEpoch = 0;
   const tt = key => t('region_questions.' + key);
-  const statusKeys = { queued: 'chat.task_status_queued', running: 'chat.task_status_running', completed: 'chat.task_status_done', failed: 'chat.task_status_failed', cancelled: 'chat.task_status_cancelled' };
+  const statusKeys = { queued: 'chat.task_status_queued', running: 'chat.task_status_running',
+    waiting_input: 'chat.task_status_waiting_input', completed: 'chat.task_status_done',
+    failed: 'chat.task_status_failed', stopped: 'chat.task_status_stopped', cancelled: 'chat.task_status_cancelled' };
   async function call(action, payload = {}) {
     const response = await window.orkas.invoke('regionQuestions.call', { action, ...payload });
     if (!response?.ok) throw Object.assign(new Error('region_unavailable'), { code: response?.code });
@@ -275,10 +277,21 @@
         if (batchViewActive(view)) for (const subscriber of liveSubscribers(view)) subscriber.error(error);
       } finally {
         view.inFlight = null;
-        if (pending) scheduleBatchView(view, 2000);
+        if (view.refreshRequested) {
+          view.refreshRequested = false;
+          scheduleBatchView(view, 0);
+        } else if (pending) scheduleBatchView(view, 2000);
       }
     })();
     return view.inFlight;
+  }
+  function taskChanged(cid, task) {
+    const view = batchViews.get(task.source_msg_id);
+    if (!view || view.cid !== cid || !batchViewActive(view)) return;
+    if (view.inFlight) { view.refreshRequested = true; return; }
+    clearTimeout(view.timer);
+    view.timer = undefined;
+    scheduleBatchView(view, 0);
   }
   function decorate(row, message, cid) {
     const batchId = message.region_batch_id || message.region_item?.batchId;
@@ -310,10 +323,22 @@
               : item.errorCode === 'cancelled' ? t('chat.task_status_cancelled')
               : statusKeys[item.status] ? t(statusKeys[item.status]) : tt('unknown')));
           if (!item.region.hasText) line.append(node('span', '', tt('no_text')));
-          if (item.status === 'failed' && !batch.cancelled) line.append(button(t('chat.retry_btn'), async event => {
+          if (item.status === 'waiting_input' && message.region_item && item.replyMessageId && item.replyMessageId === message.id
+            && !message.form && !batch.cancelled) {
+            line.append(button(t('new_chat.home.action.reply'), () => _stageRegionQuestionReply(row, message, cid)));
+          }
+          if (item.status === 'failed' && item.failedAttemptId && !batch.cancelled) line.append(button(t('chat.retry_btn'), async event => {
             const btn = event.currentTarget; btn.disabled = true;
-            try { await call('retry', { cid, batchId, regionId: item.region.id }); await refreshBatchView(view, true); }
-            catch (error) { await uiAlert(errorText(error)); btn.disabled = false; }
+            try {
+              await call('retry', { cid, batchId, regionId: item.region.id, failedAttemptId: item.failedAttemptId });
+              await refreshBatchView(view, true);
+            }
+            catch (error) {
+              if (['stale_attempt', 'item_not_failed', 'batch_cancelled'].includes(error?.code)) {
+                await refreshBatchView(view, true);
+              } else await uiAlert(errorText(error));
+              btn.disabled = false;
+            }
           }));
           box.append(line);
         }
@@ -337,7 +362,7 @@
       register(controller) { editor = controller; if(!_viewerEditController)_viewerEditController = controller; },
       unregister(controller) { if (editor === controller) editor = null; if(_viewerEditController===controller)_viewerEditController=null; } });
   }
-  window.RegionQuestions = { mount: inlineMount, decorate, reference, openSource, submitToConversation, hasSavedQuestions, manageDrafts,
+  window.RegionQuestions = { mount: inlineMount, decorate, reference, openSource, submitToConversation, hasSavedQuestions, manageDrafts, taskChanged,
     isMounted: host => editor?.host === host,
     isEditing: () => editor?.isEditing() || false,
     hasUnsavedEdit: () => editor?.hasUnsavedEdit() || false,

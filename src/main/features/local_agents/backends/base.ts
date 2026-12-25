@@ -18,6 +18,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import * as path from 'node:path';
 import { createLogger } from '../../../logger.js';
+import type { AgentTimeoutKind } from '../../../util/agent-execution-budget.js';
 import { buildCliSpawnEnv, resolveCliCommand } from '../spawn-command.js';
 import type { LocalCliPermissionPolicy } from '../registry.js';
 
@@ -34,6 +35,7 @@ export type LocalEventType =
   | 'process-info'
   | 'text-delta'
   | 'commentary-finalized'
+  | 'message-commentary'
   | 'async-message'
   | 'thinking'
   | 'tool-event'
@@ -61,12 +63,27 @@ const FILE_READ_TOOL_NAMES = new Set([
   'view',
 ]);
 
-/** True when a tool result's media came from reading a file rather than
- *  producing one. Unknown tool names return false so genuinely generated
- *  media is never dropped. */
-export function isFileReadToolName(name: unknown): boolean {
+/** Orkas's own browser tool, as registered by bin/orkas-bridge.cjs on the
+ *  `orkas` MCP server. */
+export const ORKAS_BRIDGE_BROWSER_TOOL = 'inner_browser';
+
+// Match complete CLI labels. Another MCP server can legitimately use the
+// same unqualified tool name or include it in a longer generator name.
+const BROWSER_TOOL_NAMES = new Set([
+  ORKAS_BRIDGE_BROWSER_TOOL,
+  `mcp__orkas__${ORKAS_BRIDGE_BROWSER_TOOL}`,
+  `orkas_${ORKAS_BRIDGE_BROWSER_TOOL}`,
+  `${ORKAS_BRIDGE_BROWSER_TOOL} (orkas mcp server)`,
+]);
+
+/** True when a tool result's image is something the agent LOOKED AT — a file
+ *  it read or a browser page it captured to check — rather than media it
+ *  produced. Unknown tool names return false so genuinely generated media is
+ *  never dropped. */
+export function isInspectionToolName(name: unknown): boolean {
   if (typeof name !== 'string') return false;
-  return FILE_READ_TOOL_NAMES.has(name.trim().toLowerCase());
+  const normalized = name.trim().toLowerCase();
+  return FILE_READ_TOOL_NAMES.has(normalized) || BROWSER_TOOL_NAMES.has(normalized);
 }
 
 export interface LocalEvent {
@@ -76,6 +93,7 @@ export interface LocalEvent {
    *    process-info:       { pid, cwd, cmd, args, sessionId? }
    *    text-delta:         { text, phase?: 'pending'|'commentary'|'final_answer', itemId? }
    *    commentary-finalized: { text } // prior pending text moved to the process rail
+   *    message-commentary: { itemId } // this native message also calls a tool, so its text is a working note
    *    async-message:      { text, itemId, questions: LocalCliAsyncQuestion[] }
    *    thinking:           { text?, summary? } backend-side;
    *                        { chars, summary?, itemId?, heartbeat?, synthetic? } after the
@@ -86,10 +104,13 @@ export interface LocalEvent {
    *                        // private adapter payload; runner materializes or sanitizes it;
    *                        // normalized remote items retain uri and may name a stable background cache target
    *    stderr-line:        { line, nativeLog?: { level, source, timestamp } } // runner-validated metadata; no raw message
-   *    status:             { status, usage?, resultBoundary? }
+   *    status:             { status, usage?, resultBoundary?, toolUseId? }
  *                        // usage carried for status:'usage' running counters;
  *                        // resultBoundary marks Claude's completed reply that
- *                        // hands the run to live background tasks
+ *                        // hands the run to live background tasks; it is
+ *                        // omitted while a task the main thread launched is
+ *                        // still live (that text is a waiting note).
+ *                        // toolUseId names the call that started a task run
    *    file-change:        { paths: string[], scope?: 'conversation-media', source?: string }
    *                        // CLI-native file metadata, or host-materialized media output
    *    log:                { level: 'debug'|'info'|'warn'|'error', message, source? }
@@ -104,12 +125,29 @@ export interface LocalEvent {
    *                                  'missing_cli', error?, durationMs?, sessionId?, usage?,
    *                                  nativeError?: string (adapter-only protocol detail, consumed by runner),
    *                                  exitCode?, protocolRecordCount?, protocolErrorSeen?,
+ *                                  outputPhase?: 'final_answer'|'commentary' (Codex terminal body),
    *                                  finalMessageText?: string (Claude's last native result),
    *                                  timeoutPhase?: 'foreground'|'background',
+   *                                  timeoutKind?: CliTimeoutKind,
    *                                  failureKind?: 'cli_spawn'|'cli_protocol', retrySafe?: boolean,
    *                                  bootstrapTimeout?: boolean (Codex control-call deadline) }
    */
   [key: string]: unknown;
+}
+
+const CLI_SYSTEM_CODES = new Set([
+  'ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'EINVAL', 'ENOEXEC', 'E2BIG', 'ENAMETOOLONG',
+  'EMFILE', 'ENFILE', 'ENOMEM', 'EAGAIN', 'EBUSY', 'ETXTBSY', 'EIO', 'EPIPE', 'ESRCH',
+]);
+
+// ChildProcess can emit an error after a successful spawn, e.g. on kill.
+// Never copy the syscall (it can contain the executable) or error message.
+export function cliProcessErrorFacts(error: NodeJS.ErrnoException, hasPid: boolean) {
+  const code = error.code;
+  return {
+    failureSource: hasPid ? 'process_error' : 'spawn_error',
+    ...(typeof code === 'string' && CLI_SYSTEM_CODES.has(code) ? { systemCode: code } : {}),
+  };
 }
 
 export function rpcErrorMessage(error: unknown): string | undefined {
@@ -120,10 +158,6 @@ export function rpcErrorMessage(error: unknown): string | undefined {
 /** Host decision scope. `allow_run` is owned by Orkas and must never be
  * translated into a durable/native CLI-session grant. */
 export type LocalCliPermissionDecision = 'allow_once' | 'allow_run' | 'deny';
-
-/** Orkas's own browser tool, as registered by bin/orkas-bridge.cjs on the
- *  `orkas` MCP server. */
-export const ORKAS_BRIDGE_BROWSER_TOOL = 'inner_browser';
 
 export interface LocalCliPermissionRequest {
   /** Opaque upstream request id used only for the persisted process rail. */
@@ -626,6 +660,47 @@ export function levelOrInfo(raw: unknown): 'debug' | 'info' | 'warn' | 'error' {
   if (s === 'warn' || s === 'warning') return 'warn';
   if (s === 'error' || s === 'err' || s === 'fatal') return 'error';
   return 'info';
+}
+
+export type CliTimeoutKind = AgentTimeoutKind | 'session_start' | 'request_ack';
+const CLI_STARTUP_TIMEOUT_MS = 60_000;
+
+/** One bounded, content-free snapshot of the control calls preceding a task. */
+export function createCliStartupTrace<Stage extends string>(initialStage: Stage) {
+  let stage = initialStage;
+  let stageStarted = performance.now();
+  const elapsedMs: Partial<Record<Stage, number>> = {};
+  return {
+    enter(nextStage: Stage) {
+      const now = performance.now();
+      if (nextStage !== stage) elapsedMs[stage] = Math.round(now - stageStarted);
+      stage = nextStage;
+      stageStarted = now;
+    },
+    snapshot() {
+      return {
+        startupStage: stage,
+        startupElapsedMs: { ...elapsedMs, [stage]: Math.round(performance.now() - stageStarted) },
+      };
+    },
+  };
+}
+
+/** Give protocol startup one short budget, without preempting a tighter task deadline. */
+export function armCliStartupTimeout(
+  opts: Pick<BackendRunOptions, 'timeoutMs' | 'deadlineAt'>,
+  expire: () => void,
+  overrideMs?: number,
+): ReturnType<typeof setTimeout> | undefined {
+  const timeoutMs = overrideMs && Number.isFinite(overrideMs) && overrideMs > 0 ? overrideMs : CLI_STARTUP_TIMEOUT_MS;
+  const startedAt = Date.now();
+  const deadline = Math.min(opts.deadlineAt ?? Infinity, startedAt + opts.timeoutMs);
+  if (startedAt + timeoutMs >= deadline) return undefined;
+  const timer = setTimeout(() => {
+    if (Date.now() < deadline) expire();
+  }, timeoutMs);
+  timer.unref?.();
+  return timer;
 }
 
 /**

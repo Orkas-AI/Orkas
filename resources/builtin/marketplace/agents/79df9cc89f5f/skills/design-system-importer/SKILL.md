@@ -33,7 +33,7 @@ Do not load or recreate an entire external design system.
 
 ## Extract compact tokens
 
-Put these straight into the page's CSS and motion; do not write a design document:
+Use the selected tokens for the video’s design, CSS and motion.
 
 - Colours: background, surface, text, muted, primary accent, optional secondary accent, with the intended contrast.
 - Type: display, body, data or label, caption roles; scale and weight intent. Do not rely on fonts that are not available.

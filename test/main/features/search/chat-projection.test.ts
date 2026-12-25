@@ -107,3 +107,20 @@ it('rejects valid but oversized stored, header and inflated data before returnin
   const inflated = fixture({}, ['needle ' + 'x'.repeat(64 * 1024 * 1024)]);
   expect(projectEncodedChatSnippet(inflated, ['needle'])).toBeUndefined();
 });
+
+it('shares public process content while preserving both full-event and content-only matches', () => {
+  const evidence = Array.from({ length: 5000 }, (_, i) => (i * 7919).toString(36)).join(' "quoted"\n');
+  const record = { id: 'proof', text: 'answer', process: [
+    { type: 'progress', text: 'early ' + evidence },
+    { type: 'event', event: { stream: 'thinking', data: { output: 'private' } } },
+    { type: 'event', event: { stream: 'tool', data: { name: 'metadataonly', output: 'late ' + evidence } } },
+    { type: 'event', event: { stream: 'tool', data: { input: { query: 'structured' } } } },
+  ] };
+  const { text, payload } = buildChatProjection(record);
+  expect(text).toBe(historyRecordText(record, true));
+  // Compare to one compressed copy of the actual public trail, including metadata.
+  expect(payload!.length).toBeLessThan(deflateRawSync(JSON.stringify(text), { level: 1 }).length * 1.3);
+  for (const tokens of [['answer'], ['metadataonly'], ['early'], ['late', 'quoted'], ['structured'], ['missing']]) {
+    expect(projectEncodedChatSnippet(payload!, tokens)).toEqual(projectChatSnippet(record, tokens));
+  }
+});

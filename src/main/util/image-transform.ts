@@ -4,6 +4,7 @@
  * Preserve color in model inputs while bounding image dimensions and JPEG
  * quality. User feedback only compresses upload payloads when useful.
  */
+import { encodeImagePreview } from './sharp-runtime';
 
 export interface ImageTransformOpts {
   /** Long-edge pixel cap. Default 1024. */
@@ -71,6 +72,18 @@ function loadJimp(): Promise<any> {
   return _jimpPromise;
 }
 
+function hasAvifBrand(buf: Buffer): boolean {
+  if (buf.length < 16 || buf.toString('ascii', 4, 8) !== 'ftyp') return false;
+  // Inspect only the bounded file-type box, never search compressed image data.
+  const end = Math.min(buf.readUInt32BE(0), buf.length, 256);
+  for (let offset = 8; offset + 4 <= end; offset += 4) {
+    if (offset === 12) continue; // minor version, not a compatible brand
+    const brand = buf.toString('ascii', offset, offset + 4);
+    if (brand === 'avif' || brand === 'avis') return true;
+  }
+  return false;
+}
+
 function flattenAlphaOnWhite(Jimp: any, img: any): { image: any; flattened: boolean } {
   if (typeof img.hasAlpha !== 'function' || !img.hasAlpha()) {
     return { image: img, flattened: false };
@@ -93,6 +106,15 @@ export async function toCompressedJpeg(
   }
   const maxDim = Math.max(64, opts.maxDim ?? 1024);
   const quality = Math.min(100, Math.max(1, opts.quality ?? 70));
+
+  // Jimp cannot decode WebP/AVIF. Route by content, including mislabeled files,
+  // through the existing isolated worker for a single bounded JPEG conversion.
+  if ((buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') || hasAvifBrand(buf)) {
+    const { data, info, sourceWidth, sourceHeight } = await encodeImagePreview(buf, {
+      maxDim: Math.trunc(maxDim), quality: Math.round(quality),
+    });
+    return { buf: data, mimeType: 'image/jpeg', sourceWidth, sourceHeight, width: info.width, height: info.height };
+  }
 
   const Jimp: any = await loadJimp();
   let img: any = await Jimp.read(buf);

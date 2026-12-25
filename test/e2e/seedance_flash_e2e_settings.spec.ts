@@ -4,7 +4,10 @@ import { expect, test } from './fixtures/orkas';
 // Real settings/IPC/persistence; synthetic credentials never call a paid provider.
 
 for (const language of ['en', 'zh'] as const) {
-  test(`configures Flash and Wan, recovers Cloud input and retains selections after restart (${language})`, async ({ orkas }, info) => {
+  for (const [name, model] of [
+    ['Seedance 2.5 Flash', 'doubao-seedance-2-5-flash'],
+    ['Seedance 2.6', 'doubao-seedance-2-6-261215'],
+  ] as const) test(`configures ${name} and Wan, recovers Cloud input and retains selections after restart (${language})`, async ({ orkas }, info) => {
     const open = async (page: import('@playwright/test').Page) => {
       await page.locator('#settings-btn').click();
       await page.locator('.settings-tab[data-settings-tab="credentials"]').click();
@@ -25,14 +28,14 @@ for (const language of ['en', 'zh'] as const) {
     await open(page);
     await page.locator('[data-settings-add="video"]').click();
     await page.locator('#settings-video-provider .ai-select-trigger').click();
-    const option = page.locator('.ai-select-popover:visible .ai-select-item', { hasText: 'Seedance 2.5 Flash' });
+    const option = page.locator('.ai-select-popover:visible .ai-select-item', { hasText: name });
     await expect(option).toBeVisible();
-    await page.screenshot({ path: info.outputPath('flash-picker.png') });
+    await page.screenshot({ path: info.outputPath('seedance-picker.png') });
     await option.click();
     await expect(page.locator('#settings-video-key-input')).toHaveAttribute('type', 'password');
     await page.locator('#settings-video-key-input').fill('synthetic-flash-e2e-key');
     await page.locator('#settings-video-add-btn').click();
-    const row = page.locator('#settings-video-entries .entry-row', { hasText: 'Seedance 2.5 Flash' });
+    const row = page.locator('#settings-video-entries .entry-row', { hasText: name });
     await expect(row).toBeVisible();
     await expect(row).not.toContainText('synthetic-flash-e2e-key');
     const id = await row.getAttribute('data-profile-id');
@@ -59,11 +62,11 @@ for (const language of ['en', 'zh'] as const) {
     await expect(page.locator('#settings-video-entries .entry-row', { hasText: 'Wan 3.0 Prime' })).toBeVisible();
     await expect(page.locator('#settings-video-entries')).not.toContainText('synthetic-wan-e2e-key');
     const profiles = await orkas.invoke<{ profiles: Array<{ id: string; model: string }> }>('videoAuth.list');
-    expect(profiles.profiles.find(profile => profile.id === id)?.model).toBe('doubao-seedance-2-5-flash');
+    expect(profiles.profiles.find(profile => profile.id === id)?.model).toBe(model);
     const reopened = await orkas.relaunch();
     await open(reopened);
     await reopened.setViewportSize({ width: 1024, height: 720 });
-    await expect(reopened.locator(`#settings-video-entries [data-profile-id="${id}"]`)).toContainText('Seedance 2.5 Flash');
+    await expect(reopened.locator(`#settings-video-entries [data-profile-id="${id}"]`)).toContainText(name);
     await expect(reopened.locator('#settings-video-entries .entry-row', { hasText: 'Wan 3.0 Prime' })).toBeVisible();
     const after = await orkas.invoke<{ profiles: Array<{id:string;model:string}> }>('videoAuth.list');
     expect(after.profiles).toEqual(profiles.profiles);
@@ -79,6 +82,6 @@ for (const language of ['en', 'zh'] as const) {
     const remaining = await orkas.invoke<{ profiles: Array<{ id: string }> }>('videoAuth.list');
     expect(remaining.profiles.some(profile => profile.id === retiredId)).toBe(false);
 
-    await reopened.screenshot({ path: info.outputPath('flash-configured-narrow.png') });
+    await reopened.screenshot({ path: info.outputPath('seedance-configured-narrow.png') });
   });
 }

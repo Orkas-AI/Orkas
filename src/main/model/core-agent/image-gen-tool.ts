@@ -20,6 +20,7 @@ import { parameterError } from '../../../../bin/tool-parameter-errors.cjs';
 
 import * as path from 'node:path';
 import * as fs from 'node:fs';
+import { Semaphore } from 'async-mutex';
 
 import type { AgentTool, ToolContext, ToolResult } from '#core-agent';
 import { generateImage } from '../../features/image_gen';
@@ -30,8 +31,9 @@ import {
   normalizeImageStringList,
   type ImageReferenceBinding,
 } from '../../features/image_prompt_contract';
-import { isPathAllowed } from '../../util/path-sandbox';
-import { uniquifyPath, renderRenameSignal } from '../../util/uniquify-path';
+import { isPathAllowed, resolveSandboxEntry } from '../../util/path-sandbox';
+import { acquireWithAbort, fileEditLock, type Releaser } from '../../util/locks';
+import { uniquifyPath, reserveUniquePath, renderRenameSignal } from '../../util/uniquify-path';
 import { noteGeneration, regenerationWarning } from '../../util/generation-guard';
 import { getWorkspacePath } from '../../features/user_workspace';
 import { chatAttachmentDirForConversation } from '../../util/project-layout';
@@ -51,11 +53,19 @@ import {
   type ImageProductionServiceAvailability,
 } from '../../features/image_production_services';
 import { IMAGE_STUDIO_AGENT_ID, VIDEO_STUDIO_AGENT_ID } from './tool-catalog';
+import { registerUserSwitchHook } from '../../features/user-switch-hooks';
 
 const log = createLogger('image-gen-tool');
+const videoImageSlots = new Semaphore(2);
+const IMAGE_STOPPED_BEFORE_SEND = 'Image generation stopped before the request was sent.';
+let videoImageAccountVersion = 0;
+registerUserSwitchHook('video-studio-image-generation', () => { videoImageAccountVersion++; });
 
 export interface ImageGenToolOpts {
   userId: string;
+  /** Host marks a user-confirmed canvas remake or draft. */
+  canvasGeneration?: boolean;
+  requireCanvas?: boolean;
   /** Conversation id — extends the path sandbox to allow writing into
    *  the conv's attachment dir (and reading reference images from it). */
   cid?: string;
@@ -104,14 +114,57 @@ function possibleImageOutputPaths(p: string): string[] {
 
 const MAX_REFERENCE_IMAGES = 4;
 
-/** Keep every possible provider-selected extension clear of existing output. */
-function unusedImagePath(requestedAbs: string): string {
-  const { dir, name, ext } = path.parse(requestedAbs);
-  for (let n = 1; n < 10000; n += 1) {
-    const candidate = n === 1 ? requestedAbs : path.join(dir, `${name}-${n}${ext}`);
-    if (!possibleImageOutputPaths(candidate).some((p) => fs.existsSync(p))) return candidate;
-  }
-  throw new Error(`no unused image path under ${dir}`);
+type VideoImageAdmission = {
+  outputAbs: string;
+  roots: string[];
+  accountVersion: number;
+};
+
+function outputOutOfScope(outputAbs: string): ToolResult {
+  return {
+    content: `E_PATH_OUT_OF_SCOPE: output_path is outside the current scope (workspace + attachments): ${outputAbs}`,
+    isError: true,
+  };
+}
+
+function stoppedBeforeDispatch(admission: VideoImageAdmission, signal?: AbortSignal) {
+  return admission.accountVersion !== videoImageAccountVersion || signal?.aborted === true;
+}
+
+function withVideoImageAdmission(
+  opts: ImageGenToolOpts,
+  generate: (input: Record<string, unknown>, ctx: ToolContext, admission?: VideoImageAdmission) => Promise<ToolResult>,
+): NonNullable<AgentTool['execute']> {
+  if (opts.agentId !== VIDEO_STUDIO_AGENT_ID) return generate;
+  return async (input, ctx) => {
+    const output = String(input.output_path ?? '').trim();
+    if (!output || !String(input.prompt ?? '').trim()) return generate(input, ctx);
+    const requestedAbs = resolveAbs(ctx, output);
+    const accountVersion = videoImageAccountVersion;
+    const acquire = (lease: () => Promise<Releaser>) => ctx.signal ? acquireWithAbort(lease, ctx.signal) : lease();
+    const outputLock = fileEditLock(`video-studio-image:${resolveSandboxEntry(requestedAbs)}`);
+    let releaseOutput: Releaser | undefined;
+    let releaseSlot: Releaser | undefined;
+    let claim: Awaited<ReturnType<typeof reserveUniquePath>> | undefined;
+    try {
+      releaseOutput = await acquire(() => outputLock.acquire());
+      releaseSlot = await acquire(async () => (await videoImageSlots.acquire())[1]);
+      if (ctx.signal?.aborted || accountVersion !== videoImageAccountVersion) {
+        return { content: IMAGE_STOPPED_BEFORE_SEND, isError: true };
+      }
+      const roots = allowedRoots(opts);
+      if (!isPathAllowed(requestedAbs, roots)) return outputOutOfScope(requestedAbs);
+      claim = await reserveUniquePath(requestedAbs, () => false, ctx.signal, possibleImageOutputPaths);
+      return await generate(input, ctx, { outputAbs: claim.finalPath, roots, accountVersion });
+    } catch (error) {
+      if (ctx.signal?.aborted && !claim) return { content: IMAGE_STOPPED_BEFORE_SEND, isError: true };
+      throw error;
+    } finally {
+      claim?.release();
+      releaseSlot?.();
+      releaseOutput?.();
+    }
+  };
 }
 
 export function createImageGenTool(opts: ImageGenToolOpts): AgentTool {
@@ -186,7 +239,7 @@ export function createImageGenTool(opts: ImageGenToolOpts): AgentTool {
       },
       required: ['prompt', 'output_path'],
     },
-    async execute(input, ctx) {
+    execute: withVideoImageAdmission(opts, async (input, ctx, admission) => {
       const prompt = String(input.prompt ?? '').trim();
       const outputPathRaw = String(input.output_path ?? '').trim();
       if (!prompt)         return parameterError('prompt is required', ['prompt'], 'required');
@@ -202,17 +255,12 @@ export function createImageGenTool(opts: ImageGenToolOpts): AgentTool {
         : () => false;
       const videoStudioControlled = opts.agentId === VIDEO_STUDIO_AGENT_ID;
       const imageStudioControlled = opts.agentId === IMAGE_STUDIO_AGENT_ID;
-      const unique = videoStudioControlled
-        ? { finalPath: unusedImagePath(requestedAbs), renamed: false }
+      const unique = admission
+        ? { finalPath: admission.outputAbs, renamed: false }
         : await uniquifyPath(requestedAbs, isMine);
       const { finalPath: outputAbs, renamed } = unique;
-      const roots = allowedRoots(opts);
-      if (!isPathAllowed(outputAbs, roots)) {
-        return {
-          content: `E_PATH_OUT_OF_SCOPE: output_path is outside the current scope (workspace + attachments): ${outputAbs}`,
-          isError: true,
-        } as ToolResult;
-      }
+      const roots = admission?.roots ?? allowedRoots(opts);
+      if (!isPathAllowed(outputAbs, roots)) return outputOutOfScope(outputAbs);
       const escapedSuffixedOutput = possibleImageOutputPaths(outputAbs).find((p) => !isPathAllowed(p, roots));
       if (escapedSuffixedOutput) {
         return {
@@ -271,6 +319,8 @@ export function createImageGenTool(opts: ImageGenToolOpts): AgentTool {
         const productionDirAbs = resolveAbs(ctx, productionRaw);
         const started = await beginTimelineGeneration({
           userId: opts.userId,
+          ...(opts.canvasGeneration ? { canvas: true } : {}),
+          ...(opts.requireCanvas && !opts.canvasGeneration ? { requireReview: true, reviewTurnId: opts.turnId } : {}),
           scope: opts.cid || productionDirAbs,
           productionDirAbs,
           allowedRoots: roots,
@@ -295,6 +345,7 @@ export function createImageGenTool(opts: ImageGenToolOpts): AgentTool {
           return { content: `This exact request already finished: ${started.reusedPath}. Show it with: ![generated image](${versionedChatMediaLocalUrl(started.reusedPath)})` } as ToolResult;
         }
         timelineSpend = started.spend;
+        imageProfileId = timelineSpend.imageRoute ?? imageProfileId;
       }
 
       let imageProjectAbs = '';
@@ -360,7 +411,9 @@ export function createImageGenTool(opts: ImageGenToolOpts): AgentTool {
 
       let result: Awaited<ReturnType<typeof generateImage>>;
       try {
-        result = await generateImage({
+        result = admission && stoppedBeforeDispatch(admission, ctx.signal)
+          ? { ok: false, errorCode: 'BAD_INPUT', message: IMAGE_STOPPED_BEFORE_SEND, dispatched: false }
+          : await generateImage({
           prompt: providerPrompt,
           ...(imageProfileId ? { profileId: imageProfileId } : {}),
           outputAbsPath: outputAbs,
@@ -474,6 +527,6 @@ export function createImageGenTool(opts: ImageGenToolOpts): AgentTool {
         + (guardNote ? `\n${guardNote}` : '');
       const content = renamed ? `${summary}${renderRenameSignal(requestedAbs, result.path)}` : summary;
       return { content } as ToolResult;
-    },
+    }),
   };
 }

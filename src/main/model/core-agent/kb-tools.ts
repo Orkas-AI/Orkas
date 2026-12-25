@@ -35,6 +35,15 @@ const DEFAULT_LIST_LIMIT = 80;
 const MAX_LIST_LIMIT = 300;
 const KB_KIND_VALUES = ['text', 'pdf', 'docx', 'spreadsheet', 'presentation', 'image'] as const;
 const KB_SEARCH_UNAVAILABLE = 'library(search): Library search is temporarily unavailable. Try again.';
+// A search without `path` shows at most this many chunks per file. Long
+// documents have many near-identical chunks; uncapped, a 2026-12-14 Commander
+// search (k=13) got 12 hits from four competitor teardowns (6 from one file)
+// and the project's own measured report ranked 12th.
+const MAX_SEARCH_HITS_PER_FILE = 2;
+// vec_store caps one query at 50 rows. Fetch beyond k so the per-file cap can
+// still fill k from other files.
+const SEARCH_CANDIDATE_FACTOR = 3;
+const MAX_SEARCH_CANDIDATES = 50;
 
 function escapeAttr(value: string): string {
   return value
@@ -67,13 +76,25 @@ type LibraryScope = 'global' | 'project';
 type ScopeInput = LibraryScope | 'all';
 type LibraryHit = kb.KbSearchHit & { scope: LibraryScope };
 
-/** Scope argument shared by search/read/list: project scopes only exist
- *  inside a project conversation, and the default widens to `all` there. */
-function parseScope(raw: unknown, hasProject: boolean): ScopeInput {
-  if (raw === 'global') return 'global';
-  if (raw === 'project' && hasProject) return 'project';
-  if (raw === 'all' && hasProject) return 'all';
-  return hasProject ? 'all' : 'global';
+/** Keep the best-ranked hits with at most MAX_SEARCH_HITS_PER_FILE per file,
+ *  up to k. `capped` lists shown files that had a better-ranked chunk left out
+ *  by the cap (not by k), so the caller can search inside them with `path`. */
+function capHitsPerFile(ranked: LibraryHit[], k: number): { hits: LibraryHit[]; capped: LibraryHit[] } {
+  const perFile = new Map<string, number>();
+  const hits: LibraryHit[] = [];
+  const capped = new Map<string, LibraryHit>();
+  for (const hit of ranked) {
+    if (hits.length >= k) break;
+    const key = `${hit.scope}\u0000${hit.rel_path}`;
+    const shown = perFile.get(key) ?? 0;
+    if (shown >= MAX_SEARCH_HITS_PER_FILE) {
+      if (!capped.has(key)) capped.set(key, hit);
+      continue;
+    }
+    perFile.set(key, shown + 1);
+    hits.push(hit);
+  }
+  return { hits, capped: [...capped.values()] };
 }
 
 type LibraryFileEntry = {
@@ -145,7 +166,7 @@ function createKbListTool(opts: KbToolsOpts): AgentTool {
       },
     },
     async execute(input) {
-      const scope = parseScope(input.scope, hasProject);
+      const scope = input.scope as ScopeInput;
       const rawDir = typeof input.dir === 'string' ? input.dir.trim().replace(/^\/+|\/+$/g, '') : '';
       const dir = rawDir ? `${rawDir}/` : '';
       const kind = parseKbKind(input.kind);
@@ -228,7 +249,8 @@ function createKbSearchTool(opts: KbToolsOpts): AgentTool {
     description:
       'Semantic search over the user Library'
       + (hasProject ? ' (current project + global by default)' : '')
-      + '. Returns the top-k most similar chunks across processed files. Prefer this\n'
+      + '. Returns the top-k most similar chunks across processed files, at most\n'
+      + `${MAX_SEARCH_HITS_PER_FILE} per file unless \`path\` is set. Prefer this\n`
       + 'over manual directory walking / grep — the embeddings handle synonymy and\n'
       + 'cross-language matches. Use the read action with the returned `scope` + `path`\n'
       + 'to fetch a full chunk or file after picking promising hits.\n'
@@ -279,7 +301,7 @@ function createKbSearchTool(opts: KbToolsOpts): AgentTool {
       const dir = rawDir || undefined;
       const rawPath = typeof input.path === 'string' ? input.path.trim().replace(/^\/+/, '') : '';
       const filePath = rawPath || undefined;
-      const scope = parseScope(input.scope, hasProject);
+      const scope = input.scope as ScopeInput;
 
       let vec: number[];
       try { vec = await kbEmbed.embedQuery(query); }
@@ -297,13 +319,16 @@ function createKbSearchTool(opts: KbToolsOpts): AgentTool {
       }
 
       let hits: LibraryHit[];
+      let cappedFiles: LibraryHit[] = [];
       let belowRelevanceBar = 0;
       try {
-        const globalSearchOpts: kb.KbSearchOpts = { k };
+        // An exact `path` search is already one file: no cap, no over-fetch.
+        const candidateK = filePath ? k : Math.min(MAX_SEARCH_CANDIDATES, k * SEARCH_CANDIDATE_FACTOR);
+        const globalSearchOpts: kb.KbSearchOpts = { k: candidateK };
         if (dir) globalSearchOpts.dir = dir;
         if (filePath) globalSearchOpts.path = filePath;
         if (kind) globalSearchOpts.kind = kind;
-        const projectSearchOpts: kb.KbSearchOpts = { k };
+        const projectSearchOpts: kb.KbSearchOpts = { k: candidateK };
         if (dir) projectSearchOpts.dir = dir;
         if (filePath) projectSearchOpts.path = filePath;
         if (kind) projectSearchOpts.kind = kind;
@@ -335,7 +360,11 @@ function createKbSearchTool(opts: KbToolsOpts): AgentTool {
             content: hit.content,
           }));
         belowRelevanceBar = collected.length - relevant.length;
-        hits = relevant.slice(0, k);
+        if (filePath) {
+          hits = relevant.slice(0, k);
+        } else {
+          ({ hits, capped: cappedFiles } = capHitsPerFile(relevant, k));
+        }
       } catch (err) {
         log.warn('library search query failed', {
           user_id: maskId(opts.userId),
@@ -388,6 +417,13 @@ function createKbSearchTool(opts: KbToolsOpts): AgentTool {
         );
         lines.push(`    ${previewOf(h.content)}`);
       }
+      if (cappedFiles.length) {
+        lines.push(
+          `At most ${MAX_SEARCH_HITS_PER_FILE} chunks per file are shown; more matching chunks were left out from `
+          + cappedFiles.map((h) => `scope=${h.scope} path=${JSON.stringify(h.rel_path)}`).join(', ')
+          + '. To see more of one file, search again with that scope and path.',
+        );
+      }
       return { content: lines.join('\n') };
     },
   };
@@ -428,7 +464,7 @@ function createKbReadTool(opts: KbToolsOpts): AgentTool {
     async execute(input) {
       const relPath = String(input.path ?? '').trim();
       if (!relPath) return parameterError('library(read): `path` is required', ['path'], 'required');
-      const scope = parseScope(input.scope, hasProject);
+      const scope = input.scope as ScopeInput;
       let source: {
         scope: LibraryScope;
         row: kb.KbFileRow;
@@ -588,7 +624,13 @@ export function createLibraryTool(opts: KbToolsOpts): AgentTool {
       const allowed = LIBRARY_ACTION_FIELDS[action];
       const ignoredFields = Object.keys(input).filter((key) => !allowed.has(key)).sort();
       const effectiveInput = Object.fromEntries(Object.entries(input).filter(([key]) => allowed.has(key)));
-      const result = await operations[action].execute(effectiveInput, ctx);
+      // Only omission selects the default. Never retry an invalid scope in a wider library.
+      const scope = input.scope === undefined ? (hasProject ? 'all' : 'global') : input.scope;
+      if (typeof scope !== 'string' || !scopeProperty.enum.includes(scope)) {
+        return parameterError(`library(${action}): valid scope values here: ${scopeProperty.enum.join(', ')}`,
+          ['scope'], 'invalid_value');
+      }
+      const result = await operations[action].execute({ ...effectiveInput, scope }, ctx);
       return ignoredFields.length
         ? { ...result, content: `ignored_fields: ${JSON.stringify(ignoredFields)}\n${result.content}` }
         : result;

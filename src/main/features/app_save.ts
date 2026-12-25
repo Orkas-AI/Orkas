@@ -18,6 +18,8 @@ const messages: Record<string, string> = {
   app_save_closed: 'This application save is no longer active.',
   app_save_source: 'The application source is unavailable in this task. Use an existing app artifact or a dedicated application folder in this workspace.',
   app_edit_target_missing: 'The source has no available saved destination. An update cannot create a new application.',
+  app_edit_entry_missing: 'The source is missing the saved application’s entry file. The saved application was not changed.',
+  app_edit_entry_mismatch: 'The specified entry file differs from the saved application’s entry file. The saved application was not changed.',
   app_edit_conflict: 'The saved application or its source binding changed. Inspect the destination again before updating.',
   app_save_inspection_required: 'Updating requires the app_id and expected_revision returned by inspection.',
   app_save_binding_unavailable: 'The saved destination cannot be resolved. Restore its source binding or explicitly save a new copy.',
@@ -49,24 +51,34 @@ export async function saveApplication(scope: AppSaveScope, input: Record<string,
   try {
     let source: { artifactId: string } | { rootDir: string };
     let targetPath: string | undefined;
+    let pathSource: { rootDir: string; explicitEntry?: string; files?: string[] } | undefined;
+    let emptyFolder = false;
     if (typeof artifact === 'string') {
       if (!artifacts.resolveArtifactDir(scope.userId, scope.cid, artifact).ok) return failure('app_save_source');
       source = { artifactId: artifact };
     } else {
       targetPath = path.resolve(scope.workspace, file as string);
       if (!scope.roots.length || !isPathAllowed(targetPath, scope.roots)) return failure('app_save_source');
-      const inspected = await saved.inspectBundleFromPath(targetPath, { fenceRoots: scope.roots });
-      if (!inspected.ok || !inspected.canSave) return failure('app_save_source');
-      source = { rootDir: inspected.rootDir };
+      const inspected = await saved.inspectBundle(targetPath, { fenceRoots: scope.roots });
+      if (!inspected.ok) return failure('app_save_source');
+      if (inspected.canSave) {
+        pathSource = { rootDir: inspected.rootDir, explicitEntry: inspected.explicitEntry, files: inspected.files };
+      } else if (inspected.emptyFolderRoot && (action === 'inspect' || mode !== 'new')) {
+        pathSource = { rootDir: inspected.emptyFolderRoot };
+        emptyFolder = true;
+      } else return failure('app_save_source');
+      source = { rootDir: pathSource.rootDir };
     }
     if (!active()) return failure('app_save_closed');
     // An explicit copy does not depend on the source's saved destination.
     const target = action === 'save' && mode === 'new' ? null
       : await saved.getSaveTarget(scope.userId, scope.cid, source, { requireExisting: true });
     if (!active()) return failure('app_save_closed');
+    if (emptyFolder && !target) return failure('app_save_source');
     if (action === 'inspect' || (target && (input.app_id === undefined || input.expected_revision === undefined))) {
-      const inspected = target ? await saved.inspectSaveTarget(scope.userId, scope.cid, source) : null;
+      const inspected = target ? await saved.inspectSaveTarget(scope.userId, scope.cid, source, pathSource) : null;
       if (!active()) return failure('app_save_closed');
+      if (emptyFolder) return failure('app_save_source');
       const destination = inspected ? { app_id: inspected.appId, title: inspected.title.slice(0, 160), revision: inspected.revision } : null;
       return action === 'inspect' ? { ok: true as const, status: 'ready' as const, target: destination }
         : { ...failure('app_save_inspection_required'), target: destination };

@@ -93,7 +93,7 @@ const MIN_TRIM_OUTPUT_SEC = 0.1;
 const RUN_PROGRESS_HEARTBEAT_MS = 15_000;
 const RUN_PROGRESS_MIN_EMIT_MS = 2_000;
 
-export type EditOp = 'probe' | 'trim' | 'concat' | 'burnsubs' | 'captions' | 'overlay' | 'extract_frame' | 'loudness' | 'normalize_loudness' | 'mix' | 'trim_silence' | 'remove_fillers' | 'reframe';
+export type EditOp = 'probe' | 'trim' | 'concat' | 'burnsubs' | 'cutaways' | 'captions' | 'overlay' | 'extract_frame' | 'loudness' | 'normalize_loudness' | 'mix' | 'trim_silence' | 'remove_fillers' | 'reframe';
 
 /** How `reframe` fits a source onto a canvas of another aspect ratio:
  *  `pad` keeps every pixel on solid bars, `blur` fills the bars with a blurred
@@ -168,6 +168,7 @@ export interface EditParams {
   /** Multiple inputs in order (concat). */
   inputAbsPaths?: string[];
   /** mix: the narration/music audio laid over the base video. */
+  inserts?: Array<{ path: string; start: number; end: number }>;
   audioAbsPath?: string;
   /** mix: place MULTIPLE narration lines, each delayed to its own `startSec`
    *  (multi-adelay = per-line placement, so plan.json's per-line `start_sec`
@@ -247,6 +248,9 @@ type DubFitIssue = { segment: number; reason: 'unmeasured' | 'no_speech' | 'too_
 
 export type EditResult =
   | { ok: true; op: EditOp; path?: string; bytes?: number; probe?: unknown; loudness?: LoudnessResult; coverage?: CoverageReport; decision?: DecisionEvidence; reframe?: ReframeReport;
+      /** Automatic cleanup only. False leaves the input in use and writes no output. */
+      changed?: boolean;
+      review_times?: number[];
       caption_cues?: Array<{ start_sec: number; end_sec: number; text: string }>;
       /** trim: the picture's measured length, and why it is shorter than asked when it is. */
       duration_sec?: number; warning?: string;
@@ -1052,7 +1056,7 @@ export const CAPTION_EMPHASIS_COLOR = '#FFD23F';
 
 export type CaptionCue = { startSec: number; endSec: number; text: string };
 
-/** Mostly Chinese, Japanese or Korean text, which is set without spaces. Pure. */
+/** Mostly Chinese, Japanese or Korean text, which is set in wide characters. Pure. */
 export function wideScript(words: readonly Word[]): boolean {
   const letters = words.map((w) => w.text).join('').replace(/[\s\p{P}\p{S}\d]/gu, '');
   if (!letters) return false;
@@ -1291,7 +1295,14 @@ export function captionsFromTranscript(words: readonly Word[], silences: readonl
     .sort((a, b) => b.length - a.length);
   const forms = new Map(terms.map((term) => [term, numeralVariants(term)]));
   const written = [...new Set([...forms.values()].flat())].sort((a, b) => b.length - a.length);
-  const pattern = written.length ? new RegExp(written.map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'gu') : null;
+  // A term that starts or ends with a Latin letter or digit matches whole
+  // words only ("pro" is not inside "product"); Latin matching ignores case.
+  const bounded = (term: string) => {
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const edge = /[\p{Script=Latin}\d]/u;
+    return `${edge.test(term[0] ?? '') ? '(?<![\\p{Script=Latin}\\d])' : ''}${escaped}${edge.test(term[term.length - 1] ?? '') ? '(?![\\p{Script=Latin}\\d])' : ''}`;
+  };
+  const pattern = written.length ? new RegExp(written.map(bounded).join('|'), 'giu') : null;
   const heard = new Set<string>();
   const cues: CaptionCue[] = [];
   for (const piece of pieces) {
@@ -1322,7 +1333,8 @@ export function captionsFromTranscript(words: readonly Word[], silences: readonl
   return {
     cues: cues.filter((cue) => cue.endSec > cue.startSec),
     headings: headings.cues,
-    unmatchedEmphasis: terms.filter((term) => !highlighted.some((match) => (forms.get(term) ?? [term]).some((form) => match.includes(form)))),
+    unmatchedEmphasis: terms.filter((term) => !highlighted.some((match) => (forms.get(term) ?? [term])
+      .some((form) => match.toLowerCase().includes(form.toLowerCase())))),
     unmatchedFixes: fixed.unmatched,
     unmatchedHeadings: headings.unmatched,
   };
@@ -1393,7 +1405,8 @@ export function coverBandFilter(cover: { top: number; bottom: number }): { filte
   const line = 20;
   return {
     filter: `drawbox=x=0:y=ih*${top.toFixed(4)}:w=iw:h=ih*${band.toFixed(4)}:color=black@1:t=fill`,
-    marginV: Math.max(0, Math.round((1 - bottom) * 288 + Math.max(2, (band * 288 - line) / 2))),
+    // Allow for the text box padding and rounding at the lower edge.
+    marginV: Math.max(0, Math.round((1 - bottom) * 288 + Math.max(3, (band * 288 - line) / 2))),
   };
 }
 
@@ -1453,7 +1466,7 @@ export function overlayWouldEraseBase(
   return overlay.width >= base.width && overlay.height >= base.height && !overlay.hasAlpha;
 }
 
-export function ffmpegFailure(op: EditOp, r: { code: number | null; stderr: string; timedOut: boolean; aborted: boolean }, outputAbsPath?: string): EditResult {
+export function ffmpegFailure(op: EditOp | 'phrase_selection', r: { code: number | null; stderr: string; timedOut: boolean; aborted: boolean }, outputAbsPath?: string): EditResult {
   // A failed run must not leave its partial output behind: ffmpeg creates the
   // file before the filter graph initializes, and resume logic treats an
   // existing output newer than its inputs as done — the 2026-08-05 loudness
@@ -1957,7 +1970,7 @@ async function sha256OfFile(fileAbs: string): Promise<string> {
 }
 
 /** Ops that keep every moment where it was, so a narration record still holds for their output. */
-const TIMING_PRESERVING_OPS = new Set<EditOp>(['normalize_loudness', 'burnsubs', 'reframe', 'overlay']);
+const TIMING_PRESERVING_OPS = new Set<EditOp>(['normalize_loudness', 'burnsubs', 'cutaways', 'reframe', 'overlay']);
 
 export async function editVideo(p: EditParams): Promise<EditResult> {
   const result = await runEdit(p);
@@ -2140,6 +2153,64 @@ async function runCaptionedDub(p: EditParams, bins: NonNullable<ReturnType<typeo
   } finally {
     await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+/** Keep all tracks on the recording's clock. Paint captions last so full-frame art cannot cover them. */
+async function runCutaways(
+  p: EditParams, bins: NonNullable<ReturnType<typeof resolveBins>>,
+  size: { width: number; height: number } | null, subtitles?: string,
+): Promise<EditResult> {
+  const { inputAbsPath: input, outputAbsPath: output, inserts } = p;
+  if (!input || !output || !size || !inserts?.length) return fail('E_EDIT_ARG', 'cutaways needs a video and timed pictures');
+  const durationSec = await probeVideoDurationSec(bins.ffprobe, input, p.signal)
+    ?? await probeDurationSec(bins.ffprobe, input, p.signal);
+  if (!(durationSec > 0)) return fail('E_EDIT_ARG', 'Cannot measure the recording duration');
+  const args = ['-nostdin', '-n', '-filter_complex_threads', '1', '-i', input];
+  const graph: string[] = [];
+  const canvas = `${size.width}:${size.height}`;
+  let picture = '[0:v:0]';
+  for (const [i, cue] of inserts.entries()) {
+    const { start, end } = cue;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < (inserts[i - 1]?.end ?? 0) || end <= start || end > durationSec) {
+      return fail('E_EDIT_ARG', `inserts[${i}] must follow the previous picture without overlap and have 0 <= start < end <= ${durationSec} seconds`);
+    }
+    args.push('-f', 'image2', '-pattern_type', 'none', '-i', cue.path);
+    graph.push(`[${i + 1}:v:0]scale=${canvas}:force_original_aspect_ratio=decrease,pad=${canvas}:(ow-iw)/2:(oh-ih)/2,setsar=1[art${i}]`,
+      `${picture}[art${i}]overlay=enable='gte(t,${start})*lt(t,${end})'[v${i}]`);
+    picture = `[v${i}]`;
+  }
+  if (subtitles) {
+    graph.push(`${picture}${subtitles}[captioned]`);
+    picture = '[captioned]';
+  }
+  if (p.audioAbsPath) {
+    args.push('-stream_loop', '-1', '-t', String(durationSec), '-i', p.audioAbsPath);
+    // Set a background level once, even for an already attenuated bed. Keep speech at source gain.
+    graph.push(`[${inserts.length + 1}:a:0]loudnorm=I=-33:TP=-9:LRA=11,aresample=48000,atrim=duration=${durationSec},afade=t=out:st=${Math.max(0, durationSec - 0.25)}:d=0.25[bed]`,
+      '[0:a:0]aresample=48000[voice]',
+      '[voice][bed]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95:level=0:latency=1[mix]');
+  }
+  args.push('-filter_complex', graph.join(';'), '-map', picture, '-map', p.audioAbsPath ? '[mix]' : '0:a:0?',
+    '-c:a', p.audioAbsPath ? 'aac' : 'copy', '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', output);
+  const result = await run(bins.ffmpeg, withFfmpegProgress(args), p.signal, { op: 'cutaways', phase: 'edit', durationSec });
+  if (result.code !== 0) return ffmpegFailure('cutaways', result, output);
+  return { ok: true, op: 'cutaways', path: output, bytes: await statSize(output),
+    review_times: inserts.map(({ start, end }) => (start + end) / 2) };
+}
+
+// Kept spans use millisecond precision. A fractional tail can round to a zero-length gap.
+function cleanupRemovals(kept: Span[], duration: number): Span[] {
+  return complementIntervals(kept, duration).filter(span => span.endSec > span.startSec);
+}
+
+// A missing audio stream can also give an empty detection result.
+async function unchangedCleanup(op: 'remove_fillers' | 'trim_silence', input: string,
+  ffprobe: string, signal?: AbortSignal): Promise<EditResult> {
+  const media = await probeBasic(ffprobe, input, signal);
+  if (!media.hasAudio || !(media.durationSec || media.audioDurationSec)) {
+    return fail('E_EDIT_FAILED', 'Cleanup requires a readable clip with an audio track.');
+  }
+  return { ok: true, op, changed: false };
 }
 
 async function runEdit(p: EditParams, dubPlacement?: {
@@ -2449,8 +2520,11 @@ async function runEdit(p: EditParams, dubPlacement?: {
     };
   }
 
-  if (p.op === 'burnsubs') {
-    if (!p.inputAbsPath) return fail('E_EDIT_ARG', 'burnsubs requires input_path');
+  if (p.op === 'burnsubs' || p.op === 'cutaways') {
+    if (!p.inputAbsPath) return fail('E_EDIT_ARG', `${p.op} requires input_path`);
+    if (p.op === 'cutaways' && !p.subtitlesAbsPath) {
+      return runCutaways(p, bins, await probeDisplaySize(bins.ffprobe, p.inputAbsPath, p.signal));
+    }
     if (!p.subtitlesAbsPath) return fail('E_EDIT_ARG', 'burnsubs requires subtitles_path (.srt/.ass)');
     // Other encodings stay with FFmpeg's subtitle decoder when a lossless UTF-8 copy is unavailable.
     const subtitleText = await fs.readFile(p.subtitlesAbsPath)
@@ -2478,13 +2552,13 @@ async function runEdit(p: EditParams, dubPlacement?: {
       }
       const band = coverBandFilter(p.cover);
       coverFilter = `${band.filter},`;
-      // Plain captions sit in the band; an .ass file keeps its own placement.
+      // Keep the original mask fixed. libass draws an opaque box behind the actual
+      // text block (including wrapped lines) only while that cue is on screen.
       if (!/\.(ass|ssa)$/i.test(p.subtitlesAbsPath)) {
         styleSuffix = `:force_style='${[fontName ? `FontName=${fontName}` : '', isVerticalFrame(displaySize) ? `FontSize=${VERTICAL_CAPTION_FONT_SIZE}` : '',
-          'Alignment=2', `MarginV=${band.marginV}`].filter(Boolean).join(',')}'`;
+          'Alignment=2', `MarginV=${band.marginV}`, 'BorderStyle=4', 'BackColour=&H00000000', 'Shadow=1'].filter(Boolean).join(',')}'`;
       }
     }
-    const durationSec = await probeDurationSec(bins.ffprobe, p.inputAbsPath, p.signal);
     let wrappedDir: string | undefined;
     try {
       let subtitlesFile = p.subtitlesAbsPath;
@@ -2494,6 +2568,10 @@ async function runEdit(p: EditParams, dubPlacement?: {
         await fs.writeFile(subtitlesFile, wrapped, 'utf8');
       }
       const subtitlesArg = escapeFfmpegFilterValue(subtitlesFile);
+      if (p.op === 'cutaways') {
+        return await runCutaways(p, bins, displaySize, `subtitles=filename=${subtitlesArg}${styleSuffix}`);
+      }
+      const durationSec = await probeDurationSec(bins.ffprobe, p.inputAbsPath, p.signal);
       const r = await run(bins.ffmpeg, withFfmpegProgress([
         '-y', '-i', p.inputAbsPath, '-vf', `${coverFilter}subtitles=filename=${subtitlesArg}${styleSuffix}`,
         ...(dubPlacement ? ['-fps_mode', 'passthrough'] : []),
@@ -2646,10 +2724,9 @@ async function runEdit(p: EditParams, dubPlacement?: {
       ...(minSilenceSec !== undefined ? { minRemoveSec: minSilenceSec } : {}),
       ...(minKeepSec !== undefined ? { minKeepSec } : {}),
     });
-    const removed = complementIntervals(kept, dur);
-    if (!removed.length || !kept.length) {
-      return fail('E_EDIT_NO_CHANGE', `No silence ≥ ${minSilenceSec ?? SILENCE_MIN_SEC}s found below ${noiseDb ?? SILENCE_NOISE_DB} dB — nothing to trim; use the original clip.`);
-    }
+    const removed = cleanupRemovals(kept, dur);
+    if (!kept.length) return fail('E_EDIT_NO_CHANGE', 'Silence removal left nothing to keep.');
+    if (!removed.length) return unchangedCleanup(p.op, p.inputAbsPath, bins.ffprobe, p.signal);
     const cut = await runJumpCut(bins, p.inputAbsPath, kept, p.outputAbsPath, p.signal, {
       op: 'trim_silence',
       phase: 'edit',
@@ -2657,7 +2734,7 @@ async function runEdit(p: EditParams, dubPlacement?: {
     });
     if (cut.code !== 0) return ffmpegFailure('trim_silence', cut, p.outputAbsPath);
     const decision = decisionEvidence(removed, kept, `removed ${removed.length} silent span(s) below ${noiseDb ?? SILENCE_NOISE_DB} dB`);
-    return { ok: true, op: 'trim_silence', path: p.outputAbsPath, bytes: await statSize(p.outputAbsPath), decision };
+    return { ok: true, op: 'trim_silence', changed: true, path: p.outputAbsPath, bytes: await statSize(p.outputAbsPath), decision };
   }
 
   if (p.op === 'remove_fillers') {
@@ -2675,7 +2752,7 @@ async function runEdit(p: EditParams, dubPlacement?: {
       p.fillers && p.fillers.length ? p.fillers : DEFAULT_FILLERS,
       padSec !== undefined ? { padSec } : {},
     );
-    if (!removeSpans.length) return fail('E_EDIT_NO_CHANGE', 'no filler words found — nothing to remove; use the original clip.');
+    if (!removeSpans.length) return unchangedCleanup(p.op, p.inputAbsPath, bins.ffprobe, p.signal);
     const dur = (await probeDurationSec(bins.ffprobe, p.inputAbsPath, p.signal)) || 0;
     if (dur <= 0) return fail('E_EDIT_FAILED', 'could not probe duration for filler removal.');
     // Filler spans are already padded; keep computation must not shrink or drop them.
@@ -2685,18 +2762,17 @@ async function runEdit(p: EditParams, dubPlacement?: {
       ...(minKeepSec !== undefined ? { minKeepSec } : {}),
     });
     if (!kept.length) return fail('E_EDIT_NO_CHANGE', 'filler removal left nothing to keep.');
+    // Use the actual gaps after padding and merging. Matches outside the clip cannot be cut.
+    const removed = cleanupRemovals(kept, dur);
+    if (!removed.length) return fail('E_EDIT_NO_CHANGE', 'No matching filler span could be cut. Check the transcript timings for this input.');
     const cut = await runJumpCut(bins, p.inputAbsPath, kept, p.outputAbsPath, p.signal, {
       op: 'remove_fillers',
       phase: 'edit',
       durationSec: totalSpanSeconds(kept),
     });
     if (cut.code !== 0) return ffmpegFailure('remove_fillers', cut, p.outputAbsPath);
-    // Evidence must reflect the ACTUAL cut complement, not the padded/unmerged
-    // filler spans (which double-count adjacent fillers and ignore sub-minKeep
-    // slivers folded into the cut) — mirror trim_silence's complementIntervals.
-    const removed = complementIntervals(kept, dur);
     const decision = decisionEvidence(removed, kept, `removed ${removeSpans.length} filler word(s)`);
-    return { ok: true, op: 'remove_fillers', path: p.outputAbsPath, bytes: await statSize(p.outputAbsPath), decision };
+    return { ok: true, op: 'remove_fillers', changed: true, path: p.outputAbsPath, bytes: await statSize(p.outputAbsPath), decision };
   }
 
   if (p.op === 'mix') {

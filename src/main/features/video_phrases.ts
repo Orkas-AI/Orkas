@@ -41,16 +41,18 @@ export const PHRASES_INLINE_MAX_LINES = 200;
 
 const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 const round3 = (n: number): number => Math.round((isNum(n) ? n : 0) * 1000) / 1000;
-const CJK_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
-const LEADING_PUNCT = /^[\p{P}\p{S}]/u;
+const CJK_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+// Closing brackets and quotes and sentence punctuation attach to the word
+// before; an opening bracket or quote, a currency sign or # @ starts a word.
+const CLOSING_PUNCT = /^[\p{Pe}\p{Pf}.,;:!?%…·、。，；：！？]/u;
 
 function joinTokens(left: string, right: string): string {
   if (!left) return right;
   const a = left[left.length - 1];
   const b = right[0];
-  // Chinese, Japanese and Korean run together, and punctuation attaches to the
-  // word before it; other words are spaced.
-  return CJK_CHAR.test(a) || CJK_CHAR.test(b) || LEADING_PUNCT.test(right) ? `${left}${right}` : `${left} ${right}`;
+  // Chinese and Japanese run together; Korean, like Latin text, is spaced by
+  // word; closing punctuation attaches to the word before it.
+  return CJK_CHAR.test(a) || CJK_CHAR.test(b) || CLOSING_PUNCT.test(right) ? `${left}${right}` : `${left} ${right}`;
 }
 
 /** Silences from ffmpeg `silencedetect` log lines; an unfinished silence runs to `durationSec`. */
@@ -156,11 +158,15 @@ export function packTranscriptPhrases(words: PhraseWord[], silences: PhraseSpan[
   return lines.map((l) => ({ ...l, startSec: round3(l.startSec), endSec: round3(l.endSec) }));
 }
 
+function phraseRange(line: PhraseSpan): string {
+  return `[${line.startSec.toFixed(2)}–${line.endSec.toFixed(2)}]`;
+}
+
 /** Plain-text view: `[start–end] text`, with the pause between lines on its own row. */
 export function formatPhraseLines(lines: PhraseLine[]): string {
   const rows: string[] = [];
   for (const l of lines) {
-    rows.push(`[${l.startSec.toFixed(2)}–${l.endSec.toFixed(2)}] ${l.text}`);
+    rows.push(`${phraseRange(l)} ${l.text}`);
     if (l.pauseAfterSec !== null) rows.push(`  — ${l.pauseAfterSec.toFixed(2)}s —`);
   }
   return rows.join('\n');
@@ -340,7 +346,7 @@ export function heardClauses(
 export const PHRASE_FRAMES_MAX = 16;
 
 /** What the frames under a transcribed video's phrases are for. */
-export const PHRASE_FRAMES_NOTE = "The attached sheet shows the picture in the middle of each phrase, labelled with the phrase's start time as in phrases. Look at it before writing about the picture: title cards, recaps and previews of other episodes, burned-in subtitles and who is on screen are there, not in the words.";
+export const PHRASE_FRAMES_NOTE = "Each frame samples one phrase near its midpoint. The label below it gives the phrase's start and end times. Read the section heading and subtitle in a cell together. A preview heading applies to the dialogue in that cell, even when the transcript omits the heading. Check nearby frames for exact scene boundaries.";
 
 /** Keeps the first and last of `count` items and spreads the rest evenly, up to `max`. Pure. */
 export function spreadIndexes(count: number, max: number): number[] {
@@ -349,10 +355,8 @@ export function spreadIndexes(count: number, max: number): number[] {
   return [...new Set(Array.from({ length: max }, (_item, index) => Math.round(index * (count - 1) / (max - 1))))];
 }
 
-/** Where to look at a video under its phrases: the middle of each, labelled with the start time
- *  the phrase view prints, so a frame and its line are found by the same number. A preview of
- *  the next episode, a title card or burned-in subtitles show in the picture, not in the words
- *  (2026-11-17: a recap told "录音被删了" from a 下集预告 card as something that happened). Pure. */
+/** Match each midpoint frame to its transcript range even when the sheet skips lines.
+ *  A lone start time can be mistaken for the end of the preceding title or recap. */
 export function phraseFrameSamples(
   lines: readonly PhraseLine[],
   durationSec: number,
@@ -363,7 +367,7 @@ export function phraseFrameSamples(
     const line = lines[index];
     return {
       atSec: round3(Math.min(lastSec, Math.max(0, (line.startSec + line.endSec) / 2))),
-      label: `[${line.startSec.toFixed(2)}]`,
+      label: phraseRange(line),
       startSec: line.startSec,
     };
   });

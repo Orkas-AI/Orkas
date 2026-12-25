@@ -49,7 +49,7 @@ export type { ProviderRequestFailure } from "./providers/request-diagnostics.js"
 export type { LLMProvider, ProviderContextBudget, ProviderContextImageProjection, CompletionParams, CompletionResult, ToolDefinition } from "./providers/index.js";
 export { createAnthropicProvider, createOpenAIProvider, createPiProvider } from "./providers/index.js";
 export { listPiProviders, listPiModels, getPiModel } from "./providers/index.js";
-export { selectAssistantDisplayText } from "./providers/index.js";
+export { selectFinalAssistantText, selectAssistantDisplayText } from "./providers/index.js";
 export { ProviderRegistry } from "./providers/index.js";
 
 // Agent Harness

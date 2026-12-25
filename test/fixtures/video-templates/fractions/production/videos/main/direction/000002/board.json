@@ -1,0 +1,225 @@
+{
+  "subjects": [],
+  "language": "zh",
+  "model": "generic",
+  "output": "video",
+  "production": {
+    "video": "off"
+  },
+  "scope": "sequence",
+  "fps": 30,
+  "aspect": "16:9",
+  "title": "一张纸，两种方法画出一半",
+  "look": "main",
+  "creative": {
+    "goal": "用同一张纸说明二分之一与四分之二为什么相等。",
+    "audience": "刚接触分数的学生",
+    "concept": "分数小实验 · 同一块蓝色，两种分数写法",
+    "story": "认识整体 → 给一半涂色 → 分成四格 → 数蓝色格子 → 比较两个分数 → 换边练习",
+    "art": "暖白方格纸上固定正方形的外框。用蓝色表示面积，黄色描边提醒学生数格子。铅笔角色在左侧，分数在图形旁边。",
+    "voice": "前五镜用普通话讲解并配同步字幕。第六镜留给学生作答。",
+    "music": "用木琴提示分割，用两次轻触配合计数。",
+    "materials": "正方形、两条等分线、蓝色色块、铅笔插画、分数和文字。另有中文旁白与画笔、木琴音效。",
+    "edit": "先竖直平分，涂蓝左半边。添上水平等分线，比较两种写法。最后让学生在右半边练习。",
+    "notes": "可替换课名、第三镜的提问和第六镜的练习。分割前后保持蓝色总面积不变。最后四秒不揭晓答案。"
+  },
+  "looks": [
+    {
+      "id": "main",
+      "name": "教育",
+      "light": "浅底深字，讲到的对象用蓝色，练习与答案分时出现",
+      "palette": [
+        "#172E51",
+        "#F5F1E7",
+        "#176CB6"
+      ]
+    }
+  ],
+  "shots": [
+    {
+      "subjects": [],
+      "id": "s01",
+      "frames": 120,
+      "purpose": "认识整体",
+      "scene": "方格纸中央出现正方形。描出一圈外框，保留四角。右侧显示数字 1 和“一个整体”。",
+      "start": "方格纸中央出现正方形",
+      "end": "右侧显示数字 1 和“一个整体”",
+      "action": "描出一圈外框，保留四角",
+      "camera": "二维图解 · 正视 · 固定",
+      "focus": "center",
+      "motion": "still",
+      "sound": "轻点",
+      "line": "先记住这张正方形纸。",
+      "screen": "分数小实验",
+      "need": "graphics",
+      "accept": "右侧显示数字 1 和“一个整体”。",
+      "framing": {
+        "asset": "frame-s01",
+        "frame": 119,
+        "scene": "videos/main/index.html"
+      }
+    },
+    {
+      "subjects": [],
+      "id": "s02",
+      "frames": 180,
+      "purpose": "给一半涂色",
+      "scene": "外框固定，方形内保持空白。竖线穿过中心，左侧填蓝，分数从旁边出现。左半边涂蓝，右侧写出二分之一。",
+      "start": "外框固定，方形内保持空白",
+      "end": "左半边涂蓝，右侧写出二分之一",
+      "action": "竖线穿过中心，左侧填蓝，分数从旁边出现",
+      "camera": "二维图解 · 正视 · 固定",
+      "focus": "center",
+      "motion": "still",
+      "sound": "第一声木琴",
+      "line": "平均分成两份，涂了其中一份。",
+      "screen": "二分之一",
+      "join": "cut",
+      "bridge": "从“右侧显示数字 1 和“一个整体””切到“外框固定，方形内保持空白”。",
+      "need": "graphics",
+      "accept": "左半边涂蓝，右侧写出二分之一。",
+      "framing": {
+        "asset": "frame-s02",
+        "frame": 179,
+        "scene": "videos/main/index.html"
+      }
+    },
+    {
+      "subjects": [],
+      "id": "s03",
+      "frames": 180,
+      "purpose": "分成四格",
+      "scene": "蓝色占左半边。加一条水平中线，暂停让人计数。四格等大，右侧显示待填的分子。",
+      "start": "蓝色占左半边",
+      "end": "四格等大，右侧显示待填的分子",
+      "action": "加一条水平中线，暂停让人计数",
+      "camera": "二维图解 · 正视 · 固定",
+      "focus": "center",
+      "motion": "still",
+      "sound": "第二声木琴",
+      "line": "再加一条线。数一数，现在蓝色占几格？",
+      "screen": "分得更细，颜色变多了吗？",
+      "join": "cut",
+      "bridge": "从“左半边涂蓝，右侧写出二分之一”切到“蓝色占左半边”。",
+      "need": "graphics",
+      "accept": "四格等大，右侧显示待填的分子。",
+      "framing": {
+        "asset": "frame-s03",
+        "frame": 179,
+        "scene": "videos/main/index.html"
+      }
+    },
+    {
+      "subjects": [],
+      "id": "s04",
+      "frames": 150,
+      "purpose": "数蓝色格子",
+      "scene": "四格等大，左侧两格涂蓝。依次点亮两个蓝色格的边框。左侧两格依次标出 1 和 2，右侧显示四分之二。",
+      "start": "四格等大，左侧两格涂蓝",
+      "end": "左侧两格依次标出 1 和 2，右侧显示四分之二",
+      "action": "依次点亮两个蓝色格的边框",
+      "camera": "二维图解 · 正视 · 固定",
+      "focus": "center",
+      "motion": "still",
+      "sound": "两次轻触",
+      "line": "四格里面，两格是蓝色。",
+      "screen": "四分之二",
+      "join": "cut",
+      "bridge": "从“四格等大，右侧显示待填的分子”切到“四格等大，左侧两格涂蓝”。",
+      "need": "graphics",
+      "accept": "左侧两格依次标出 1 和 2，右侧显示四分之二。",
+      "framing": {
+        "asset": "frame-s04",
+        "frame": 149,
+        "scene": "videos/main/index.html"
+      }
+    },
+    {
+      "subjects": [],
+      "id": "s05",
+      "frames": 180,
+      "purpose": "比较两个分数",
+      "scene": "蓝色面积保持不变。横线渐隐再出现，蓝色保持原样。正方形下方显示 1/2 = 2/4。",
+      "start": "蓝色面积保持不变",
+      "end": "正方形下方显示 1/2 = 2/4",
+      "action": "横线渐隐再出现，蓝色保持原样",
+      "camera": "二维图解 · 正视 · 固定",
+      "focus": "center",
+      "motion": "still",
+      "sound": "一声延音",
+      "line": "分法变了，涂色的地方没有变。",
+      "screen": "1/2 = 2/4",
+      "join": "cut",
+      "bridge": "从“左侧两格依次标出 1 和 2，右侧显示四分之二”切到“蓝色面积保持不变”。",
+      "need": "graphics",
+      "accept": "正方形下方显示 1/2 = 2/4。",
+      "framing": {
+        "asset": "frame-s05",
+        "frame": 179,
+        "scene": "videos/main/index.html"
+      }
+    },
+    {
+      "subjects": [],
+      "id": "s06",
+      "frames": 120,
+      "purpose": "换边练习",
+      "scene": "空白四格纸居中。用虚线勾出右半边，不给答案。右半边用虚线提示，保留问题让学生作答。",
+      "start": "空白四格纸居中",
+      "end": "右半边用虚线提示，保留问题让学生作答",
+      "action": "用虚线勾出右半边，不给答案",
+      "camera": "图文卡 · 平面正视 · 固定",
+      "focus": "center",
+      "motion": "still",
+      "sound": "留白",
+      "line": "",
+      "screen": "换成右半边再试",
+      "join": "cut",
+      "bridge": "从“正方形下方显示 1/2 = 2/4”切到“空白四格纸居中”。",
+      "need": "graphics",
+      "accept": "右半边用虚线提示，保留问题让学生作答。",
+      "framing": {
+        "asset": "frame-s06",
+        "frame": 119,
+        "scene": "videos/main/index.html"
+      }
+    }
+  ],
+  "mode": "smart",
+  "next": "produce",
+  "handoff": true,
+  "project": "afa1f9f5-0905-45e4-ab86-41c468c41877",
+  "sources": {},
+  "affected": [
+    "s01",
+    "s02",
+    "s03",
+    "s04",
+    "s05",
+    "s06"
+  ],
+  "check_locked": [],
+  "tasks": {
+    "s01": "visual",
+    "s02": "visual",
+    "s03": "visual",
+    "s04": "visual",
+    "s05": "visual",
+    "s06": "visual"
+  },
+  "samples": {},
+  "hashes": {
+    "frame-s01": "ec2018116c2be09ce5be6bfd96b1b076701cf0086cc0754d5a74b96f2a2392b8",
+    "frame-s02": "825968af69b320add5c1f19b76faaaadfa678a9a69f690b7d1794639cd2ecea4",
+    "frame-s03": "189795e78781d9b86135183fbf2e304c453c951f31491305e82cb98190876096",
+    "frame-s04": "276f29d8638c32e82b11e289364c3600ef3227071017b98b877fc18b9c3cc7b0",
+    "frame-s05": "70a90837cea32b9af4d895e086a7dd83b600bcae8557caf744bd6e40781f4d4b",
+    "frame-s06": "5658793a39c222c84f729a68df2c6813f7140f0b0ffb98de14ec641e22ea0ffd"
+  },
+  "sceneHashes": {
+    "videos/main/index.html": "b1c0cc1cd959dd4997274e305a7d12c7ef7aef6feec3d9490cccae9505b0845e"
+  },
+  "number": 2,
+  "approvedAt": "2026-12-17T15:06:30.909Z",
+  "revision": "47c494e7797c72d07f2ed9525d2a0f158fe317918f4ef6e1faa307540c811fcd"
+}

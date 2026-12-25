@@ -84,7 +84,7 @@ describe('fabric pipeline e2e', () => {
     const fired: string[] = [];
     const deps = {
       now: () => clock,
-      listTasks: (u: string, p: string) => pt.listTasks(u, p),
+      readBacklog: pt.listTaskSnapshot,
       isQuiescent: () => !convoRunning,
       advance: async (_u: string, _p: string, task: import('../../../src/main/features/project_tasks').ProjectTask) => {
         fired.push(task.id); convoRunning = true; return { ok: true, cid: 'c_' + task.id };
@@ -156,7 +156,7 @@ describe('fabric pipeline e2e', () => {
     await drv.writeConfig(UID, pid, { enabled: false }); // opt-in default OFF
     const advance = vi.fn(async () => ({ ok: true, cid: 'x' }));
     expect(await runner.advanceProjectIfDue(UID, pid, {
-      now: () => Date.now(), listTasks: (u, p) => pt.listTasks(u, p), isQuiescent: () => true, advance,
+      now: () => Date.now(), readBacklog: pt.listTaskSnapshot, isQuiescent: () => true, advance,
     })).toBe('disabled');
     expect(advance).not.toHaveBeenCalled();
   });

@@ -90,6 +90,48 @@ function entryProviders(res: Record<string, unknown>): string[] {
 }
 
 describe('ipc › model config auth lists', () => {
+  it('preserves the supplied order of visible models and restores the bundled catalog on withdrawal', async () => {
+    const { clientConfig } = await import('../../../src/main/features/client_config');
+    const list = async () => {
+      const response = await call('auth.listModels', { provider: 'anthropic' });
+      expect(response.ok).toBe(true);
+      return (response.models as { id: string }[]).map(row => row.id);
+    };
+    const bundled = await list();
+    const anthropic = [
+      { id: 'claude-opus-5-5' },
+      { id: 'claude-opus-5', hiddenFromPicker: true },
+      { id: 'claude-sonnet-5-6' },
+      { id: 'claude-opus-5-6' },
+    ];
+    clientConfig.applyServerPayload({ immediate: { model_catalog: { providers: { anthropic } } } }, '"catalog-pinned"');
+    expect(await list()).toEqual(['claude-opus-5-5', 'claude-sonnet-5-6', 'claude-opus-5-6']);
+    clientConfig.applyServerPayload({ immediate: {} }, '"catalog-withdrawn"');
+    expect(await list()).toEqual(bundled);
+  });
+
+  it.each([
+    ['anthropic', 'claude-opus-5-6', 'claude-sonnet-5-6'],
+    ['openrouter', 'anthropic/claude-opus-5.6', 'anthropic/claude-sonnet-5.6'],
+  ])('offers and saves Claude 5.6 on %s without a Server catalog', async (provider, opus, sonnet) => {
+    const options = await call('auth.listModels', { provider });
+    expect(options.ok).toBe(true);
+    expect((options.models as unknown[]).slice(0, 2)).toMatchObject([
+      { id: opus, name: 'Claude Opus 5.6' },
+      { id: sonnet, name: 'Claude Sonnet 5.6' },
+    ]);
+    const added = await call('auth.addApiKeyEntry', { provider, model: opus, apiKey: 'synthetic-catalog-key' });
+    expect(added.ok).toBe(true);
+    const { entryId } = added;
+    expect((await call('auth.listComposerEntries')).entries).toContainEqual(
+      expect.objectContaining({ entryId, provider, model: opus, selectable: true }),
+    );
+    expect((await call('auth.updateEntryModel', { entryId, model: sonnet })).ok).toBe(true);
+    expect((await call('auth.listEntries')).entries).toContainEqual(
+      expect.objectContaining({ entryId, provider, model: sonnet, selectable: true }),
+    );
+  });
+
   it('returns a recoverable configuration error rather than a successful empty model inventory', async () => {
     const paths = await import('../../../src/main/paths');
     const i18n = await import('../../../src/main/i18n');
@@ -97,8 +139,8 @@ describe('ipc › model config auth lists', () => {
     const file = paths.userAuthProfilesFile(TEST_UID);
     const corrupt = 'invalid-private-fixture';
     fs.writeFileSync(file, corrupt, 'utf8');
-    for (const channel of ['auth.listComposerEntries', 'auth.listEntries', 'auth.listProviders']) {
-      const response = await call(channel);
+    for (const channel of ['auth.listComposerEntries', 'auth.listEntries', 'auth.listProviders', 'auth.getAgentModel']) {
+      const response = await call(channel, channel === 'auth.getAgentModel' ? { agentId: 'commander' } : {});
       expect(response).toMatchObject({ ok: false, code: 'MODEL_CONFIG_READ_FAILED',
         error: 'Unable to read model configuration right now. Please try again.' });
       expect(JSON.stringify(response)).not.toContain(corrupt);
@@ -127,8 +169,8 @@ it('uses an opaque mask for Cloud service-account JSON without returning credent
   });
 it('round-trips the current Wan tier through protected IPC and keeps regional credentials private', async () => {
     const initial = await call('videoAuth.list');
-    // Frozen native capability contract has20 choices; the public API adds one.
-    expect(initial.providers).toHaveLength(21);
+    // The frozen native catalog has 23 choices alongside the public API.
+    expect(initial.providers).toHaveLength(24);
     expect(initial.providers).toEqual(expect.arrayContaining([expect.objectContaining({ provider: 'doubao', model: 'doubao-seedance-2-5-flash' })]));
     const added = await call('videoAuth.add', { provider: 'aliyun', model: 'wan3.0-video-prime', apiKey: 'private-wan-key', workspaceId: 'workspace123', region: 'ap-southeast-1' });
     expect(added.ok).toBe(true);
@@ -454,9 +496,14 @@ it('retains a retired Gemini Veo profile visibly unavailable without exposing it
     const { ORKAS_API_PROVIDER, ORKAS_API_VIDEO_MODEL } = await import('../../../src/main/features/orkas_api');
     const result = await call('videoAuth.list');
     const providers = result.providers as Array<{ provider: string; model: string; label: string }>;
-    // Independent frozen source contract:20 native choices, including current
+    // Independent frozen source contract with 23 native choices, including current
     // Gemini Omni; the older Gemini Veo saved identity remains retired.
     const expected = [
+  [
+    "doubao",
+    "doubao-seedance-2-6-261215",
+    "Seedance 2.6"
+  ],
   [
     "doubao",
     "doubao-seedance-2-5-260628",
@@ -547,6 +594,8 @@ it('retains a retired Gemini Veo profile visibly unavailable without exposing it
     "gen4.5",
     "Runway Gen-4.5"
   ],
+  ["aliyun", "happywan", "HappyWan"],
+  ["aliyun", "happywan-prime", "HappyWan Prime"],
   [
     "aliyun",
     "wan3.0-video",

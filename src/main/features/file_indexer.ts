@@ -9,7 +9,7 @@
  *   <uid>/local/file_cache/<sha1(absPath).slice(0,16)>/
  *     meta.json   { absPath, mtime, size, kind, source: 'attachment'|'workspace',
  *                   cid?, totalChars?, pageMap?, cacheVersion, lastAccessed }
- *     text.md     (pdf / docx / xlsx / pptx) — full extracted text; enables
+ *     text.md     (pdf / docx / odt / xlsx / pptx) — full extracted text; enables
  *                 range reads without re-parsing. text files read directly
  *                 from source; images never cached (realtime color-preserving compression).
  *
@@ -41,6 +41,7 @@ import * as path from 'node:path';
 import { fileSourceVersion } from '../../core-agent/src/tools/file-source-version';
 import { fileSystemForPath } from '../util/user-file-fs';
 import { finished } from 'node:stream/promises';
+import { isUtf8 } from 'node:buffer';
 
 import { userChatAttachmentsDir, userFileCacheDir, projectChatAttachmentsDir } from '../paths';
 import { listProjectIds } from '../util/project-layout';
@@ -52,6 +53,7 @@ import { docxBufferToMarkdown, DOCX_EXTRACTION_VERSION } from '../util/extract-d
 import { extractOffice } from '../util/office-extract';
 import { toCompressedJpeg } from '../util/image-transform';
 import { isUtf8File } from '../util/file-import';
+import { checkZipSize, readZip, ZipReadError } from '../util/zip-reader';
 
 const log = createLogger('file_indexer');
 
@@ -114,8 +116,11 @@ const IMAGE_EXTS: ReadonlySet<string> = new Set(['.png', '.jpg', '.jpeg', '.webp
 const VIDEO_EXTS: ReadonlySet<string> = new Set(['.mp4', '.webm', '.mov', '.m4v', '.ogv']);
 const AUDIO_EXTS: ReadonlySet<string> = new Set(['.mp3', '.wav', '.ogg', '.opus', '.m4a', '.aac', '.flac']);
 const PDF_EXT = '.pdf';
+const ZIP_EXT = '.zip';
 const DOCX_EXTS: ReadonlySet<string> = new Set(['.docx', '.docm']);
+const ODT_EXT = '.odt';
 const SPREADSHEET_EXTS: ReadonlySet<string> = new Set(['.xlsx', '.xlsm', '.xls']);
+const SPREADSHEET_EXTRACTION_VERSION = 2;
 const PRESENTATION_EXTS: ReadonlySet<string> = new Set(['.pptx', '.pptm']);
 const LEGACY_OFFICE_EXTS: ReadonlySet<string> = new Set(['.doc', '.ppt']);
 
@@ -123,13 +128,13 @@ const LEGACY_OFFICE_EXTS: ReadonlySet<string> = new Set(['.doc', '.ppt']);
  * from extraction (or has no text representation). Keep native search's
  * exclusions derived from the same extension sets that drive kindOf. */
 export const NON_TEXT_FILE_EXTENSIONS: readonly string[] = [
-  PDF_EXT, ...DOCX_EXTS, ...SPREADSHEET_EXTS, ...PRESENTATION_EXTS,
+  ZIP_EXT, PDF_EXT, ...DOCX_EXTS, ODT_EXT, ...SPREADSHEET_EXTS, ...PRESENTATION_EXTS,
   ...LEGACY_OFFICE_EXTS, ...IMAGE_EXTS, ...VIDEO_EXTS, ...AUDIO_EXTS,
 ];
 
 // ── Types ────────────────────────────────────────────────────────────────
 
-export type FileKind = 'text' | 'pdf' | 'docx' | 'spreadsheet' | 'presentation' | 'legacy_office' | 'image' | 'video' | 'audio';
+export type FileKind = 'text' | 'pdf' | 'docx' | 'odt' | 'spreadsheet' | 'presentation' | 'legacy_office' | 'image' | 'video' | 'audio' | 'archive';
 export type SourceScope = 'attachment' | 'workspace';
 
 export interface FileMeta {
@@ -175,6 +180,7 @@ export interface TextReadResult {
 }
 
 export interface ImageReadResult {
+  sourceHash: string;
   base64: string;
   mediaType: 'image/jpeg';
   sourceWidth: number;
@@ -189,8 +195,10 @@ export interface ImageReadResult {
 
 export function kindOf(absPath: string): FileKind {
   const e = path.extname(absPath).toLowerCase();
+  if (e === ZIP_EXT) return 'archive';
   if (e === PDF_EXT) return 'pdf';
   if (DOCX_EXTS.has(e)) return 'docx';
+  if (e === ODT_EXT) return 'odt';
   if (SPREADSHEET_EXTS.has(e)) return 'spreadsheet';
   if (PRESENTATION_EXTS.has(e)) return 'presentation';
   if (LEGACY_OFFICE_EXTS.has(e)) return 'legacy_office';
@@ -247,6 +255,7 @@ interface OnDiskMeta {
   sourceVersion?: string;
   /** Derived DOCX numbering revision; legacy entries rebuild lazily. */
   docxExtractionVersion?: number;
+  spreadsheetExtractionVersion?: number;
   /** pdf only — see FileMeta.extractionEmpty. */
   extractionEmpty?: boolean;
   /** PDF page spans in text.md, including headers and separators. */
@@ -312,7 +321,7 @@ function pdfPageHeader(page: number): string {
 }
 
 function summarizePdfPagesWithoutText(
-  meta: OnDiskMeta,
+  meta: Pick<OnDiskMeta, 'pageMap' | 'totalChars'>,
   start = 0,
   end = meta.totalChars ?? 0,
 ): FileMeta['pdfPagesWithoutText'] {
@@ -354,13 +363,19 @@ function summarizePdfPagesWithoutText(
 
 // ── Source validation / cache freshness ─────────────────────────────────
 
-function isRichDocument(kind: FileKind): boolean {
-  return kind === 'pdf' || kind === 'docx' || kind === 'spreadsheet' || kind === 'presentation';
+function hasNoTextBody(kind: FileKind): boolean {
+  return kind === 'image' || kind === 'video' || kind === 'audio' || kind === 'archive';
+}
+
+export function isRichDocument(kind: FileKind): kind is RichKind {
+  return kind === 'pdf' || kind === 'docx' || kind === 'odt' || kind === 'spreadsheet' || kind === 'presentation';
 }
 
 function isFresh(meta: OnDiskMeta, stat: fs.Stats): boolean {
   return meta.cacheVersion === EXTRACT_CACHE_VERSION
+      && meta.kind === kindOf(meta.absPath)
       && (meta.kind !== 'docx' || meta.docxExtractionVersion === DOCX_EXTRACTION_VERSION)
+      && (meta.kind !== 'spreadsheet' || meta.spreadsheetExtractionVersion === SPREADSHEET_EXTRACTION_VERSION)
       && meta.size === stat.size
       && meta.mtime === Math.floor(stat.mtimeMs)
       && (meta.kind !== 'text' || meta.ctime === stat.ctimeMs)
@@ -644,6 +659,30 @@ async function readUtf8LineSlice(
 
 // ── Materialisation (rich docs build text.md + pdf pageMap) ─────────────
 
+type RichKind = 'pdf' | 'docx' | 'odt' | 'spreadsheet' | 'presentation';
+
+async function extractRichText(
+  kind: RichKind,
+  read: (signal?: AbortSignal) => Promise<Buffer>,
+  meta: Pick<OnDiskMeta, 'pageMap' | 'extractionEmpty'>,
+): Promise<string> {
+  if (kind === 'docx') return docxBufferToMarkdown(await read());
+  if (kind === 'odt') return extractOffice('odt-text', read);
+  if (kind !== 'pdf') return extractOffice(kind === 'spreadsheet' ? 'spreadsheet-markdown' : 'pptx-markdown', read);
+
+  const pages = await pdfBufferToPages(await read());
+  const pageMap: NonNullable<OnDiskMeta['pageMap']> = [];
+  let text = '';
+  for (const [i, page] of pages.entries()) {
+    const charStart = text.length;
+    text += pdfPageHeader(i + 1) + page + (i < pages.length - 1 ? PDF_PAGE_SEPARATOR : '');
+    pageMap.push({ page: i + 1, charStart, charEnd: text.length });
+  }
+  meta.pageMap = pageMap;
+  if (pages.length && pages.every(page => !page.trim())) meta.extractionEmpty = true;
+  return text;
+}
+
 async function materialise(
   userId: string,
   absPath: string,
@@ -667,40 +706,14 @@ async function materialise(
     ...(kind === 'text' ? { ctime: stat.stat.ctimeMs } : {}),
     ...(isRichDocument(kind) ? { sourceVersion: fileSourceVersion(stat.stat) } : {}),
     ...(kind === 'docx' ? { docxExtractionVersion: DOCX_EXTRACTION_VERSION } : {}),
+    ...(kind === 'spreadsheet' ? { spreadsheetExtractionVersion: SPREADSHEET_EXTRACTION_VERSION } : {}),
   };
   let extracted: string | undefined;
 
-  if (kind === 'pdf') {
-    const buf = await fileSystemForPath(absPath).promises.readFile(absPath);
-    const pages = await pdfBufferToPages(buf);
-    // Build text.md with page delimiters + pageMap [charStart, charEnd).
-    const pageMap: Array<{ page: number; charStart: number; charEnd: number }> = [];
-    let acc = '';
-    for (let i = 0; i < pages.length; i++) {
-      const charStart = acc.length;
-      acc += pdfPageHeader(i + 1) + pages[i] + (i < pages.length - 1 ? PDF_PAGE_SEPARATOR : '');
-      pageMap.push({ page: i + 1, charStart, charEnd: acc.length });
-    }
-    extracted = acc;
-    base.totalChars = acc.length;
-    base.pageMap = pageMap;
-    // Keep the whole-document signal for callers that already use it.
-    if (pages.length > 0 && pages.every((p) => p.trim().length === 0)) {
-      base.extractionEmpty = true;
-    }
-  } else if (kind === 'docx') {
-    const buf = await fileSystemForPath(absPath).promises.readFile(absPath);
-    const md = await docxBufferToMarkdown(buf);
-    extracted = md;
-    base.totalChars = md.length;
-  } else if (kind === 'spreadsheet') {
-    const md = await extractOffice('spreadsheet-markdown', signal => fileSystemForPath(absPath).promises.readFile(absPath, { signal }));
-    extracted = md;
-    base.totalChars = md.length;
-  } else if (kind === 'presentation') {
-    const md = await extractOffice('pptx-markdown', signal => fileSystemForPath(absPath).promises.readFile(absPath, { signal }));
-    extracted = md;
-    base.totalChars = md.length;
+  if (kind === 'odt' && stat.size > 64 * 1024 ** 2) throw new Error('ODT exceeds 64 MiB. Export a smaller DOCX or text copy.');
+  if (isRichDocument(kind)) {
+    extracted = await extractRichText(kind, signal => fileSystemForPath(absPath).promises.readFile(absPath, { signal }), base);
+    base.totalChars = extracted.length;
   } else if (kind === 'legacy_office') {
     throw new UnsupportedFileKindError(absPath, kind);
   } else if (kind === 'text') {
@@ -751,8 +764,8 @@ async function prepareFresh(
   const dir = cacheDirFor(userId, absPath);
   const kind = kindOf(absPath);
 
-  // Media bodies never enter the text cache, including legacy misclassified entries.
-  if (kind === 'image' || kind === 'video' || kind === 'audio') {
+  // Neither media nor archive bytes belong in the text cache, even for legacy entries.
+  if (hasNoTextBody(kind)) {
     const { source, cid } = deriveScope(userId, absPath);
     return {
       absPath,
@@ -825,7 +838,7 @@ function peekMeta(userId: string, absPath: string): OnDiskMeta | null {
   let src: { size: number; mtime: number; stat: fs.Stats };
   try { src = statSource(absPath); } catch { return null; }
   const kind = kindOf(absPath);
-  if (kind === 'image' || kind === 'video' || kind === 'audio') return null;
+  if (hasNoTextBody(kind)) return null;
   const dir = cacheDirFor(userId, absPath);
   const existing = readMeta(dir);
   if (existing && existing.absPath === absPath && isFresh(existing, src.stat)) {
@@ -914,7 +927,7 @@ export async function readRange(
   } = {},
 ): Promise<TextReadResult> {
   const kind = kindOf(absPath);
-  if (kind === 'image' || kind === 'video' || kind === 'audio') throw new NoTextError(absPath, kind);
+  if (hasNoTextBody(kind)) throw new NoTextError(absPath, kind);
   if (kind === 'legacy_office') throw new UnsupportedFileKindError(absPath, kind);
 
   const maxContentChars = Number.isFinite(opts.maxContentChars)
@@ -1006,6 +1019,73 @@ export async function readRange(
   };
 }
 
+/** The tool has already authorized the outer file. ZIP names are never resolved
+ * against the host filesystem or used to create cache / edit identities. */
+export async function readArchiveSource(userId: string, absPath: string, entry?: string) {
+  const { stat, size, mtime } = statSource(absPath);
+  checkZipSize(size);
+  const bytes = await fileSystemForPath(absPath).promises.readFile(absPath);
+  const sourceVersion = fileSourceVersion(stat);
+  if (sourceVersion !== fileSourceVersion(statSource(absPath).stat)) {
+    throw new ZipReadError('E_ZIP_INVALID', 'ZIP changed during the read. Retry the same path.');
+  }
+  const item = await readZip(bytes, entry);
+  const meta: FileMeta = { absPath, bytes: size, mtime, kind: 'archive', ...deriveScope(userId, absPath) };
+  if (item.kind === 'directory') {
+    const listing = [
+      `${item.entries.length} files. Set archive_entry to an exact name below on this ZIP path. Sizes in bytes.`,
+      ...item.entries.map(file => JSON.stringify(file)),
+    ].join('\n');
+    return { data: Buffer.from(listing), meta, sourceVersion };
+  }
+
+  meta.kind = kindOf(item.name);
+  meta.bytes = item.data.length;
+  if (meta.kind === 'archive' || meta.kind === 'audio' || meta.kind === 'video' || meta.kind === 'legacy_office'
+      || (meta.kind === 'text' && !TEXT_EXTS.has(path.extname(item.name).toLowerCase())
+        && (!isUtf8(item.data) || item.data.includes(0)))) {
+    throw new ZipReadError('E_ZIP_UNSUPPORTED', 'This ZIP entry is not a supported document or image. Select another file or supply it separately.');
+  }
+  return { data: item.data, meta, sourceVersion };
+}
+
+/** Use the ordinary extractors and paging semantics on a single bounded member. */
+export async function readArchiveRange(
+  source: Awaited<ReturnType<typeof readArchiveSource>>,
+  opts: NonNullable<Parameters<typeof readRange>[2]>,
+): Promise<TextReadResult> {
+  const { data, meta, sourceVersion } = source;
+  const pdf: Pick<OnDiskMeta, 'pageMap' | 'extractionEmpty'> = {};
+  const encoding = meta.kind === 'text' ? opts.encoding : undefined;
+  let body: string;
+  if (isRichDocument(meta.kind)) {
+    body = await extractRichText(meta.kind, async () => data, pdf);
+  } else if (encoding) {
+    try { body = new TextDecoder(encoding, { fatal: true, ignoreBOM: encoding === 'utf-8' }).decode(data); }
+    catch { throw new TextEncodingMismatchError(meta.absPath, encoding); }
+  } else {
+    body = data.toString('utf8');
+  }
+  const start = Math.min(opts.charStart ?? 0, body.length);
+  const end = Math.min(opts.charEnd ?? body.length, body.length);
+  const slice = opts.lineStart !== undefined
+    ? sliceUtf8Lines(body, opts.lineStart, opts.lineEnd ?? opts.lineStart + 399, opts.maxContentChars)
+    : { charStart: start, startLine: startLineFor(body, start), requestedCharEnd: end,
+        content: body.slice(start, Math.min(end, start + (opts.maxContentChars ?? Infinity))) };
+  const coverage = summarizePdfPagesWithoutText(pdf, slice.charStart, slice.requestedCharEnd);
+  return {
+    content: slice.content,
+    meta: { ...meta, totalChars: body.length, ...(pdf.extractionEmpty ? { extractionEmpty: true } : {}),
+      ...(coverage ? { pdfPagesWithoutText: coverage } : {}) },
+    sourceVersion,
+    range: { charStart: slice.charStart, charEnd: slice.charStart + slice.content.length },
+    requestedCharEnd: slice.requestedCharEnd,
+    startLine: slice.startLine,
+    ...(encoding ? { encoding } : {}),
+    ...(meta.kind === 'text' && !encoding && !isUtf8(data) ? { notUtf8: true } : {}),
+  };
+}
+
 export async function readImageAsJpeg(
   userId: string,
   absPath: string,
@@ -1014,8 +1094,13 @@ export async function readImageAsJpeg(
   const kind = kindOf(absPath);
   if (kind !== 'image') throw new Error(`readImageAsJpeg: not an image: ${absPath}`);
   const buf = await fileSystemForPath(absPath).promises.readFile(absPath);
+  return imagePreview(buf);
+}
+
+export async function imagePreview(buf: Buffer): Promise<ImageReadResult> {
   const out = await toCompressedJpeg(buf, { maxDim: 1024, quality: 70 });
   return {
+    sourceHash: crypto.createHash('sha256').update(buf).digest('hex'),
     base64: out.buf.toString('base64'),
     mediaType: 'image/jpeg',
     sourceWidth: out.sourceWidth,
@@ -1033,7 +1118,7 @@ export async function getExtractedText(
   absPath: string,
 ): Promise<{ text: string; meta: FileMeta }> {
   const meta = await ensureFresh(userId, absPath);
-  if (meta.kind === 'image' || meta.kind === 'video' || meta.kind === 'audio') throw new NoTextError(absPath, meta.kind);
+  if (hasNoTextBody(meta.kind)) throw new NoTextError(absPath, meta.kind);
   if (meta.kind === 'legacy_office') throw new UnsupportedFileKindError(absPath, meta.kind);
   const text = await fileSystemForPath(absPath).promises.readFile(
     meta.kind === 'text'

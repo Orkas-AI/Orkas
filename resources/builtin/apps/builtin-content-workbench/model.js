@@ -64,6 +64,7 @@
         if(value?.productId!==undefined&&value.productId!==''&&!validId(value.productId))throw Error('DATA');
         if (!value || value.schemaVersion!==1 || value.id!==id || !validId(id) || !(value.operation==='auto'&&Object.hasOwn(operations,value.kind)||operations[value.kind]?.includes(value.operation)) || typeof value.title!=='string' || value.title.length>160 || typeof value.brief!=='string' || value.brief.length>40000 || !value.settings || !Array.isArray(value.assetIds) || value.assetIds.length>19 || !value.assetIds.every(validId) || !Array.isArray(value.jobs) || value.jobs.length>1 || !Array.isArray(value.results) || value.results.length>500) throw Error('DATA');
         for (const job of value.jobs) if (!validId(job.requestId) || !statuses.includes(job.status) || !Array.isArray(job.outputs)||job.errorCode!==undefined&&(typeof job.errorCode!=='string'||!/^E_[A-Z0-9_]{1,60}$/.test(job.errorCode))) throw Error('DATA');
+        for (const job of value.jobs) if(job.failureNotice!==undefined&&(job.status!=='failed'||typeof job.failureNotice!=='string'||job.failureNotice.length>2000||typeof job.text!=='string'||job.text.length>40000))throw Error('DATA');
         settings(value.settings);
         for (const r of value.results) if(!validId(r.assetId)||!validId(r.requestId)||(r.kind!=='reply'&&!/^[a-f0-9]{64}$/.test(r.outputId))||!/^[a-f0-9]{64}$/.test(r.digest))throw Error('DATA');
         return clone(value);
@@ -147,7 +148,14 @@
         // Execution can finish before host archival validates its deliverable.
         // Keep polling until that final receipt is durable, including failures.
         job.status=result.saved===false&&['completed','failed','stopped'].includes(result.status)?'saving':result.status;
-        job.text=(result.text||'').slice(0,40000);job.outputs=outputs;delete job.errorCode;if(job.status==='failed'&&/^E_[A-Z0-9_]{1,60}$/.test(result.error?.code))job.errorCode=result.error.code;
+        job.text=(result.text||'').slice(0,40000);job.outputs=outputs;delete job.errorCode;delete job.failureNotice;
+        if(job.status==='failed'){
+            if(/^E_[A-Z0-9_]{1,60}$/.test(result.error?.code))job.errorCode=result.error.code;
+            if(typeof result.replyText==='string'){
+                job.text=result.replyText.slice(0,40000);
+                job.failureNotice=typeof result.error?.message==='string'?result.error.message.slice(0,2000):'';
+            }
+        }
         return work;
     }
     // Publication and requested type only choose initial placement, never file retention.
@@ -173,9 +181,9 @@
     function canStart(work) { return work.jobs.length===0; }
     function failureText(job) { return job?.status==='failed'&&typeof job.text==='string'?job.text.slice(0,40000).trim():''; }
     function failureContent(job) {
+        if(job?.status==='failed'&&typeof job.failureNotice==='string')return {reply:job.text,notice:job.failureNotice,plain:true};
         const text=failureText(job);
-        // The group-chat executor appends its own error pill after any reply.
-        // Its optional private diagnostic belongs to chat, outside the app history.
+        // Compatibility for records saved with a combined legacy chat bubble.
         const host=/(?:^|\n\n)<span style="color:var\(--danger\)">([^<]*)(?:<\/span>|$)/.exec(text);
         if(!host)return {reply:text,notice:''};
         return {reply:text.slice(0,host.index).trimEnd(),notice:host[1]};

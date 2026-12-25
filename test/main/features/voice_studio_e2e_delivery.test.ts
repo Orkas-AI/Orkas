@@ -64,6 +64,41 @@ it.each(['flac','m4a','aac','ogg','opus'])('preserves mono when rendering a sing
   expect(meta.streams).toHaveLength(1);expect(meta.streams[0].sample_rate).toBe('48000');
   expect(meta.streams[0].channels).toBe(1);expect(Number(meta.format.duration)).toBeCloseTo(2,0);
 });
+it('identifies a rejected render field and preserves the source rate when corrected', async () => {
+  const source = path.join(root, 'source.wav');
+  const original = await fs.readFile(source);
+  await save({ segments: [{ id: 'clip', path: 'source.wav' }], export: { format: 'wav', sample_rate: 44100 } });
+  const file = path.join(root, 'render.json');
+  await fs.writeFile(file, JSON.stringify({ project, export: { sample_format: 's16' } }));
+  const failure = await audio.default({ args: ['render', file] });
+  expect(failure).toMatchObject({ ok: false, code: 'E_FORMAT' });
+  expect(failure.message).toContain('sample_format');
+  expect(failure.message).not.toContain('s16');
+  for (const key of ['format', 'sample_rate', 'channels', 'bit_depth', 'bitrate_kbps', 'normalize_loudness', 'target_lufs', 'true_peak_db']) {
+    expect(failure.message.split(/[^a-z_]+/)).toContain(key);
+  }
+  expect((await fs.readdir(root)).filter(name => name.startsWith('export-') || name.startsWith('.voice-'))).toEqual([]);
+  await fs.writeFile(file, JSON.stringify({ project, export: { bit_depth: 16 } }));
+  const rendered = await audio.default({ args: ['render', file] });
+  expect(rendered.ok).toBe(true);
+  expect(probe(output(rendered)).streams[0]).toMatchObject({ codec_name: 'pcm_s16le', sample_rate: '44100', channels: 1 });
+  expect(pcm(output(rendered)).equals(pcm(source))).toBe(true);
+  expect((await fs.readFile(source)).equals(original)).toBe(true);
+});
+it('rejects unknown settings from projects and transfers without echoing unsafe keys or values', async () => {
+  await save({ export: { bitDepth: 16 } });
+  await expect(call('render')).rejects.toMatchObject({ code: 'E_FORMAT', message: expect.stringContaining('bitDepth') });
+  await save();
+  for (const key of ['', 'unexpected\n/private/path', 'x'.repeat(512)]) {
+    const failure = await call('convert', { input_path: 'source.wav', format: 'wav', export: { [key]: 'private-value' } })
+      .catch((error: Error) => error);
+    expect(failure).toMatchObject({ code: 'E_FORMAT', message: expect.stringContaining('bit_depth') });
+    expect(failure.message).not.toMatch(/private|x{65}|\n/);
+  }
+  await expect(call('extract', { input_path: 'source.wav', export: { unknown_option: true } }))
+    .rejects.toMatchObject({ code: 'E_FORMAT', message: expect.stringContaining('unknown_option') });
+  expect((await fs.readdir(root)).filter(name => name.startsWith('export-'))).toEqual([]);
+});
 it('honors explicit export specifications and retains default MP3 encoding for a mono recording',async()=>{
   await save({segments:[{id:'source',path:'source.wav'}],export:{format:'wav',sample_rate:24000,channels:1,bit_depth:24,normalize_loudness:false}});
   const result=await call('render');
@@ -120,6 +155,80 @@ it('selects an explicitly requested audio track and never silently chooses among
   const result=await call('extract',{input_path:'multi.mkv',audio_stream:1});
   expect(pcm(output(result))).toEqual(pcm(path.join(root,'second.wav')));
 });
+it('blocks ambiguous audio before render or transcription and accepts the extracted selection', async () => {
+  const multi = path.join(root, 'dual.mkv');
+  ff(['-i', path.join(root, 'source.wav'), '-f', 'lavfi', '-i', 'sine=frequency=220:sample_rate=44100:duration=2',
+    '-map', '0:a', '-map', '1:a', '-c:a', 'pcm_s16le', multi]);
+  const settings = { format: 'wav', sample_rate: 44100, channels: 1 };
+  const single = { id: 'clip', path: 'source.wav' };
+  await save({ segments: [{ ...single, path: 'dual.mkv' }], export: settings });
+  expect((await call('status')).segments[0].audio_streams).toHaveLength(2);
+  await expect(call('render')).rejects.toMatchObject({ code: 'E_AUDIO_TRACK', message: expect.stringContaining('segments[0]') });
+  await save({ segments: [single], music: { path: 'dual.mkv' } });
+  await expect(call('render')).rejects.toMatchObject({ code: 'E_AUDIO_TRACK', message: expect.stringContaining('music') });
+  delete process.env.ORKAS_WHISPER_MODEL;
+  await expect(call('transcribe', { input_path: 'dual.mkv' })).rejects.toMatchObject({ code: 'E_AUDIO_TRACK' });
+  expect((await fs.readdir(root)).sort()).toEqual(['dual.mkv', 'source.wav', 'voice-project.json']);
+  const extracted = await call('extract', { input_path: 'dual.mkv', audio_stream: 1 });
+  await save({ segments: [{ ...single, path: extracted.files[0] }], export: settings });
+  const selected = ff(['-i', multi, '-map', '0:a:1', '-f', 's16le', '-']);
+  expect(pcm(output(await call('render'))).equals(selected)).toBe(true);
+});
+
+it.each(['duration_sec', 'audio_stream'])('rejects misplaced segment %s only at render and preserves older metadata', async field => {
+  const clip = { id: 'clip', path: 'source.wav', annotation: 'saved by editor' };
+  const settings = { format: 'wav', sample_rate: 44100 };
+  await save({ segments: [{ ...clip, [field]: 1 }], export: settings });
+  const old = await fs.readFile(project);
+  expect((await call('status')).segments[0].status).toBe('ready');
+  await expect(call('render')).rejects.toMatchObject({ message: expect.stringContaining(`segments[0].${field}`) });
+  expect(await fs.readFile(project)).toEqual(old);
+  expect((await fs.readdir(root)).sort()).toEqual(['source.wav', 'voice-project.json']);
+  await save({ segments: [{ ...clip, start_sec: 1, end_sec: 2 }], export: settings });
+  expect((await call('render')).duration_sec).toBe(1);
+});
+
+it.each(['wav', 'flac'])('keeps the quiet 24-bit signal across %s cuts, silence and concatenation', async format => {
+  const file = path.join(root, 'quiet.wav');
+  ff(['-f', 'lavfi', '-i', 'aevalsrc=0.00001*sin(2*PI*330*t):s=44100:d=1', '-c:a', 'pcm_s24le', file]);
+  const decode = (name: string) => ff(['-i', name, '-f', 's24le', '-']);
+  const original = decode(file);
+  expect(original.some(v => v !== 0)).toBe(true);
+  const settings = { format, sample_rate: 44100, channels: 1, bit_depth: 24 };
+  const converted = await call('convert', { input_path: 'quiet.wav', export: settings });
+  expect(decode(output(converted)).equals(original)).toBe(true);
+  await save({ segments: [{ id: 'first', path: 'quiet.wav', end_sec: .5, gap_after_sec: .25 },
+    { id: 'second', path: converted.files[0], start_sec: .5 }], export: settings });
+  const fileOut = output(await call('render'));
+  const split = 22050 * 3;
+  const expected = Buffer.concat([original.subarray(0, split), Buffer.alloc(11025 * 3), original.subarray(split)]);
+  expect(decode(fileOut).equals(expected)).toBe(true);
+  expect(probe(fileOut).streams[0].bits_per_raw_sample).toBe('24');
+  expect(decode(file).equals(original)).toBe(true);
+});
+
+it.each([8000, 12000, 16000, 24000, 48000])('checks Opus input rate %i separately from playback rate', async rate => {
+  const options = { format: 'opus', sample_rate: rate, channels: 1 };
+  const result = await call('convert', { input_path: 'source.wav', export: options });
+  const data = await fs.readFile(output(result));
+  const index = data.indexOf('OpusHead');
+  expect(index).toBeGreaterThan(0);
+  expect(data.readUInt32LE(index + 12)).toBe(rate);
+  expect(result.sample_rate).toBe(48000);
+  expect(pcm(output(result)).length).toBe(2 * 48000 * 2);
+  if (rate === 16000) {
+    const { verifyRate } = require('../../../resources/builtin/marketplace/agents/5f890bd72ac4/skills/voice-project/scripts/transfer.js');
+    await expect(verifyRate(output(result), { ...options, sample_rate: 24000 }, 48000)).rejects.toMatchObject({ code: 'E_EXPORT' });
+    await expect(verifyRate(output(result), options, 16000)).rejects.toMatchObject({ code: 'E_EXPORT' });
+    await expect(verifyRate(path.join(root, 'source.wav'), options, 48000)).rejects.toMatchObject({ code: 'E_EXPORT' });
+    await save({ segments: [{ id: 'clip', path: 'source.wav' }], export: options });
+    const rendered = await call('render');
+    expect(rendered.sample_rate).toBe(48000);
+    const bytes = await fs.readFile(output(rendered));
+    expect(bytes.readUInt32LE(bytes.indexOf('OpusHead') + 12)).toBe(rate);
+  }
+});
+
 it('applies requested sample rate, channels and lossy bitrate on conversion',async()=>{
   const result=await call('convert',{input_path:'source.wav',export:{format:'mp3',sample_rate:32000,channels:2,bitrate_kbps:128}});
   expect(probe(output(result)).streams[0]).toMatchObject({sample_rate:'32000',channels:2,bit_rate:'128000'});

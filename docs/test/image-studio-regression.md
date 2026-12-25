@@ -10,6 +10,12 @@ When the user explicitly requests native PNG with `/export-png`, only a current,
 | A saved request names a retired external workflow or optional image command | Reject before contacting a service, starting a command, consuming a generation slot or replacing a project file. Existing outputs remain available for inspection and local export. | `test/main/model/core-agent/image-studio-tool.test.ts`, `test/main/features/image_studio_skill_scripts.test.ts` |
 | The user requests PNG and vector PDF from one SVG | Inspect the same native HTML candidate for both outputs. Confirm the PNG's alpha, the vector PDF and the original SVG's bytes. PNG-only delivery uses the existing local conversion path. | `test/main/features/image_studio_skill_scripts.test.ts`, `test/main/quality/studio-skill-references.test.ts` |
 
+The local asset capability receipt exposes pixel sampling and text location. The bundled raster route uses Sharp. `test/main/features/image_studio_skill_scripts.test.ts` covers the shipped guidance and response fields.
+
+For nearest-neighbor PNG resizing, compare decoded color and alpha after extracting and repeating a partially transparent edge in both process and batch mode. An unsupported kernel reports the field and the supported values without writing a file.
+
+Run the documented `flop` and `extend` requests and their vertical `flip` counterpart against asymmetric RGBA pixels. Compare the exact output pixels and the original bytes. An unsupported mirror operation reports its field and the supported directions without writing a file.
+
 ## Reference intent and edited output
 
 | Scenario | Observable result | Owning cases |
@@ -28,3 +34,13 @@ When the user explicitly requests native PNG with `/export-png`, only a current,
 Configured image providers own their billing and runtime availability. The
 public generation preflight checks the configured provider and the exact
 request. A status or recovery read does not dispatch a replacement generation.
+
+- For `locate_text`, check both light and dark lettering over offset shadows.
+  The measured ink and box must match the foreground even when a nearby
+  stroke crosses the shadow's sampling ring. Keep the textured-background,
+  stacked-line, mask and protected-pixel controls.
+- Default PNG processing preserves full color in both single and batch jobs.
+  Compare decoded pixels for crops and overlays. An explicit PNG quality
+  still permits palette quantization. Batch reuse distinguishes default
+  truecolor from older palette output. Provenance verification accepts an
+  old palette conversion only when replaying its encoding reproduces the bytes.

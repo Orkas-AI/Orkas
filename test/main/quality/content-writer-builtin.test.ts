@@ -82,6 +82,16 @@ describe('ContentWriter builtin contract', () => {
     expect(formats).toContain('Xiaohongshu does not render Markdown');
     expect(formats).toMatch(/stay plain text even inside a Markdown file: no `#` heading lines, `\*\*bold\*\*`/);
     expect(formats).toContain('topic tags such as `#论文解读` stay');
+    // Requester decision 2026-12-09: the model picks an ordinary or long-form
+    // Xiaohongshu note by the material's density and says when it is long-form.
+    expect(formats).not.toContain('long-form when an article is requested');
+    expect(formats).toContain('an ordinary note when the body fits its limit of about 1,000 characters, otherwise a long-form note (长文), and tell the user when the copy needs one');
+    // Hard lengths are counted, not estimated: X weighs CJK as two and a link as 23.
+    expect(formats).toContain('count the final text with a short script before delivering and trim until it fits');
+    expect(formats).toContain('as two of its 280, and each link as 23');
+    // Requester decision 2026-12-09: trimming to fit never drops a disclosure
+    // or a kept fact's condition; the model says so when they cannot fit.
+    expect(formats).toContain('cut wording, examples and secondary points first, keep required disclosures and the conditions on the facts you keep, and if they still do not fit, say so instead of dropping them');
     expect(programs).toContain('a table of topics is not a substitute');
     expect(programs).toContain('low, medium, high, critical');
     expect(programs).toContain('coordinated attack');
@@ -104,13 +114,23 @@ describe('ContentWriter builtin contract', () => {
     expect(skill).toContain('references/illustrations.md');
     expect(illustrations).toMatch(/Source figures[\s\S]*Data charts[\s\S]*Generated images/);
     expect(illustrations).toContain('Never ask an image model to draw data');
-    expect(illustrations).toContain('Make one generation call per planned image');
+    expect(illustrations).toContain('one generation call per planned image');
+    // Requester decisions 2026-12-09: the bundled Python has no imaging package, so a generated
+    // cover's title is set in SVG. The "draw the cover as SVG" sentence was withdrawn after it
+    // changed no run (1.0.63, 0 of 6 covers).
+    expect(illustrations).not.toContain('Draw it as an SVG like a chart unless you generate a background for it.');
+    expect(illustrations).toContain('generate the background without text and set the title over it in an SVG.');
+    expect(illustrations).not.toContain('add the title afterwards with a local script');
     expect(illustrations).toContain('Regenerate only when the user asks');
     expect(illustrations).toContain('Open every produced image before delivery');
     // Lead with the image that carries the main claim; phone-legible labels; Xiaohongshu cover first.
     expect(illustrations).toContain("Start with the image that carries the piece's main claim");
     expect(illustrations).toContain('about 18 px or larger on a 1080-px-wide card');
     expect(illustrations).toContain('For Xiaohongshu, image 1 is the cover');
+    // The bundled CPython ships without plotting or imaging packages
+    // (requester decision 2026-12-08).
+    expect(illustrations).toContain('no plotting or imaging packages (no matplotlib or Pillow)');
+    expect(illustrations).toContain('write the chart directly as an SVG file');
   });
 
   it('keeps the packaged agent and skill identities aligned', () => {
@@ -253,7 +273,7 @@ describe('ContentWriter builtin contract', () => {
     expect(skill).toContain('individual social posts');
     expect(bundle).toContain('first non-empty line a distinct headline');
     expect(bundle).toContain('explicit low-friction action or decision prompt');
-    expect(bundle).toContain('skip `manage_execution_plan`');
+    expect(bundle).not.toContain('manage_execution_plan');
     expect(bundle).toContain('artifact-first `draft`, `revise`, `humanize`, or `adapt`');
     expect(bundle).toContain('not a plan/status update or completion summary');
     const delivery = skill.split('## Apply format and delivery rules')[1].split('## Non-negotiable limits')[0];
@@ -274,8 +294,12 @@ describe('ContentWriter builtin contract', () => {
     expect(bundle).toContain('not fixed meeting fields');
     expect(skill).toContain('add no interpretation, implication, bridge claim');
     expect(skill).toContain('A headline is also a claim');
-    expect(skill).toContain('make the first line `主题：...`');
-    expect(skill).toContain('make the only CTA `[阅读全文](/report)`');
+    // Newsletter subject and single-CTA rules live in the format reference;
+    // the Skill body carries no regression-case answer (requester decision
+    // 2026-12-08).
+    expect(skill).not.toContain('[阅读全文](/report)');
+    expect(formats).toContain('Always render a distinct subject as the first non-empty line');
+    expect(formats).toContain('Finish with a literal destination count of one');
     expect(skill).toMatch(/Derive short evidence-family labels from the request's material current\s+claims/);
     expect(skill).toContain('Do not target an arbitrary source count');
     expect(skill).toMatch(/A source may cover several families only when its body directly\s+supports each one/);
@@ -307,6 +331,11 @@ describe('ContentWriter builtin contract', () => {
     // Articles that introduce or explain are not trimmed to post length; explainers lead with the
     // source's headline evidence and give numbers reference points; social attribution stays in plain words.
     expect(formats).toContain('(文章、介绍、解读、分析) is not a short post');
+    // Requester decisions 2026-12-09: numbers come from the source, not the notes, including the
+    // parts it points to. The conclusion-first trim sentence was withdrawn: in 1.0.63 it pushed the
+    // Weibo post over 140 in 5 of 6 runs without restoring the conditional conclusion.
+    expect(formats).toContain('When notes or a summary come with the source, take every number and claim you use from the source itself, and read the parts it points to (an appendix, table or section) for the comparisons and conditions behind them.');
+    expect(formats).not.toContain("The source's main conclusion, with its conditions, outranks its supporting details");
     expect(formats).toContain('two or three title options of at most 20 characters each');
     expect(formats).toContain("find the source's own headline evidence");
     expect(formats).toContain('say where the subject trails as well as where it leads');
@@ -316,7 +345,7 @@ describe('ContentWriter builtin contract', () => {
     expect(skill).toContain('In social copy, a plain-words attribution is the citation');
     expect(formats).toContain('Never ask which publishing platform to use');
     expect(formats).toContain('only when they materially change the artifact');
-    expect(formats).toContain('skip `manage_execution_plan`');
+    expect(formats).not.toContain('manage_execution_plan');
     expect(formats).toContain('status/completion summary');
     expect(formats).toMatch(/copy format within the caller's scope that is not listed/i);
     expect(bundle).toContain('Judge the delivered artifact after applied edits');

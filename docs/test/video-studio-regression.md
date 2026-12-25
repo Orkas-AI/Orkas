@@ -3,11 +3,41 @@
 Use isolated projects and prepared target-native FFmpeg/FFprobe runtimes. The
 old plan-and-gate production flow is retired. One request gathers material,
 writes/checks/renders a timeline and ships a playable video. Ordinary local
-editing, preview, reorder and rendering do not ask for plan approval. User-owned
-paid generation still needs its applicable spending authority; the open edition
-has no official credit card, account gate or managed fallback.
+editing, preview, reorder and rendering use the saved cut. The installed
+VideoStudio Agent and desktop use contract 4. A storyboard decision governs the
+cut. New video or image generation requires a separate offer for the configured
+provider. The offer shows the requested quantities and the unknown provider fee.
+The provider bills the user's account directly.
 
 Use the bounded `video.check` preview for sampled scene starts and ends before rendering. Request `video.sheet` for missing times or when no preview attached. For static-promotion blocks, verify which still-only scenes were identified, preserve a user's accepted override, and keep the original checks for non-promotional footage. The local trim, seek, render, delivery and reply-link cases exercise the real backend without external generation.
+
+## Storyboard, configured-service decisions and local delivery
+
+| Scenario | Expected behavior | Owner |
+| --- | --- | --- |
+| A long or explicitly reviewed board is ready | The canvas waits for confirmation. Its action sends the storyboard title to the assigned VideoStudio task and resumes the same draft. Short boards can proceed under the existing duration and shot limits. | `video_decision_e2e_flow.spec.ts`, `video-review-gate.test.ts` |
+| A saved cut needs additional shots or images | Validate all shot IDs, locked scenes, counts and service settings before creating the offer. The form shows the quantities and states that the configured provider's charge is unknown. | `video-budget-input.test.ts`, `video_price_e2e_card.spec.ts` |
+| The reply accepts, declines or refers to another form | A typed confirmation can authorize the matching saved offer. The archived form closes once. A changed cut, a different task or an already consumed authorization cannot admit a new request. | `video_decision_e2e_flow.spec.ts`, `video-budget-input.test.ts`, `video_production_spend.test.ts` |
+| The planned shot is claimed twice | A confirmed count of one admits a single reservation, including concurrent claims. Existing completed media can be reused and unresolved provider work retains its receipt. | `video-budget-input.test.ts`, `video_production_spend.test.ts` |
+| A saved cut needs narration or already has local recordings | Check the scoped narration plan and measured fit before asking a configured voice to synthesize. Verify the local recording, timing and rendered audio separately. | `video-budget-input.test.ts`, `generate-speech-tool.test.ts`, `video_audio_e2e_delivery.test.ts` |
+| A file needed for an update is unavailable | The canvas identifies the affected shot and keeps the last delivered version. Restoring the source allows a later local render. | `video_canvas_e2e_journey.spec.ts` |
+
+## Canvas edits, configured jobs and delivery evidence
+
+| Scenario | Expected evidence | Owner |
+| --- | --- | --- |
+| A note cannot save, two writers change the same text, or a file exceeds the drop limit | The draft text stays editable. Only an explicit second save replaces a concurrent change. The app counts refused files and shows the accepted ones. Invalid trim endpoints leave the saved clip untouched. | `video_canvas_e2e_edges.spec.ts` |
+| Open a long cut or a note containing many text lines | The last shot is reachable in a 60-shot cut. Long notes page their text without hiding narration, preserve keyboard focus and change the correct slot. A task without VideoStudio does not inherit the canvas from a shared directory. | `video_canvas_e2e_edges.spec.ts`, `video_canvas_e2e_panel.spec.ts` |
+| Choose footage, model settings and first and last frames | Use the chosen configured service on the shot. Keep the chat model independent. Invalid drag targets leave the original in place. A changed resume receipt asks for another click before starting a request. | `video_canvas_e2e_edits.spec.ts`, `video_canvas_e2e_models.spec.ts`, `video_canvas_e2e_operations.spec.ts` |
+| Prepare a first cut with an unfinished shot | A blank request focuses the missing words. A failed request leaves the first version unpublished. After a successful retry, the new shot is placed once. Auto shots are handed to VideoStudio after the configured jobs finish. | `video_canvas_e2e_journey.spec.ts` |
+| Two shots share one asset, a provider rejects one shot, or a completed take cannot be placed | Confirm configured requests once. A shared asset produces one replacement. A failed request leaves its prior material. Placement failure keeps the new file available, and placing it later does not remake it. Stop preserves completed files and leaves rendering for a later action. | `video_canvas_e2e_making.spec.ts` |
+| Revise a version without a model | Verify that a caption or shot edit changes the intended field and keeps the page and earlier version. Select and download the older video byte for byte. A selected shot travels with the next accepted message. | `video_canvas_e2e_panel.spec.ts` |
+| Plan original page motion or a local 3D shot | Save timing and motion choices before the page. Review contact, light, overlaps and requested backgrounds on decoded frames, including the cues and joins. Local Blender and Three.js use the saved cut and stay within its repair procedure. | `video_agent_package.test.ts`, `video-blender-tool.test.ts`, manual local Blender workflow |
+
+The native configured-service fixture returns local colour-bar media to isolate
+the vendor response. The canvas, IPC edit path, media reads and final render
+run in the desktop app. Use the adapter tests to verify request shapes, model
+selection and job recovery separately.
 
 ## Deterministic and manual scenario portfolio
 
@@ -381,6 +411,24 @@ On the declared Linux FFmpeg 7 build, a 30 fps fourteen-frame cut could be muxed
 | A narrated video the user gave no length ends each scene in silence, because the scenes kept their planned lengths after the lines came out shorter | `generate_speech` timing feedback: a short line keeps its scene and is lengthened only when the user asked for a length, otherwise the scene becomes the line plus about half a second; a fitting line's scene does the same when no length was asked for. Failed with the speech tool before | `generate-speech-tool.test.ts` |
 | A narrated video renders scenes with no line and nothing under them, so it goes silent after its first lines | `video.check` and the Agent's `video.render` name a run of 3 s or more of scenes with no narration, no kept clip sound and no music or narration track, as an error to fix before rendering; a canvas re-render of a user's edit is not held back; a video with no narration at all is not checked. Failed with the check, the render block or the tool's flag removed | `video_timeline.test.ts`, `video_timeline_render.test.ts`, `video-timeline-tool.test.ts` |
 | A video whose narration was written for its scenes but never voiced renders as silent captions | The same check names scenes with narration text, no voiced scene anywhere and nothing under them (3 s or more) as `TIMELINE_NARRATION_UNVOICED`, an error before the Agent renders; a short or music-backed one is left alone. Failed with that branch removed | `video_timeline.test.ts`, `video_timeline_render.test.ts` |
+
+## Configured Seedance 2.6
+
+The Video settings picker persists the user's Seedance 2.6 entry and keeps
+the public Orkas API entry independently selectable. Canvas and app choices
+preserve the configured service identity. The mocked provider round trip
+checks 4K, all supported references and native automatic duration/aspect
+ratio for editing. Use the video generation, authentication, canvas and
+app-media owner tests plus the Seedance settings E2E.
+
+## Caption spacing, emphasis, and examples
+
+`video_studio_transcript_timing.test.ts`, `video_phrases.test.ts`, and
+`video_edit_captions.test.ts` cover Korean word spacing, opening punctuation,
+thousands separators and whole-word emphasis in the desktop and bundled
+caption paths. `video_agent_package.test.ts` checks that the example subtitle
+options use independent sample text throughout the Skill, reference and
+argument errors.
 
 ## Still review, screen demonstrations, and caption recovery
 

@@ -19,7 +19,8 @@ import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
-import { userConversationHistoryCacheDir, appConversationForPath, appConversationRoot, appLocalConversationRoot } from '../paths';
+import { userConversationHistoryCacheDir, userRoot, appConversationForPath, appConversationRoot, appLocalConversationRoot } from '../paths';
+import { assertLocalImportTarget } from '../util/file-import';
 import { createLogger } from '../logger';
 import { logErrorSummary, logPathRef } from '../util/log-redact';
 import { persistToolResult, TOOL_RESULT_REF_HASH_HEX } from '../util/tool-result-cap';
@@ -69,7 +70,7 @@ type CachePaths = {
 
 const builds = new Map<string, Promise<LatestPageCache | null>>();
 const liveBuilds = new Map<string, Set<Promise<GroupMessage[]>>>();
-const purgeBarriers = new Map<string, Promise<void>>();
+const purgeBarriers = new Map<string, Promise<boolean>>();
 const sourceKey = (userId: string, sourceFile: string) => JSON.stringify([userId, path.resolve(sourceFile)]);
 
 function snapshotIdentity(stat: fs.Stats): Omit<SourceSnapshot, 'tailHash'> {
@@ -118,8 +119,12 @@ function isLatestPageCache(value: unknown): value is LatestPageCache {
       || (Number.isSafeInteger(cache.nextCursor) && cache.nextCursor! >= 0));
 }
 
+export function conversationHistoryCacheKey(sourceFile: string): string {
+  return createHash('sha256').update(path.resolve(sourceFile)).digest('hex').slice(0, 32);
+}
+
 function cachePaths(userId: string, sourceFile: string): CachePaths {
-  const key = createHash('sha256').update(path.resolve(sourceFile)).digest('hex').slice(0, 32);
+  const key = conversationHistoryCacheKey(sourceFile);
   const cid = appConversationForPath(userId, sourceFile);
   const canonicalRoot = cid ? appConversationRoot(userId, cid) : null;
   const localRoot = cid && canonicalRoot && path.resolve(sourceFile) === path.join(canonicalRoot, 'messages.jsonl')
@@ -722,7 +727,8 @@ export async function readConversationHistoryPage(
 export async function purgeConversationHistoryCache(
   userId: string,
   sourceFile: string,
-): Promise<void> {
+  { onlyIfSourceMissing = false }: { onlyIfSourceMissing?: boolean } = {},
+): Promise<boolean> {
   if (isMainThread) {
     const key = sourceKey(userId, sourceFile);
     const generation = conversationHistoryLifetime();
@@ -731,7 +737,7 @@ export async function purgeConversationHistoryCache(
     const pending = Promise.resolve(previous).catch(() => {}).then(async () => {
       await Promise.allSettled(admitted);
       if (generation !== conversationHistoryLifetime()) throw new ConversationHistoryClosedError();
-      await historyRequest({ kind: 'purge', userId, sourceFile });
+      return historyRequest<boolean>({ kind: 'purge', userId, sourceFile, onlyIfSourceMissing });
     });
     purgeBarriers.set(key, pending);
     const cleanup = () => { if (purgeBarriers.get(key) === pending) purgeBarriers.delete(key); };
@@ -740,7 +746,24 @@ export async function purgeConversationHistoryCache(
   }
   const key = `${userId}\u0000${path.resolve(sourceFile)}`;
   await builds.get(key)?.catch(() => {});
-  await fsp.rm(cachePaths(userId, sourceFile).entryDir, { recursive: true, force: true });
+  const { entryDir } = cachePaths(userId, sourceFile);
+  try {
+    if (!(await fsp.lstat(entryDir)).isDirectory()) return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+  await assertLocalImportTarget(userRoot(userId), entryDir);
+  // Recheck on the worker, after earlier reads/builds for this path drained.
+  // A restore may already have published a new source since the deletion.
+  if (onlyIfSourceMissing) {
+    try { await fsp.lstat(sourceFile); return false; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  }
+  // Keep recursive unlinks on this Worker. Async recursive removal fans out
+  // file operations into libuv's shared pool and delays foreground reads.
+  fs.rmSync(entryDir, { recursive: true, force: true });
+  return true;
 }
 
 /** Project a bounded search/forward window in the worker. */

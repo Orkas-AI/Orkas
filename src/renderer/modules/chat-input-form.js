@@ -579,28 +579,31 @@
   function renderChatInputForm(container, message, opts = {}) {
     if (!message || !message.form || !Array.isArray(message.form.fields)) return;
     const form = message.form;
-    const submitted = !!(opts.readonly || form.submitted);
+    const closed = !!form.closed_by_reply;
+    const submitted = !closed && !!(opts.readonly || form.submitted);
     // A stale form is unsubmitted but superseded by a newer form from the
     // same agent: its values can no longer decide anything (the backend
     // rejects them against the current artifact), so offering a live submit
     // button would only collect a doomed click. Rendered like a readonly
     // form plus a pointer to the newest card.
-    const stale = !submitted && !!opts.stale;
+    const stale = !submitted && !closed && !!opts.stale;
 
     // Draft hydration: an unsubmitted form re-rendered after a tab switch
     // pulls the user's in-progress values out of `_formDrafts` so they
     // don't lose their typing. A submitted form drops any stale draft —
     // server-side `form.values` is authoritative now.
     const draftKey = _draftKey(opts.cid, form.form_id);
-    const draftValues = !submitted ? _formDrafts.get(draftKey) : null;
-    if (submitted) _formDrafts.delete(draftKey);
+    const draftValues = !submitted && !closed ? _formDrafts.get(draftKey) : null;
+    if (submitted || closed) _formDrafts.delete(draftKey);
 
     container.classList.add('chat-input-form');
     if (submitted) container.classList.add('is-submitted');
     if (stale) container.classList.add('is-stale');
     const title = document.createElement('div');
     title.className = 'form-title';
-    title.textContent = t(submitted ? 'chat.form.readonly_title' : stale ? 'chat.form.stale_title' : 'chat.form.title');
+    const titleKey = submitted ? 'chat.form.readonly_title' : closed ? 'chat.form.closed_title' : stale ? 'chat.form.stale_title' : 'chat.form.title';
+    title.setAttribute('data-i18n', titleKey);
+    title.textContent = t(titleKey);
     container.appendChild(title);
 
     const bodyEl = document.createElement('div');
@@ -616,7 +619,7 @@
         .map((entry) => entry.name),
       onChange: () => {
         _refreshSubmitState();
-        if (submitted) return;
+        if (submitted || closed) return;
         const snap = {};
         for (const f of fields) {
           try { snap[f.field.id] = f.read(); } catch (_) { /* skip */ }
@@ -631,7 +634,7 @@
       // cleared this field" (preset = '' / 0 / false / []) from "no preset,
       // fall back to field.default". Passing the key with value `undefined`
       // would defeat that and hide the schema-defined defaults.
-      const buildOpts = { disabled: submitted || stale };
+      const buildOpts = { disabled: submitted || stale || closed };
       if (draftValues && Object.prototype.hasOwnProperty.call(draftValues, f.id)) {
         buildOpts.presetValue = draftValues[f.id];
       } else if ((submitted || form.submission_pending) && form.values
@@ -643,6 +646,7 @@
       bodyEl.appendChild(built.el);
     }
     container.appendChild(bodyEl);
+    if (closed) return;
 
     // Submitted forms get a "submitted · time" stamp instead of action buttons.
     if (submitted) {

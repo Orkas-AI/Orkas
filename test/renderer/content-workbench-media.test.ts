@@ -34,6 +34,22 @@ it('preserves the saved reply and isolates the host error pill from trailing mar
  expect(m.failureContent({...job,status:'completed'})).toEqual({reply:'',notice:''});
 });
 
+it.each(['', 'Example:\n\n<span style="color:var(--danger)">Sample warning</span>\n\nKeep the conclusion.'])(
+ 'uses structured failure content when saving and reopening a job with reply %j', replyText=>{
+  const work={...m.draft('image','en'),id:'work-with-failure'};
+  const job={requestId:'request-one',status:'running',text:'',outputs:[]};work.jobs=[job];
+  const message='The service returned an error for <image> & caption.';
+  m.inspect(work,job,{status:'failed',files:[],replyText,error:{code:'E_TASK',message},
+   text:`${replyText}\n\n<span style="color:var(--danger)">Host error</span> <span data-fixture-detail="1">Private detail</span>`});
+  expect(m.failureContent(job)).toMatchObject({reply:replyText,notice:message});
+  const stored=JSON.stringify(work);
+  expect(stored).not.toContain('Private detail');
+  expect(m.failureContent(m.readWork(JSON.parse(stored),work.id).jobs[0])).toMatchObject({reply:replyText,notice:message});
+  m.inspect(work,job,{status:'completed',text:'Saved.',files:[]});
+  expect(m.failureContent(job)).toEqual({reply:'',notice:''});
+ },
+);
+
 it.each(['image','video','audio'])('selects the first usable configured %s service once and preserves explicit choices',kind=>{
  const work=m.draft(kind,'zh'),first={id:'a'.repeat(32),provider:kind==='image'?'openai':kind==='video'?'doubao':'elevenlabs',model:'user-model',label:'My studio',name:'Configured model',managed:false,available:true},second={...first,id:'b'.repeat(32)};
  expect(m.selectFirstService(work,[], 'zh')).toBe(false);expect(work.settings).not.toHaveProperty('serviceId');

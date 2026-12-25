@@ -20,6 +20,7 @@ import { projectHistoryMediaText } from '../../util/history-media';
 
 import * as crypto from 'node:crypto';
 import { buildLanguageDirective, type Lang } from '../../i18n.js';
+import { SOURCE_REUSE_GUIDANCE } from '../../prompts/chat_prompt_composer.js';
 import { localCliCapabilities } from './registry.js';
 
 export const CLI_HISTORY_MAX_TURNS = 5;
@@ -88,6 +89,7 @@ export function buildCliDurableInstructions(input: {
 
   const intentRules = String(input.intentRules || '').trim();
   if (intentRules) blocks.push(intentRules);
+  blocks.push(SOURCE_REUSE_GUIDANCE);
 
   const workflow = String(input.workflow || '').trim();
   if (workflow) blocks.push(`## Workflow\n\n${workflow}`);

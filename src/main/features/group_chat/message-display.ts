@@ -1,13 +1,18 @@
 import { splitMarkdownProseCode } from '../../util/markdown-prose-code';
 import type { GroupMessage } from './visibility';
 
+/** One native message's text as a process item. */
+export function nativeCommentaryItem(text: string, seg: number | undefined): NonNullable<GroupMessage['process']>[number] {
+  return { type: 'progress', text,
+    event: { stream: 'assistant', data: { phase: 'commentary', native_segment: seg } } };
+}
+
 /** Called at the native successor boundary, before persistence. Classification
  * never edits source prose or model history, and is idempotent on reload. */
 export function classifyNativeCommentary(record: GroupMessage): GroupMessage {
   if (record.display_phase === 'commentary') return record;
   return { ...record, display_phase: 'commentary', process: [
-    ...(record.text.trim() ? [{ type: 'progress' as const, text: record.text,
-      event: { stream: 'assistant', data: { phase: 'commentary', native_segment: record.seg } } }] : []),
+    ...(record.text.trim() ? [nativeCommentaryItem(record.text, record.seg)] : []),
     ...(record.process || []),
   ] };
 }

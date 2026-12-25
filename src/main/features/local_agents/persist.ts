@@ -21,8 +21,10 @@ import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 
-import { localAgentRunDir, userLocalAgentRunsDir } from '../../paths.js';
+import { localAgentRunDir, userRoot } from '../../paths.js';
 import { createLogger } from '../../logger.js';
+import { safeId } from '../../storage.js';
+import { assertLocalImportTarget } from '../../util/file-import.js';
 import { logErrorRef, maskId } from '../../util/log-redact.js';
 import type { LocalEvent } from './backends/base.js';
 
@@ -55,6 +57,50 @@ export interface RunHandle {
   eventsPath: string;
   outputPath: string;
   metaPath: string;
+}
+
+export type CompletedRunArchive = { runId: string; cid: string; agentId: string; currentMessageId: string };
+
+export function isLocalAgentRunId(runId: string): boolean {
+  return /^[a-f0-9]{12}$/.test(runId);
+}
+
+/** Read the metadata only while the original event file is still present. */
+export async function readCompletedRunEventMeta(uid: string, runId: string): Promise<RunMeta | undefined> {
+  const meta = await readRunArchiveMeta(uid, runId, true);
+  if (meta?.status === 'completed' && Number.isFinite(Date.parse(meta.endedAt || ''))) return meta;
+}
+
+/** An already settled reply may have no events left when its task is deleted. */
+export async function readRunArchiveMeta(uid: string, runId: string, requireEvents = false): Promise<RunMeta | undefined> {
+  if (!safeId(uid) || !isLocalAgentRunId(runId)) return;
+  const directory = localAgentRunDir(uid, runId);
+  const metaPath = path.join(directory, 'meta.json');
+  try {
+    if (requireEvents && !fs.lstatSync(path.join(directory, 'events.jsonl')).isFile()) return;
+    await assertLocalImportTarget(userRoot(uid), metaPath);
+    const stat = fs.lstatSync(metaPath);
+    if (!stat.isFile() || stat.size > 4 * 1024 * 1024) return;
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as RunMeta | null;
+    if (meta?.runId === runId) return meta;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
+/** Called by the maintenance worker after the host has saved the official reply. */
+export async function purgeCompletedRunEvents(uid: string, run: CompletedRunArchive, sourceUnchanged = () => true): Promise<boolean> {
+  const meta = await readCompletedRunEventMeta(uid, run.runId);
+  if (!meta || meta.cid !== run.cid || meta.agentId !== run.agentId || meta.currentMessageId !== run.currentMessageId) return false;
+  const eventsPath = path.join(localAgentRunDir(uid, run.runId), 'events.jsonl');
+  try {
+    if (!sourceUnchanged() || !fs.lstatSync(eventsPath).isFile()) return false;
+    fs.unlinkSync(eventsPath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
 }
 
 /** 12-hex-char run id; collisions in practice are nil at the volumes

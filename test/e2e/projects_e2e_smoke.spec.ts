@@ -5,6 +5,50 @@ import { installProjectLibraryEmbeddingFixture } from './fixtures/project-librar
 import { expect, test, type OrkasTestApp } from './fixtures/orkas';
 
 
+test('opens each created-project shortcut in its own detail page only after clicking', async ({ orkas }, testInfo) => {
+  const page = orkas.page!;
+  const projects = [] as Array<{ project_id: string; name: string }>;
+  for (const name of ['Launch brief', 'Launch design', 'Launch acceptance — detailed checklist and supporting materials']) {
+    projects.push((await orkas.invoke<{ project: typeof projects[number] }>('projects.create', { name })).project);
+  }
+  const { conversation } = await orkas.invoke<{ conversation: { conversation_id: string } }>('conversations.create', {
+    title: 'Created project entries',
+  });
+  const cid = conversation.conversation_id;
+  const renderEntries = async () => {
+    await page.evaluate(async ({ cid, projects }) => {
+      const app = window as any;
+      await app.loadProjects(true);
+      app.setView('conversation', cid, { skipLoad: true });
+      document.getElementById('chat-history')!.replaceChildren();
+      // Host creation/persistence is tested through the actual bus. This
+      // renderer boundary uses its saved-card shape and real stored projects.
+      app.appendChatMessage({ role: 'assistant', content: 'Projects created.', app_nav_requests: projects.map(project => ({
+        surface_id: 'projects', action: 'configure', target_id: project.project_id, requested_at: new Date().toISOString(),
+      })) }, false, { archive: false, cid });
+    }, { cid, projects });
+    await expect(page.locator('#panel-conversation')).toBeVisible();
+    await expect(page.locator('.chat-app-nav-row button')).toHaveCount(projects.length);
+  };
+  for (const [lang, width, height] of [['en', 1280, 800], ['zh', 900, 640]] as const) {
+    await page.setViewportSize({ width, height });
+    await page.evaluate(async lang => { await (window as any).setLang(lang); }, lang);
+    await renderEntries();
+    for (const project of projects) await expect(page.locator('.chat-app-nav-row button').filter({ hasText: project.name })).toHaveCount(1);
+    await page.screenshot({ path: testInfo.outputPath(`created-project-entries-${lang}.png`) });
+    const target = projects[lang === 'en' ? 0 : 2];
+    await page.locator('.chat-app-nav-row button').filter({ hasText: target.name }).click();
+    await expect(page.locator('#panel-project')).toBeVisible();
+    await expect(page.locator('#project-detail-title')).toHaveText(target.name);
+  }
+  await renderEntries();
+  await page.locator('.chat-app-nav-row button').filter({ hasText: projects[1].name }).focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#project-detail-title')).toHaveText(projects[1].name);
+  const metadata = await orkas.invoke<{ conversation: { project_id?: string } }>('conversations.get', { cid });
+  expect(metadata.conversation?.project_id).toBeFalsy();
+});
+
 async function getProjectFileIndex(orkas: OrkasTestApp, projectId: string, fileName: string) {
   const status = await orkas.invoke<{
     files: Array<{ path: string; status: string; chunks: number; error?: string }>;
@@ -611,8 +655,8 @@ test.describe('projects', () => {
     let todo = page.locator('.project-todo-item', { hasText: 'Run the desktop E2E regression' });
     await expect(todo).toHaveAttribute('data-status', 'todo');
     const move = todo.locator('[data-action="todo-status"]');
-    await expect(move).toHaveText('Move');
-    await expect(move).toHaveAccessibleName('Move · Pending');
+    await expect(move).toHaveText('Status');
+    await expect(move).toHaveAccessibleName('Status · Pending');
     await page.locator('#project-detail-title').hover();
     await expect(move).toHaveCSS('opacity', '1');
     await expect(move).toBeEnabled();
@@ -701,9 +745,10 @@ test.describe('projects', () => {
     await orkas.acknowledgeInvokeFailures('projects.instructions.get', 1, failureAfter);
   });
 
-  test('uploads, previews, persists, and deletes a project Library file', async ({ orkas }) => {
+  test('uploads, previews, renames, persists, and deletes a project Library file', async ({ orkas }) => {
     const projectName = 'E2E Project Library';
     const fileName = 'E2E project source.md';
+    const renamedFile = 'E2E Project Source.md';
     await installProjectLibraryEmbeddingFixture(orkas);
     const source = orkas.createFixtureFile(fileName, '# Project Library\n\nUnique project-only preview body.\n');
     await createProject(orkas, projectName);
@@ -733,13 +778,23 @@ test.describe('projects', () => {
     const projects = await orkas.invoke<{ projects: Array<{ project_id: string; name: string }> }>('projects.list');
     const projectId = projects.projects.find((project) => project.name === projectName)!.project_id;
     await expectProjectFileReady(orkas, projectId, fileName);
+    await row.hover();
+    await row.locator('[data-action="project-file-menu"]').click();
+    await page.locator('#project-file-row-menu [data-action="rename"]').click();
+    const renamePrompt = page.locator('.ui-dialog-overlay:visible');
+    await renamePrompt.locator('.ui-dialog-input').fill(renamedFile);
+    await renamePrompt.locator('[data-act="ok"]').click();
+    await expect(row).toHaveCount(0);
+    await expect(page.locator(`.project-file-row[data-project-file="${renamedFile}"]`)).toBeVisible();
+    await expectProjectFileReady(orkas, projectId, renamedFile);
+
     page = await orkas.relaunch();
-    await expectProjectFileReady(orkas, projectId, fileName);
+    await expectProjectFileReady(orkas, projectId, renamedFile);
     await page.locator('.project-row', {
       has: page.locator('.project-name', { hasText: projectName }),
     }).click();
     await page.locator('[data-project-side-tabs="resources"] [data-project-side-tab="files"]').click();
-    row = page.locator(`.project-file-row[data-project-file="${fileName}"]`);
+    row = page.locator(`.project-file-row[data-project-file="${renamedFile}"]`);
     await expect(row).toBeVisible();
     await row.hover();
     await row.locator('[data-action="project-file-menu"]').click();
@@ -748,7 +803,7 @@ test.describe('projects', () => {
     await page.locator('.ui-dialog-overlay:visible [data-act="ok"]').click();
     await expect(row).toHaveCount(0);
     await expect(page.locator('#project-detail-files-count')).toBeEmpty();
-    await expect.poll(() => getProjectFileIndex(orkas, projectId, fileName)).toBeUndefined();
+    await expect.poll(() => getProjectFileIndex(orkas, projectId, renamedFile)).toBeUndefined();
   });
 
   test('adds an attachment from the project composer and adopts it into the new conversation', async ({
@@ -953,13 +1008,23 @@ test.describe('projects', () => {
     await expect(row).toBeVisible();
     await row.hover();
     await row.locator('.conversation-info-file-menu-btn').click();
-    const addAction = page.locator('#conversation-info-file-menu [data-action="add-to-library"]');
-    await expect(addAction).toHaveCount(1);
-    // The live workspace refresh can close this transient menu between
-    // Playwright's actionability checks. Dispatch the already-bound DOM action
-    // so this E2E remains about the full renderer → IPC → persisted-result
-    // contract instead of timing the hover-only menu surface.
-    await addAction.dispatchEvent('click');
+    // A workspace refresh dismisses the menu but leaves its old children
+    // in the DOM. Reopen only a dismissed menu. Check identity and dispatch
+    // in one renderer turn so we never import twice or click stale content.
+    await expect.poll(() => row.evaluate((element, name) => {
+      const button = element.querySelector<HTMLButtonElement>('.conversation-info-file-menu-btn');
+      const menu = document.getElementById('conversation-info-file-menu');
+      if (!button || !element.isConnected) return false;
+      if (!menu?.dataset.filePath) {
+        button.click();
+        return false;
+      }
+      if (menu.dataset.fileName !== name || button.getAttribute('aria-expanded') !== 'true') return false;
+      const actions = menu.querySelectorAll<HTMLElement>('[data-action="add-to-library"]');
+      if (actions.length !== 1 || !actions[0].getClientRects().length) return false;
+      actions[0].click();
+      return true;
+    }, fileName)).toBe(true);
 
     await expect(page.locator('.ui-toast.is-success')).toContainText('Added to Project Library');
     await expect.poll(async () => {

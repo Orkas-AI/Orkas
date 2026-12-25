@@ -573,6 +573,21 @@ function createServer() {
     ));
   }
 
+  if (hasCapability('submit_handoff')) {
+    server.registerTool('submit_handoff', ...bridgeToolInput(
+      z,
+      'Submit only when your result lets planned successors proceed. Call once as your last action. If required input is missing or work has failed or is pending, report the blocker without submitting. End the turn after success.',
+      {
+        summary: z.string().min(1).max(12000).describe('Self-contained result and essential constraints.'),
+        files: z.array(z.string().min(1).max(4096)).max(64).optional().describe('Only required outputs of this run. Absolute or workspace-relative paths.'),
+      },
+      async (params) => {
+        try { return textResult(await rpc('submit_handoff', params)); }
+        catch (err) { return errorResult(err); }
+      },
+    ));
+  }
+
   if (hasCapability('commander.handoff')) {
     server.registerTool('orkas_handoff_to_commander', ...bridgeToolInput(
       z,

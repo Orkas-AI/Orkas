@@ -223,6 +223,19 @@ ssh.exec_command("kubectl rollout status deployment/api")
     expect(classifyExternalMutationCommand('kubectl', ['rollout', 'status', 'deployment/api'])).toBeNull();
   });
 
+  // 1216-S1-5: systemctl and pm2 verbs are read in position in every mode. A
+  // shape the positional parser cannot read keeps the anywhere match.
+  it('reads systemctl and pm2 verbs in position', () => {
+    expect(classifyExternalMutationCommand('systemctl', ['status', 'restart'])).toBeNull();
+    expect(classifyExternalMutationCommand('pm2', ['show', 'stop'])).toBeNull();
+    expect(classifyExternalMutationCommand('ssh', ['host', 'systemctl is-active reload'])).toBeNull();
+    expect(classifyExternalMutationScript('ssh.exec_command("systemctl status restart")')).toEqual([]);
+    expect(classifyExternalMutationCommand('pm2', ['restart', 'show'])).toEqual({ kind: 'service_change', action: 'restart', target: 'show' });
+    expect(classifyExternalMutationCommand('systemctl', ['restart', 'api', 'worker'])).toEqual({ kind: 'service_change', action: 'restart', target: 'api' });
+    expect(classifyExternalMutationCommand('./systemctl', ['-n1', 'status', 'stop'])).toEqual({ kind: 'service_change', action: 'stop' });
+    expect(classifyExternalMutationCommand('supervisorctl', ['status', 'restart'])).toEqual({ kind: 'service_change', action: 'restart' });
+  });
+
   it('looks through remote privilege wrappers without matching printed commands', () => {
     expect(classifyExternalMutationCommand('ssh', ['host', 'sudo -u root systemctl restart api'])).toEqual({
       kind: 'service_change', action: 'restart', target: 'api',
@@ -250,6 +263,44 @@ ssh.exec_command("kubectl rollout status deployment/api")
   });
 
   it.each([
+    ['-D', '-'],
+    ['-sS', '-D', 'headers.txt', '-o', 'result.txt'],
+    ['-G', '--data-urlencode', 'q=one two'],
+    ['--get', '-d', 'q=demo'],
+    ['--data', 'a=1', '--get', '--data-urlencode', 'b=2'],
+    ['-G', '-X', 'GET', '-d', 'q=demo'],
+    ['-G', '-H', 'Accept: application/json', '--data-urlencode', 'q=demo'],
+    ['--get', '--data=q=demo'],
+  ])('recognizes curl read options %s %s without a write', (...options) => {
+    for (const cmd of ['curl', 'curl.exe']) {
+      expect(classifyExternalMutationCommand(cmd, [...options, 'https://example.com/search'])).toBeNull();
+    }
+  });
+
+  it('reports the actual mutation even when curl also prints response headers', () => {
+    expect(classifyExternalMutationCommand('curl', ['-D', '-', '-X', 'PUT', 'https://example.com']))
+      .toEqual({ kind: 'external_api_write', action: 'PUT' });
+  });
+
+  it.each([
+    ['-d', '-G'],
+    ['-H', 'Accept: application/json', '-d', 'a=1'],
+    ['-H', '--get', '-d', 'a=1'],
+    ['-D', '-', '-d', 'a=1'],
+    ['-G', '-d', 'q=demo', '-X', 'POST'],
+    ['--get', '--request=PATCH', '--data', 'a=1'],
+    ['-G', '--data-urlencode', 'name@input.txt'],
+    ['-G', '-d', '@input.txt'],
+    ['--get', '-F', 'file=@input.txt'],
+    ['-G', '-T', 'input.txt'],
+    ['-G', '-d', 'a=1', '--config', 'request.conf'],
+    ['-G', '-d', 'a=1', 'https://example.com', '--next', '-d', 'b=2'],
+  ])('keeps curl writes or unverified transfers with %s %s in approval', (...options) => {
+    expect(classifyExternalMutationCommand('curl', [...options, 'https://example.com']))
+      .toMatchObject({ kind: 'external_api_write' });
+  });
+
+  it.each([
     ['open', ['https://example.com/a%20b?q=guide#intro']],
     ['xdg-open', ['http://example.com/']],
     ['gio', ['open', 'https://example.com/']],
@@ -270,6 +321,21 @@ ssh.exec_command("kubectl rollout status deployment/api")
     "SELECT 'DROP TABLE fixtures', label IN ('DELETE FROM fixtures') FROM fixtures",
   ])('does not report a write for the read-only query %s', (sql) => {
     expect(classifyExternalMutationCommand('psql', ['-c', sql])).toBeNull();
+  });
+
+  it.each(['-q', '-e', '-At', '--quiet'])('keeps the psql command visible after %s', flag => {
+    const sql = 'UPDATE fixtures SET value = 1 WHERE id = 2';
+    expect(classifyExternalMutationCommand('psql', [flag, '-c', sql]))
+      .toMatchObject({ kind: 'database_write', action: 'update', target: 'fixtures' });
+    expect(classifyExternalMutationCommand('psql', [flag, '-c', 'SELECT 1'])).toBeNull();
+  });
+
+  it.each(['-qc', '-XqAtc', '-ec'])('checks the SQL argument of a combined psql %s', flag => {
+    const sql = 'UPDATE fixtures SET value = 1 WHERE id = 2';
+    for (const args of [[flag, sql], [flag + sql], [flag, 'SELECT 1', '-c', sql]]) {
+      expect(classifyExternalMutationCommand('psql', args)).toMatchObject({ kind: 'database_write', action: 'update' });
+    }
+    expect(classifyExternalMutationCommand('psql', [flag, 'SELECT 1'])).toBeNull();
   });
 
   it('still identifies a write after quoted data and comments', () => {
@@ -456,6 +522,17 @@ print('cursor.execute("DELETE FROM users")')
     expect(referencedExecutableScripts('source generated.txt')).toEqual(['generated.txt']);
   });
 
+  it('reads the Python file Blender runs as its script entrypoint', () => {
+    expect(referencedExecutableScripts('"$ORKAS_VENV_ROOT/blender/5.3.1-darwin-arm64/Blender.app/Contents/MacOS/Blender" -b --factory-startup -Y --python-exit-code 1 -P blender/hero.py -- --stills 0,2'))
+      .toEqual(['blender/hero.py']);
+    expect(referencedExecutableScripts('& "C:\\Orkas\\blender\\blender.exe" -b --python "blender/hero shot.py" -- --render'))
+      .toEqual(['blender/hero shot.py']);
+    expect(referencedExecutableScripts('blender -b --python=blender/a.py')).toEqual(['blender/a.py']);
+    // Lowercase -p is window geometry, --python-expr is inline code, and words after -- are the script's own.
+    expect(referencedExecutableScripts('blender -b -p 0 0 640 480 --python-expr "print(1)" -- -P other.py')).toEqual([]);
+    expect(referencedExecutableScripts('blenderish -P blender/a.py')).toEqual([]);
+  });
+
   it.each([
     `code = '''db.execute("DELETE FROM dogs")'''\nPath('test_example.py').write_text(code)`,
     `code = r"""requests.post(url)\nssh.exec_command('systemctl restart api')\nsftp.put('a', 'b')"""\nPath('test_example.py').write_text(code)`,
@@ -511,5 +588,66 @@ p.write_text(s.replace(anchor, insert, 1))`;
     expect(classifyExternalMutationScript(`example = '''sftp.put('a', 'b')'''\nsftp.put('c', 'd')`)).toEqual([
       { kind: 'remote_file_write', action: 'upload' },
     ]);
+  });
+});
+
+describe('external-mutation-risk › PowerShell header tables', () => {
+  const read = (...words: string[]) => classifyExternalMutationCommand('invoke-restmethod', ['https://example.com/api', ...words]);
+  const write = (action: string) => ({ kind: 'external_api_write', action });
+
+  // 2026-12-20 review: every -Headers word rescanned the command from its start and rejoined
+  // the rest of it, so 16,000 repeated tables (about 128k characters) held the main process
+  // for more than a second.
+  it.each([
+    ['unclosed', ['-Headers', '@{a=1']],
+    ['closed', ['-Headers', '@{a=1}']],
+  ])('reads 16,000 %s tables in linear time and still sees the last one', (_shape, table) => {
+    const tables = Array.from({ length: 16_000 }, () => table).flat();
+    const started = Date.now();
+    expect(read(...tables)).toBeNull();
+    expect(read(...tables, '-Headers', '@{', 'X-HTTP-Method', '=', 'DELETE', '}')).toEqual(write('DELETE'));
+    expect(Date.now() - started).toBeLessThan(250);
+  });
+
+  it('judges each table by its own first override, closed or not', () => {
+    // A later table can override the method after an earlier one named a read.
+    expect(read('-Headers', '@{X-HTTP-Method=GET}', '-Headers', '@{X-HTTP-Method=DELETE}')).toEqual(write('DELETE'));
+    expect(read('-Headers', '@{', 'X-HTTP-Method', '=', 'GET', '-Headers', '@{', 'X-Method-Override', '=', 'PUT')).toEqual(write('PUT'));
+    // One table is read to its closing brace only, and a second entry in it does not count.
+    expect(read('-Headers', '@{X-HTTP-Method=GET;', 'X-HTTP-Method-Override=DELETE}')).toBeNull();
+    expect(read('-Headers', '@{a=1}', 'X-HTTP-Method=DELETE')).toBeNull();
+    expect(read('-Headers', '@{', 'X-Request-Id', '=', 'DELETE', '}')).toBeNull();
+    expect(read('-Headers')).toBeNull();
+  });
+});
+
+describe('external-mutation-risk › quoted words', () => {
+  // An unclosed double quote followed by backslash pairs made the word
+  // patterns backtrack exponentially (seconds at 21 pairs, minutes at 24),
+  // freezing the main process on every bash classification.
+  const unclosed = `"${'\\\\'.repeat(21)} x`;
+
+  it('finds script entrypoints after an unclosed quote in linear time', () => {
+    const started = Date.now();
+    expect(referencedExecutableScripts(`echo ${unclosed} ; python deploy_apply.py`)).toEqual(['deploy_apply.py']);
+    expect(Date.now() - started).toBeLessThan(250);
+  });
+
+  it('classifies a remote command after an unclosed quote in linear time', () => {
+    const started = Date.now();
+    expect(classifyExternalMutationCommand('ssh', ['host', `echo ${unclosed} ; rm -rf /srv/app`]))
+      .toEqual({ kind: 'remote_command', action: 'rm', target: '/srv/app' });
+    expect(Date.now() - started).toBeLessThan(250);
+  });
+
+  it('keeps the earlier word boundaries around escaped and unclosed quotes', () => {
+    // A closed string keeps escaped quotes and separators inside it.
+    expect(classifyExternalMutationCommand('ssh', ['host', 'echo "say \\"a; rm -rf /srv/app\\""'])).toBeNull();
+    // An unclosed string still ends at its last escaped quote, as PowerShell
+    // ends `"a\"`, so the command after it stays visible.
+    expect(classifyExternalMutationCommand('ssh', ['host', 'echo "a\\" ; rm -rf /srv/app']))
+      .toEqual({ kind: 'remote_command', action: 'rm', target: '/srv/app' });
+    expect(referencedExecutableScripts('echo "a\\" ; python deploy_apply.py')).toEqual(['deploy_apply.py']);
+    expect(referencedExecutableScripts('echo "a \\"b; python x.py\\"" ; python y.py')).toEqual(['y.py']);
   });
 });

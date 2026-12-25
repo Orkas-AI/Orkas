@@ -6,6 +6,8 @@
  *   2. Else `whichBin(defaultBin)` scans PATH plus standard GUI-app
  *      fallback dirs (`~/.local/bin`, Homebrew locations, etc.).
  *   3. If found, run the CLI's documented version probe and `checkMinVersion`.
+ *   4. On a miss, foreground requests share an OS/profile lookup and apply
+ *      the same validation to any additional installations.
  *
  * The External-agent create panel uses `findAllInstalled` before this full
  * validation pass. That path-only pass never spawns a CLI process, so the
@@ -25,7 +27,9 @@
 
 import { createLogger } from '../../logger.js';
 import { isBootAdmissionIdle } from '../../util/boot_init.js';
-import { whichBin, whichBins } from './which.js';
+import { uniqueDirs, whichBin, whichBins } from './which.js';
+import { installationPaths, resetInstallationPaths } from './installation-paths.js';
+import { buildCliSpawnEnv, setCliRuntimePaths } from './spawn-command.js';
 import {
   checkMinVersion,
   compareSemver,
@@ -163,6 +167,8 @@ export const LOCAL_CLI_CAPABILITIES = {
   copilot: expandedCodingCli,
   cursor: expandedCodingCli,
   antigravity: expandedCodingCli,
+  mcode: expandedCodingCli,
+  gemini: expandedCodingCli,
 } as const satisfies Record<string, LocalCliCapabilities>;
 
 export type LocalCliType = keyof typeof LOCAL_CLI_CAPABILITIES;
@@ -234,6 +240,7 @@ const BIN_NAMES: Record<LocalCliType, string> = {
   hermes: 'hermes',
   kimi: 'kimi', dsh: 'dsh', traecli: 'traecli', zcode: 'zcode',
   copilot: 'copilot', cursor: 'cursor-agent', antigravity: 'agy',
+  mcode: 'mcode', gemini: 'gemini',
 };
 
 /** Env var to override default binary path per CLI. */
@@ -246,6 +253,7 @@ const ENV_KEYS: Record<LocalCliType, string> = {
   kimi: 'ORKAS_KIMI_PATH', dsh: 'ORKAS_DSH_PATH', traecli: 'ORKAS_TRAECLI_PATH',
   zcode: 'ORKAS_ZCODE_PATH', copilot: 'ORKAS_COPILOT_PATH',
   cursor: 'ORKAS_CURSOR_PATH', antigravity: 'ORKAS_ANTIGRAVITY_PATH',
+  mcode: 'ORKAS_MCODE_PATH', gemini: 'ORKAS_GEMINI_PATH',
 };
 
 /** Documented version probes for each CLI, in compatibility order. */
@@ -274,8 +282,17 @@ export function localCliSearchDirs(
 ): string[] {
   const dirs: string[] = [];
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  if (type === 'kimi' && home) dirs.push(pathApi.join(home, '.kimi-code', 'bin'));
   // The official installer adds this to shell profiles, which GUI apps do not load.
   if (type === 'opencode' && home) dirs.push(pathApi.join(home, '.opencode', 'bin'));
+  if (type === 'mcode') {
+    const prefixes = [env.MCODE_INSTALL_DIR, home && pathApi.join(home, '.minimax-code')];
+    for (const prefix of prefixes) {
+      if (!prefix || !pathApi.isAbsolute(prefix)) continue;
+      if (platform === 'win32') dirs.push(prefix);
+      dirs.push(pathApi.join(prefix, 'bin'));
+    }
+  }
   if (platform === 'win32') {
     const localAppData = env.LOCALAPPDATA || (home ? path.win32.join(home, 'AppData', 'Local') : '');
     const appData = env.APPDATA || (home ? path.win32.join(home, 'AppData', 'Roaming') : '');
@@ -366,6 +383,8 @@ export type LocalCliEntry = {
 };
 
 export interface DetectLocalCliOptions {
+  /** Idle warmup cannot start a login shell. A foreground join lifts this restriction. */
+  warmup?: boolean;
   /** Override automatic fallback directories while preserving PATH lookup.
    * Primarily useful for deterministic probes that must not discover another
    * GUI application's bundled CLI from the host machine. */
@@ -385,7 +404,7 @@ type CachedCliEntry = {
  * runtime options and dispatch all converge here, so a foreground call can
  * join an idle probe instead of launching a second `--version` child. */
 const entryCache = new Map<LocalCliType, CachedCliEntry>();
-const probeInFlight = new Map<LocalCliType, Promise<LocalCliEntry>>();
+const probeInFlight = new Map<LocalCliType, { result: Promise<LocalCliEntry>; options: DetectLocalCliOptions }>();
 const cacheGeneration = new Map<LocalCliType, number>();
 let detectAllInFlight: Promise<LocalCliEntry[]> | null = null;
 
@@ -468,6 +487,31 @@ export async function findAllInstalled(): Promise<LocalCliEntry[]> {
   return Promise.all(LOCAL_CLI_TYPES.map(type => findInstalled(type)));
 }
 
+// Lookup sources run concurrently. Bound the entire pass, including stat on
+// mounted volumes, and skip directories already covered by the quick pass.
+async function additionalBins(type: LocalCliType): Promise<{ bins: string[]; dirs: string[] }> {
+  if (process.env[ENV_KEYS[type]]?.trim()) return { bins: [], dirs: [] };
+  const deadline = performance.now() + 1500;
+  const locations = await installationPaths(type);
+  const apps = type === 'codex' || type === 'dsh' ? locations[type] || [] : [];
+  // A directory searched for launchers is not necessarily on the child's PATH.
+  const inherited = uniqueDirs((process.env.PATH || '').split(path.delimiter));
+  const checked = uniqueDirs([...inherited, ...localCliSearchDirs(type)]);
+  const extra = uniqueDirs([...checked, ...locations.dirs]).slice(checked.length, checked.length + 64);
+  const onlyDirs = uniqueDirs([...checked, ...apps, ...extra]).slice(checked.length);
+  const bins = await whichBins(BIN_NAMES[type], { onlyDirs, deadline });
+  const dirs = uniqueDirs([...inherited, ...extra, ...locations.dirs]).slice(inherited.length, inherited.length + 64);
+  return { bins, dirs };
+}
+
+export async function findAdditionalInstalled(types: LocalCliType[]): Promise<LocalCliEntry[]> {
+  const entries = await Promise.all(types.map(async type => {
+    const { bins: [bin] } = await additionalBins(type);
+    return bin ? { type, path: bin, version: null, available: true, validation: 'pending' as const } : null;
+  }));
+  return entries.filter(entry => entry !== null);
+}
+
 async function findInstalled(type: LocalCliType): Promise<LocalCliEntry> {
   const envPath = process.env[ENV_KEYS[type]]?.trim();
   const candidate = envPath && envPath.length > 0 ? envPath : BIN_NAMES[type];
@@ -507,6 +551,7 @@ export async function detectAll(opts: { force?: boolean } = {}): Promise<LocalCl
   // actual ownership stays per CLI. A dispatch can therefore join only its
   // selected CLI without waiting for the slowest member of this batch.
   if (detectAllInFlight) return detectAllInFlight;
+  if (opts.force) resetInstallationPaths();
   const detection = Promise.all(LOCAL_CLI_TYPES.map(type => resolveCli(type, {
     force: opts.force === true,
   })));
@@ -550,22 +595,26 @@ async function writeEntryCache(type: LocalCliType, entry: LocalCliEntry): Promis
 /** Cached, de-duplicated single-CLI resolution used by UI and startup warmup. */
 export async function resolveCli(
   type: LocalCliType,
-  opts: { force?: boolean } = {},
+  opts: { force?: boolean; warmup?: boolean } = {},
 ): Promise<LocalCliEntry> {
   const active = probeInFlight.get(type);
-  if (active) return active;
+  if (active) {
+    if (!opts.warmup) active.options.warmup = false;
+    return active.result;
+  }
   if (opts.force) invalidateCache(type);
   const cached = entryCache.get(type);
   if (cached) return cached.entry;
 
   const generation = generationFor(type);
-  const probe = detectOne(type).then(async (entry) => {
-    if (generationFor(type) === generation) await writeEntryCache(type, entry);
+  const options = { warmup: opts.warmup === true };
+  const probe = detectOne(type, options).then(async (entry) => {
+    if (generationFor(type) === generation && (!options.warmup || entry.available)) await writeEntryCache(type, entry);
     return entry;
   }).finally(() => {
-    if (probeInFlight.get(type) === probe) probeInFlight.delete(type);
+    if (probeInFlight.get(type)?.result === probe) probeInFlight.delete(type);
   });
-  probeInFlight.set(type, probe);
+  probeInFlight.set(type, { result: probe, options });
   return probe;
 }
 
@@ -573,8 +622,7 @@ export async function resolveCli(
  * binary identity is unchanged. Unavailable entries are retried on explicit
  * use so installing a CLI after startup does not require an app restart. */
 export async function resolveCliForDispatch(type: LocalCliType): Promise<LocalCliEntry> {
-  const active = probeInFlight.get(type);
-  if (active) return active;
+  if (probeInFlight.has(type)) return resolveCli(type);
   const cached = entryCache.get(type);
   if (cached?.entry.available && cached.path && cached.mtimeMs !== undefined && cached.size !== undefined) {
     try {
@@ -598,7 +646,6 @@ export async function warmLocalClis(signal?: AbortSignal): Promise<LocalCliEntry
   for (const presence of installed) {
     if (signal?.aborted) break;
     if (!presence.available) {
-      if (!entryCache.has(presence.type)) await writeEntryCache(presence.type, presence);
       results.push(entryCache.get(presence.type)?.entry || presence);
       continue;
     }
@@ -611,7 +658,7 @@ export async function warmLocalClis(signal?: AbortSignal): Promise<LocalCliEntry
       break;
     }
     attempted += 1;
-    results.push(await resolveCli(presence.type));
+    results.push(await resolveCli(presence.type, { warmup: true }));
   }
   log.info('local CLI idle warmup finished', {
     checked: results.map(entry => entry.type),
@@ -643,11 +690,27 @@ export async function detectOne(
   // source-neutral fallback available to all adapters, while an explicit
   // ORKAS_<TYPE>_PATH remains authoritative and never silently switches.
   if (!envPath) {
-    return detectPreferredCandidates(
-      type,
-      await whichBins(candidate, { extraDirs }),
-      versionProbeTimeoutMs,
-    );
+    const candidates = await whichBins(candidate, { extraDirs });
+    const failed = new Set<string>();
+    const primary = await detectPreferredCandidates(type, candidates, versionProbeTimeoutMs, bin => failed.add(bin));
+    if (primary.available || opts.searchDirs || opts.warmup) return primary;
+    const { bins, dirs } = await additionalBins(type);
+    // A standard launcher can depend on an interpreter installed only on
+    // the user's PATH. Retry once, and only if its launch environment changes.
+    const retry = candidates.filter(bin => {
+      if (!dirs.length || !failed.has(bin)) return false;
+      const current = uniqueDirs((buildCliSpawnEnv(bin).PATH || '').split(path.delimiter));
+      return uniqueDirs([...current, ...dirs]).length > current.length;
+    });
+    bins.unshift(...retry);
+    if (!bins.length) return primary;
+    setCliRuntimePaths(type, bins, dirs);
+    const fallback = await detectPreferredCandidates(type, bins, versionProbeTimeoutMs);
+    // Keep the same PATH for dispatch and compatible standby installations.
+    const validated = (candidatePools.get(type) || []).flatMap(entry => entry.path ? [entry.path] : []);
+    setCliRuntimePaths(type, validated, dirs);
+    if (retry.length && primary.error === 'version_unknown') return fallback;
+    return fallback.available || !primary.path ? fallback : primary;
   }
   candidatePools.set(type, []);
   const resolved = await whichBin(candidate, { extraDirs });
@@ -773,6 +836,7 @@ export async function detectPreferredVersionResult(
   probes: readonly (readonly string[])[],
   detector: DetailedVersionDetector = detectVersionResult,
   timeoutMs = VERSION_PROBE_TIMEOUT_MS,
+  onAllFailed?: (bin: string) => void,
 ): Promise<VersionProbeResult> {
   if (!probes.length) return { status: 'failed', version: null };
   return new Promise(resolve => {
@@ -791,6 +855,7 @@ export async function detectPreferredVersionResult(
         }
       }
       finished = true;
+      if (results.every(result => result?.status === 'failed')) onAllFailed?.(binPath);
       resolve(results.every(result => result?.status === 'timeout')
         ? { status: 'timeout', version: null }
         : { status: 'failed', version: null });
@@ -815,6 +880,7 @@ async function detectPreferredCandidates(
   type: LocalCliType,
   candidates: string[],
   timeoutMs = VERSION_PROBE_TIMEOUT_MS,
+  onAllFailed?: (bin: string) => void,
 ): Promise<LocalCliEntry> {
   if (!candidates.length) {
     candidatePools.set(type, []);
@@ -832,6 +898,7 @@ async function detectPreferredCandidates(
       VERSION_PROBES[type] || DEFAULT_VERSION_PROBES,
       detectVersionResult,
       timeoutMs,
+      onAllFailed,
     ),
   })));
   const valid: Array<{ entry: LocalCliEntry; semver: Semver }> = [];
@@ -890,8 +957,10 @@ async function detectPreferredCandidates(
 
 /** Clear the cache; mainly for tests and the single-CLI detection IPC path. */
 export function invalidateCache(type?: LocalCliType): void {
+  if (!type) resetInstallationPaths();
   const targets = type ? [type] : LOCAL_CLI_TYPES;
   for (const target of targets) {
+    if (!type) setCliRuntimePaths(target, [], []);
     entryCache.delete(target);
     candidatePools.delete(target);
     cacheGeneration.set(target, generationFor(target) + 1);

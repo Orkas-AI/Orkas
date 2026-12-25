@@ -1,6 +1,6 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -70,6 +70,15 @@ const WORD_FIRST_PAGE_SCRIPT = `(async () => {
     || !Array.isArray(pages) || pages.length !== 1 || pages[0] !== 1) return;
   window._wordPaginate();
   await new Promise((resolve) => setTimeout(resolve, 0));
+})()`;
+
+// The pinned Word paginator sets this title only after its unfiltered,
+// synchronous screenshot layout finishes. A DOM count alone can be partial.
+const WORD_PAGE_COUNT_SCRIPT = `(() => {
+  if (!window._wpSync || window._requestedPages?.length || typeof window._wordPaginate !== 'function') return null;
+  const count = document.querySelectorAll('.page').length;
+  const ready = 'PAGES:' + count;
+  return document.title === ready || document.title.startsWith(ready + '|MAP:') ? count : null;
 })()`;
 
 // XLSX HTML contains every worksheet and defaults to the first, even when
@@ -293,32 +302,53 @@ async function clearRenderSession(ses: Session): Promise<void> {
  * OfficeCLI only emits trusted-layout HTML here; it never enters its own
  * screenshot backend, so it cannot discover or launch an installed browser.
  */
-export async function renderOfficePageToPng(
+export function renderOfficePageToPng(
   file: string,
   cwd: string,
   page: string,
   signal?: AbortSignal,
   deps: OfficePageRendererDeps = {},
 ): Promise<Buffer> {
+  return renderOfficePreview({ file, cwd, page }, signal, deps);
+}
+
+export function countWordPreviewPages(bytes: Buffer, signal?: AbortSignal): Promise<number> {
+  return renderOfficePreview({ bytes }, signal, {});
+}
+
+type PagePreview = { file: string; cwd: string; page: string };
+type WordPageCount = { bytes: Buffer };
+
+function renderOfficePreview(source: PagePreview, signal: AbortSignal | undefined, deps: OfficePageRendererDeps): Promise<Buffer>;
+function renderOfficePreview(source: WordPageCount, signal: AbortSignal | undefined, deps: OfficePageRendererDeps): Promise<number>;
+async function renderOfficePreview(
+  source: PagePreview | WordPageCount,
+  signal: AbortSignal | undefined,
+  deps: OfficePageRendererDeps,
+): Promise<Buffer | number> {
   assertNotAborted(signal);
+  const countOnly = 'bytes' in source;
+  const page = countOnly ? undefined : source.page;
   const regionPage = Number(page);
-  const extension = path.extname(file).toLowerCase();
+  const extension = countOnly ? '.docx' : path.extname(source.file).toLowerCase();
   const regionKind = extension === '.xlsx' ? 'spreadsheet' : extension === '.pptx' ? 'presentation' : 'word';
   if (deps.regionLayout && (!['.docx', '.xlsx', '.pptx'].includes(extension)
     || !Number.isSafeInteger(regionPage) || regionPage < 1 || regionPage > 250)) {
     throw new OfficePageRenderError('Region preview requires a valid Word page', { code: 'E_OFFICE_RENDER_PAGE_UNAVAILABLE' });
   }
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-office-render-'));
+  const tempDir = fs.mkdtempSync(path.join(tmpdir(), 'orkas-office-render-'));
   const htmlPath = path.join(tempDir, 'preview.html');
   let win: ElectronBrowserWindow | null = null;
   let ses: Session | null = null;
   let onAbort: (() => void) | null = null;
   try {
+    // A resident opened on the original path can serve stale in-memory bytes.
+    // Count an isolated read-only revision without opening or closing that resident.
+    const file = countOnly ? path.join(tempDir, 'document.docx') : source.file;
+    if (countOnly) await fs.promises.writeFile(file, source.bytes, { mode: 0o600, signal });
     const rendered = await runOfficeCli(
-      deps.regionLayout
-        ? ['view', file, 'html', '-o', htmlPath]
-        : ['view', file, 'html', '-o', htmlPath, '--page', page],
-      { cwd, timeoutMs: OFFICE_RENDER_TIMEOUT_MS, ...(signal ? { signal } : {}) },
+      ['view', file, 'html', '-o', htmlPath, ...(deps.regionLayout || countOnly ? [] : ['--page', page])],
+      { cwd: countOnly ? tempDir : source.cwd, timeoutMs: OFFICE_RENDER_TIMEOUT_MS, ...(signal ? { signal } : {}) },
     );
     if (rendered.code !== 0 || !fs.existsSync(htmlPath)) {
       throw new OfficePageRenderError(
@@ -374,13 +404,23 @@ export async function renderOfficePageToPng(
     );
     assertNotAborted(signal);
 
+    if (countOnly) {
+      const count = await withTimeout(win.webContents.executeJavaScript(WORD_PAGE_COUNT_SCRIPT, true),
+        'E_OFFICE_RENDER_PAGINATION_TIMEOUT', 'preview pagination did not settle');
+      assertNotAborted(signal);
+      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1) {
+        throw new OfficePageRenderError('Complete Word preview pagination was not available', { code: 'E_OFFICE_PAGINATION_UNAVAILABLE' });
+      }
+      return count;
+    }
+
     await withTimeout(
       win.webContents.executeJavaScript(WORD_FIRST_PAGE_SCRIPT, true),
       'E_OFFICE_RENDER_PAGINATION_TIMEOUT', 'preview pagination did not settle',
     );
     assertNotAborted(signal);
 
-    if (path.extname(file).toLowerCase() === '.xlsx') {
+    if (extension === '.xlsx') {
       const selected = await withTimeout(
         win.webContents.executeJavaScript(worksheetSelectionScript(page), true),
         'E_OFFICE_RENDER_SELECTION_TIMEOUT', 'worksheet selection did not settle',

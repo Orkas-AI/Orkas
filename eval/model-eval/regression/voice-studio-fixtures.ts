@@ -18,7 +18,12 @@ import { publishedVoiceCandidates, scopedPublishedVoiceFiles } from './voice-out
 import type { ProjectReplayEvidence } from './voice-project-replay.js';
 const require = createRequire(import.meta.url);
 export const speechFixtureFile = fileURLToPath(new URL('../../../test/fixtures/voice/jfk.wav', import.meta.url));
-const speechReference = fs.readFileSync(fileURLToPath(new URL('../../../test/fixtures/voice/jfk.txt', import.meta.url)), 'utf8');
+// Read the reference only for transcription. Freeze it before running the actor.
+let reference: string | undefined;
+function speechText() {
+  const file = fileURLToPath(new URL('../../../test/fixtures/voice/jfk.txt', import.meta.url));
+  return reference ??= fs.readFileSync(file, 'utf8');
+}
 export const narrationCase = (id: string) => ['voice-narration-create', 'voice-revise-text'].includes(id);
 export async function prepareVoiceProvider(id: string, root?:string, userId?:string) {
   if (!isVoiceCase(id)) return undefined;
@@ -65,7 +70,10 @@ export function voiceInputs(id: string): Record<string, Buffer | string> {
     'export-previous/audio.wav': voiceTone(0.5, 330),
   };
   let plan: any = { schema_version: 1, roles: {}, segments: [] };
-  if (id === 'voice-transcribe-speech') { files['sources/meeting.wav'] = fs.readFileSync(speechFixtureFile); }
+  if (id === 'voice-transcribe-speech') {
+    speechText();
+    files['sources/meeting.wav'] = fs.readFileSync(speechFixtureFile);
+  }
   if (id === 'voice-narration-create') { files['script.txt'] = VOICE_LINES.slice(0, 2).join('\n\n'); }
   if (id === 'voice-missing-source') {
     plan.segments = [{ id: 'meeting', path: 'sources/meeting.wav' }];
@@ -288,6 +296,7 @@ function srtSegments(srt: string) {
   }));
 }
 export function inspectTranscript(json: any, text: string, srt: string, sourceHash: string) {
+  const speechReference = speechText();
   const cues = [...srt.matchAll(/(\d{2}):(\d{2}):(\d{2}),(\d{3}) --> (\d{2}):(\d{2}):(\d{2}),(\d{3})\r?\n([^]*?)(?=\r?\n\r?\n|$)/g)];
   const clock = (a: string[]) => Number(a[0]) * 3600 + Number(a[1]) * 60 + Number(a[2]) + Number(a[3]) / 1000;
   const segments = json.segments;

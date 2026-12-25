@@ -164,7 +164,7 @@ describe('memory › capacity', () => {
     expect(mem.addEntry('u2', target, '词汇页优先更新。').ok).toBe(true);
     expect(mem.formatForSystemPrompt('u1', undefined, target.project)).not.toContain(fact);
     expect(mem.toolSearchReceipt('u1', target, '为什么不做词汇页')).toMatchObject({
-      ok: true, total: mem.MEMORY_ENTRY_LIMIT + 5,
+      ok: true, total: mem.MEMORY_ENTRY_LIMIT + 5, total_matched: 1,
       hits: [{ summary: fact, snippet: fact }],
     });
   });

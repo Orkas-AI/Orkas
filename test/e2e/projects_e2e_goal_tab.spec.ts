@@ -643,3 +643,56 @@ test('shows healthy activity and a retry when ordinary task receipts are unreada
   await expect(homeFeed.locator('[data-update-retry]')).toHaveCount(0);
   await expect(homeFeed).toContainText('Review the contract');
 });
+
+test('aligns Activity subtitles and shows one line of the public error before opening its task', async ({ orkas }, info) => {
+  const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create',
+    { name: 'GTM · 海岸新品发布与渠道运营项目' });
+  const message = '服务拒绝了请求 <preview>\n' + '请检查项目配置后重新提交。'.repeat(10);
+  await orkas.electronApp!.evaluate(async (_electron, { projectId, message }) => {
+    const load = (process as any).mainModule.require.bind((process as any).mainModule);
+    const uid = load('./src/main/features/users.ts').getActiveUserId();
+    const chats = load('./src/main/features/chats.ts') as typeof import('../../src/main/features/chats');
+    const updates = load('./src/main/features/project_updates.ts') as typeof import('../../src/main/features/project_updates');
+    const { conversation_id } = await chats.createConversation(uid, { title: '发布库存', projectId });
+    const failures = load('./src/main/features/task_update_failure.ts') as typeof import('../../src/main/features/task_update_failure');
+    const event: Parameters<typeof updates.recordUpdateTerminal>[0] = { user_id: uid, conversation_id, run_id: 'publish',
+      kind: 'task', status: 'failed', started_at_ms: Date.now() - 1000, finished_at_ms: Date.now(),
+      failure: { failure_kind: 'model', failure_reason: 'model_error', error_code: 'custom_error' } };
+    failures.setActivityFailure(event, { messageId: 'failed_reply', note: message });
+    await updates.recordUpdateTerminal(event);
+  }, { projectId: project.project_id, message });
+  const page = orkas.page!;
+  const row = page.locator('#home-groups .updates-row').filter({ hasText: '发布库存' });
+  for (const [lang, width] of [['zh', 1440], ['en', 900], ['ar', 1024]] as const) {
+    await page.setViewportSize({ width, height: 740 });
+    await page.evaluate(async language => {
+      const app = window as any;
+      await app.setLang(language);
+      await app.loadProjects(true);
+      await app.setView('new-chat');
+    }, lang);
+    await page.locator('#home-tab-activity').click();
+    await expect(row).toBeVisible();
+    await expect(row.locator('.home-row-source')).toContainText('GTM');
+    await row.screenshot({ path: info.outputPath(`activity-failure-${lang}.png`) });
+    await expect(row.locator('.updates-row-note')).toHaveText('· ' + message.replace('\n', ' '));
+    const layout = await row.evaluate(el => {
+      const meta = el.querySelector('.home-row-meta')!;
+      const note = el.querySelector('.updates-row-note')!;
+      const centers = Array.from(meta.children, child => {
+        const range = document.createRange();
+        range.selectNodeContents(child.lastChild!);
+        const bounds = range.getBoundingClientRect();
+        return bounds.top + bounds.height / 2;
+      });
+      return { difference: Math.max(...centers) - Math.min(...centers), width: note.clientWidth,
+        clipped: note.scrollWidth > note.clientWidth && getComputedStyle(note).textOverflow === 'ellipsis',
+        lines: meta.clientHeight / parseFloat(getComputedStyle(meta).lineHeight), overflow: el.scrollWidth > el.clientWidth };
+    });
+    expect(layout.difference).toBeLessThanOrEqual(1);
+    expect(layout.width).toBeGreaterThan(40);
+    expect(layout).toMatchObject({ clipped: true, lines: 1, overflow: false });
+  }
+  await row.click();
+  await expect(page.locator('#chat-header-title')).toHaveText('发布库存');
+});

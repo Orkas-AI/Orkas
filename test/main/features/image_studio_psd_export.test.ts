@@ -10,6 +10,10 @@ import * as sharpRuntime from '../../../src/main/util/sharp-runtime';
 
 const nativePixels = vi.hoisted(() => ({ bgra: [51, 34, 17, 255] }));
 vi.mock('electron', () => ({ nativeImage: {
+  createFromBuffer: () => ({
+    isEmpty: () => false,
+    toBitmap: () => Buffer.alloc(256 * 256 * 4, Buffer.from(nativePixels.bgra)),
+  }),
   createFromPath: (file: string) => { const bgra = [...nativePixels.bgra]; return ({
     getSize: () => ({ width: 256, height: 256 }), isEmpty: () => false,
     toPNG: () => fs.readFileSync(file),
@@ -155,6 +159,29 @@ it.each(['version', 'depth', 'channels', 'dimensions', 'truncated'])('rejects un
   fs.writeFileSync(path.join(root, 'candidate.psd'), bytes);
   await expect(exportFile('psd')).rejects.toThrow('E_IMAGE_PSD_INVALID');
   expect(fs.existsSync(path.join(root, 'final.psd'))).toBe(false);
+});
+
+it('keeps the review and allows a retry if PNG encoding is cancelled', async () => {
+  await inspect();
+  await approve();
+  const reviewed = fs.readFileSync(stateAbsPath);
+  const controller = new AbortController();
+  const encode = sharpRuntime.encodeImage;
+  vi.spyOn(sharpRuntime, 'encodeImage').mockImplementationOnce(async (...args) => {
+    const result = await encode(...args);
+    controller.abort();
+    return result;
+  });
+  const outputAbsPath = path.join(root, 'final.png');
+  await expect(exportImageStudioProject({
+    stateAbsPath, outputAbsPath, format: 'png', signal: controller.signal,
+  })).rejects.toMatchObject({ name: 'AbortError' });
+  expect(fs.existsSync(outputAbsPath)).toBe(false);
+  expect(fs.readFileSync(stateAbsPath)).toEqual(reviewed);
+
+  await exportFile('png');
+  const rgba = await sharp(outputAbsPath).ensureAlpha().raw().toBuffer();
+  expect(rgba.equals(await sharp(path.join(root, 'base.png')).ensureAlpha().raw().toBuffer())).toBe(true);
 });
 
 it('records the PNG after existing presentation finalization without changing PSD artwork', async () => {

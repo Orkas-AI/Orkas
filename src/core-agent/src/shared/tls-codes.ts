@@ -1,0 +1,11 @@
+/** Native transport vocabulary shared by the adapter and upload boundary.
+ * Only the managed fetch boundary can turn one into a retry decision. */
+export const NODE_CERTIFICATE_CODES = [
+  'SELF_SIGNED_CERT_IN_CHAIN', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID', 'ERR_TLS_CERT_ALTNAME_INVALID',
+] as const;
+export const NODE_TLS_PROTOCOL_CODES = ['ERR_SSL_WRONG_VERSION_NUMBER', 'ERR_SSL_UNSUPPORTED_PROTOCOL'] as const;
+export const CHROMIUM_CERTIFICATE_CODES = [
+  'ERR_CERT_AUTHORITY_INVALID', 'ERR_CERT_DATE_INVALID', 'ERR_CERT_COMMON_NAME_INVALID',
+] as const;
+export const CHROMIUM_TLS_PROTOCOL_CODES = ['ERR_SSL_VERSION_OR_CIPHER_MISMATCH'] as const;

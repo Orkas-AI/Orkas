@@ -151,6 +151,34 @@ describe('log-redact', () => {
     expect(text).not.toContain('ghp_abcdefghijklmnopqrstuvwxyz');
   });
 
+  it('hides cloud account paths even when a prompt-derived name contains punctuation or prose words', () => {
+    // The account id and the task directory, named after the user's prompt, are both private.
+    const uid = '0f8fad5bd9cb469fa165708677289501';
+    for (const root of [`/orkas/user-data/${uid}/workspace`, '/scratch/runs']) {
+      for (const name of ['plain name', "it's a (draft), v2; final", '生日 for 妈妈']) {
+        const file = `${root}/${name}~a1b2/brief.md`;
+        for (const error of [
+          Object.assign(new Error(`ENOENT: no such file or directory, open '${file}'`), { code: 'ENOENT', path: file }),
+          Object.assign(new Error(`EXDEV: cross-device link, rename '/x' -> '${file}'`), { code: 'EXDEV', path: '/x', dest: file }),
+        ]) {
+          const ref = logErrorRef(error);
+          expect(ref.code).toBe(error.code);
+          expect(ref.message).toContain('<abs-path:');
+          expect(String(ref.message)).toMatch(/^(ENOENT: no such file or directory, open|EXDEV: cross-device link, rename)/);
+          for (const secret of [uid, 'plain', 'draft', 'final', '生日', '妈妈', 'brief']) {
+            expect(ref.message).not.toContain(secret);
+          }
+        }
+      }
+    }
+  });
+
+  it('keeps an error message intact when its path field is absent from the text or too short to be private', () => {
+    expect(logErrorRef(Object.assign(new Error('read / write failed'), { path: '/' })).message).toBe('read / write failed');
+    expect(logErrorRef(Object.assign(new Error('quota exceeded'), { path: '/data/file' })).message).toBe('quota exceeded');
+    expect(logErrorRef(Object.assign(new Error('quota exceeded'), { path: 7 })).message).toBe('quota exceeded');
+  });
+
   it('redacts local paths in subprocess stderr tails', () => {
     const out = redactPaths(
       "ffmpeg failed for /Users/user/Private Clips/demo.mov and C:\\Users\\user\\Videos\\secret.mp4",

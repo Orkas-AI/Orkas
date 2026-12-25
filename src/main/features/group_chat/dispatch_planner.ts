@@ -16,7 +16,25 @@
  * never writes the board itself (D12): it only returns data the host checks.
  */
 
+import type { CompletionResult } from '../../../core-agent/src/providers/base';
 import { providerCredentialFailure, providerErrorFacts } from '../../../core-agent/src/shared/provider-error-facts';
+
+/** Shared by production and the dispatch specialty driver; only plan text leaves this boundary. */
+export function dispatchPlanCompletionText(result: CompletionResult): string {
+  if (result.stopReason !== 'end_turn' || result.content.some(part => part.type !== 'text' && part.type !== 'thinking')) {
+    const kinds = new Set<string>(result.content.map(part =>
+      ['text', 'thinking', 'tool_use'].includes(part.type) ? part.type : 'other'));
+    throw Object.assign(new Error('Dispatch planning incomplete'), {
+      code: 'dispatch_output_incomplete',
+      completion: {
+        stop_reason: ['end_turn', 'max_tokens', 'tool_use', 'stop_sequence'].includes(result.stopReason)
+          ? result.stopReason : 'unknown',
+        output_block_types: ['text', 'thinking', 'tool_use', 'other'].filter(kind => kinds.has(kind)).join('|') || 'empty',
+      },
+    });
+  }
+  return result.content.filter(part => part.type === 'text').map(part => (part as { text: string }).text).join('').trim();
+}
 
 export interface PlannerCandidate {
   /** Actor id (agent id, or 'commander'). */
@@ -51,10 +69,37 @@ type DispatchModelErrorCode = 'model_unavailable' | 'model_input_limit' | 'model
   | 'model_auth' | 'model_permission' | 'model_rate_limit' | 'model_balance'
   | 'model_transport_timeout' | 'model_transport_error' | 'model_http_error' | 'model_request_failed';
 
+export interface DispatchCompletionDiagnostic {
+  stop_reason?: string;
+  output_block_types?: string;
+}
+
+/** Closed facts only; never propagate provider text, signatures or unknown fields. */
+export function dispatchCompletionDiagnostic(value: unknown): DispatchCompletionDiagnostic {
+  try {
+    if (!value || typeof value !== 'object') return {};
+    const raw = value as Record<string, unknown>;
+    const out: DispatchCompletionDiagnostic = {};
+    if ('stop_reason' in raw) {
+      out.stop_reason = typeof raw.stop_reason === 'string'
+        && ['end_turn', 'max_tokens', 'tool_use', 'stop_sequence', 'unknown'].includes(raw.stop_reason)
+        ? raw.stop_reason : 'unknown';
+    }
+    if ('output_block_types' in raw) {
+      const types = raw.output_block_types;
+      const valid = typeof types === 'string' && types.length <= 40
+        && /^(?:empty|(?:text|thinking|tool_use|other)(?:\|(?:text|thinking|tool_use|other)){0,3})$/.test(types);
+      out.output_block_types = !valid ? 'unknown' : types === 'empty' ? 'empty'
+        : ['text', 'thinking', 'tool_use', 'other'].filter(kind => (types as string).split('|').includes(kind)).join('|');
+    }
+    return out;
+  } catch { return {}; }
+}
+
 export type DispatchPlanResult =
   | { ok: true; plan: DispatchPlan }
   | { ok: false; reason: DispatchPlanFailure; question?: string; detail?: DispatchValidationCode;
-      requestError?: { code: DispatchModelErrorCode; status?: number } };
+      requestError?: { code: DispatchModelErrorCode; status?: number; completion?: DispatchCompletionDiagnostic } };
 
 export const MAX_PLANNED_TASKS = 8;
 const MAX_PART_CHARS = 1000;
@@ -74,7 +119,10 @@ export function dispatchModelFailure(error: unknown, reason: 'unavailable' | 'fa
       : status !== undefined ? 'model_http_error'
       : codes.some(code => ['ECONNREFUSED', 'ECONNRESET', 'EPIPE', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_SOCKET'].includes(code))
         ? 'model_transport_error' : 'model_request_failed';
-    return { ok: false, reason, requestError: { code, ...(status === undefined ? {} : { status }) } };
+    const completion = code === 'model_output_incomplete'
+      ? dispatchCompletionDiagnostic((error as { completion?: unknown } | null)?.completion) : {};
+    return { ok: false, reason, requestError: { code, ...(status === undefined ? {} : { status }),
+      ...(Object.keys(completion).length ? { completion } : {}) } };
   } catch { return { ok: false, reason }; }
 }
 
@@ -228,7 +276,7 @@ export function buildAssignmentContext(
     '<task-assignment>',
     continuing
       ? 'This message continues your task from an earlier user message that the host split into tasks for named actors. Do only your own task; the other tasks belong to their owners.'
-      : 'The host split the user message below into tasks for named actors. Do only your own task; the other tasks belong to their owners. A task listed with "after" starts only when those tasks are done, and their results are attached to it.',
+      : 'The host split the user message below into tasks for named actors. Do only your own task; the other tasks belong to their owners. A task listed with "after" waits for the listed tasks to finish and submit their results.',
     'Plan:',
     ...lines,
     `Your task: ${index + 1}. ${clean(plan.tasks[index].part)}`,

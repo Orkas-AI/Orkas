@@ -18,6 +18,7 @@ import {
   visualReview,
   productRectOnCanvas,
   renderVideoTimeline,
+  sheetVideoTimeline,
   shareOnProduct,
 } from '../../../src/main/features/video_timeline_render';
 import { shipVideoFile } from '../../../src/main/features/video_timeline_ship';
@@ -133,6 +134,17 @@ vi.mock('electron', () => ({
   session: { fromPartition: () => ({ webRequest: { onBeforeRequest: () => {} } }) },
 }));
 
+/** What the renderer logs at info level, which is where a slow redo is looked up. */
+const infoLog = vi.hoisted(() => [] as unknown[][]);
+vi.mock('../../../src/main/logger', async (load) => {
+  const real = await load<typeof import('../../../src/main/logger')>();
+  return { ...real, createLogger: (scope: string) => {
+    const log = real.createLogger(scope);
+    return { ...log, info: (message: string, ...args: unknown[]) => { infoLog.push([message, ...args]); log.info(message, ...args); } };
+  } };
+});
+const sceneCounts = () => infoLog.filter(([message]) => message === 'render scenes').map(([, counts]) => counts);
+
 const roots: string[] = [];
 
 function makeRoot(): string {
@@ -228,6 +240,7 @@ afterEach(() => {
   electronFake.state.previewTiles = [];
   electronFake.state.productCover = {};
   electronFake.state.inspectIssues = [];
+  infoLog.length = 0;
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -354,6 +367,16 @@ describe('renderVideoTimeline', () => {
     expect(fs.existsSync(p.output)).toBe(false);
   });
 
+  it('renders the desktop cut and leaves the editable motion design on disk', async () => {
+    const design = { action: 'Lamp on', camera: 'Push in' };
+    const manifest = { ...timeline(), schema_version: 4, scenes: timeline().scenes.map(scene => ({ ...(scene as object), design })) };
+    const p = setup(makeRoot(), { manifest });
+    const result = await renderVideoTimeline(p.options());
+    expect(result).toMatchObject({ ok: true, frames: 30 });
+    expect(probe(p.output).streams.find(s => s.codec_type === 'video')?.nb_read_frames).toBe('30');
+    expect(JSON.parse(fs.readFileSync(path.join(p.options().videoDirAbs, 'manifest.json'), 'utf8'))).toEqual(manifest);
+  });
+
   it('renders exactly the frames the timeline asks for and leaves the source untouched', async () => {
     const p = setup(makeRoot());
     const before = sha(p.clip);
@@ -421,6 +444,41 @@ describe('renderVideoTimeline', () => {
     expect(result).toMatchObject({ ok: true, scene_segments: { rendered: 2, reused: 0 } });
   });
 
+  it.each(['same frame', 'different frames', 'both scenes'])('targets only repeat capture timeouts (%s)', async mode => {
+    const both = mode === 'both scenes';
+    const p = setup(makeRoot());
+    const targets = both ? ['a', 'b'] : ['b'];
+    const timeout = studio.withVideoStudioTimeout;
+    let failures = 0;
+    const capture = vi.spyOn(studio, 'withVideoStudioTimeout').mockImplementation((promise, ms, code, message, stop) => {
+      const frame = failures && mode === 'different frames' ? 5 : 4;
+      if (code === 'E_RENDER_CAPTURE_TIMEOUT' && targets.some(id => message === `scene "${id}" timed out capturing frame ${frame}.`)) {
+        failures++;
+        return timeout(new Promise<never>(() => {}), 1, code, message, stop);
+      }
+      return timeout(promise, ms, code, message, stop);
+    });
+    try {
+      const result = await renderVideoTimeline(p.options());
+      expect(failures).toBe(2 * targets.length);
+      expect(result).toMatchObject({
+        ok: false, errorCode: 'E_SEGMENT_ASSEMBLY_INCOMPLETE',
+        failed_scenes: targets.map(scene_id => ({ scene_id, attempts: 2 })),
+        scene_segments: { rendered: 2 - targets.length, failed: targets.length, resumable: true },
+      });
+      if (mode !== 'different frames') {
+        for (const id of targets) expect(result.message).toContain(`"${id}"`);
+        expect(result.message).toMatch(/same frame.*repair/i);
+        expect(result.message).not.toContain('unchanged inputs');
+      } else {
+        expect(result.message).toContain('unchanged inputs');
+      }
+    } finally {
+      capture.mockRestore();
+    }
+    expect(await renderVideoTimeline(p.options())).toMatchObject({ ok: true, scene_segments: { rendered: targets.length, reused: 2 - targets.length } });
+  }, 60000);
+
   it('keeps finished scenes when one fails, says so, and finishes on the next call', async () => {
     const p = setup(makeRoot());
     // Both attempts at scene b die on its first frame.
@@ -439,6 +497,33 @@ describe('renderVideoTimeline', () => {
     const second = await renderVideoTimeline(p.options());
     expect(second).toMatchObject({ ok: true, scene_segments: { rendered: 1, reused: 1 } });
     expect(electronFake.state.shown).toBe(15);
+  });
+
+  it('logs how many scenes each render drew and reused, counts only', async () => {
+    const p = setup(makeRoot());
+    const ms = expect.any(Number);
+    await renderVideoTimeline(p.options());
+    // One scene changes, then one that fails to draw.
+    p.writeManifest(timeline([
+      { id: 'a', clips: [{ id: 'c1', asset: 'clip', in: 0, dur: 0.5 }] },
+      { id: 'b', clips: [{ id: 'c2', asset: 'clip', in: 2, dur: 0.5 }] },
+    ]));
+    await renderVideoTimeline(p.options());
+    p.writeManifest(timeline([
+      { id: 'a', clips: [{ id: 'c1', asset: 'clip', in: 0, dur: 0.5 }] },
+      { id: 'b', clips: [{ id: 'c2', asset: 'clip', in: 1.5, dur: 0.5 }] },
+    ]));
+    electronFake.state.failScene = 'b';
+    await renderVideoTimeline(p.options());
+    expect(sceneCounts()).toEqual([
+      { ok: true, total: 2, rendered: 2, reused: 0, failed: 0, ms },
+      { ok: true, total: 2, rendered: 1, reused: 1, failed: 0, ms },
+      { ok: false, total: 2, rendered: 0, reused: 1, failed: 1, ms },
+    ]);
+    // A render refused before any scene has nothing to count.
+    p.writeManifest({ schema_version: 3 });
+    expect(await renderVideoTimeline(p.options())).toMatchObject({ ok: false });
+    expect(sceneCounts()).toHaveLength(3);
   });
 
   it('leaves no frames or staging behind', async () => {
@@ -582,6 +667,36 @@ describe('renderVideoTimeline', () => {
     else expect(shipped).toMatchObject({ ok: false, errorCode: 'E_VIDEO_SHIP_BLOCKED', issues: [{ code: 'DELIVERY_AUDIO_SILENT' }] });
   });
 
+  it('keeps the AAC clock continuous and on the last video frame after loudness normalization', async () => {
+    // A 250-frame canvas export played for 10.1 s. A gap near the final three seconds
+    // shifted the remaining sound, so checking only the end of the file would miss a cut tail.
+    const p = setup(makeRoot(), {
+      assets: [
+        { id: 'clip', kind: 'video', label: 'Clip', path: 'media/clip.mp4', origin: 'upload' },
+        { id: 'mix', kind: 'audio', label: 'Mix', path: 'media/mix.wav', origin: 'upload' },
+      ],
+      manifest: timeline([{ id: 'a', clips: [{ id: 'c1', asset: 'clip', in: 0, dur: 10 }] }], {
+        canvas: { width: WIDTH, height: HEIGHT, fps: 25 },
+        tracks: [{ kind: 'music', asset: 'mix', volume: 1 }],
+      }),
+    });
+    ffmpeg(['-f', 'lavfi', '-i', `testsrc2=s=${WIDTH}x${HEIGHT}:r=25:d=10`, '-c:v', 'libx264', '-preset', 'veryfast', p.clip]);
+    ffmpeg(['-f', 'lavfi', '-i', 'sine=f=713:r=48000:d=10', '-ac', '2', path.join(p.production, 'media/mix.wav')]);
+    const result = await renderVideoTimeline({ ...p.options(), quality: 'high' });
+    expect(result).toMatchObject({ ok: true, loudness: { normalize: { skipped: false } } });
+    const { streams, duration } = probe(p.output);
+    expect(streams.find(s => s.codec_type === 'video')?.nb_read_frames).toBe('250');
+    expect.soft(duration).toBeCloseTo(10, 3);
+    expect.soft(Number(streams.find(s => s.codec_type === 'audio')?.duration)).toBeCloseTo(10, 3);
+    const packets = spawnSync(bundledFfmpegPaths().ffprobe!, [
+      '-v', 'error', '-select_streams', 'a:0', '-show_entries', 'packet=duration_time', '-of', 'json', p.output,
+    ], { encoding: 'utf8' });
+    expect(packets.status).toBe(0);
+    const spans = JSON.parse(packets.stdout).packets.map((packet: { duration_time: string }) => Number(packet.duration_time));
+    // An AAC frame at 48 kHz spans at most 1024 samples (21.33 ms).
+    expect(Math.max(...spans)).toBeCloseTo(1024 / 48000, 5);
+  }, 30_000);
+
   it('delivers 48 kHz sound when it evens out the loudness of a 24 kHz voice', async () => {
     // loudnorm works at 192 kHz: without an output rate, the 2026-11-08 renders delivered 96 kHz.
     const root = makeRoot();
@@ -636,6 +751,7 @@ describe('renderVideoTimeline', () => {
     expect(frames[11]).not.toContain('"corner":');
   });
 });
+
 
 describe('a narrated video that would go silent', () => {
   // 2026-11-17: explainers made without a requested length voiced their first scenes,
@@ -730,6 +846,36 @@ describe('timeline audio mix', () => {
     return out;
   }
 
+  it('keeps only requested clip audio across silent, mixed and dubbed revisions of the same footage', async () => {
+    const p = setup(makeRoot(), { assets: [
+      { id: 'clip', kind: 'video', label: 'Talk', path: 'media/clip.mp4', origin: 'upload' },
+      { id: 'dub', kind: 'audio', label: 'Dub', path: 'media/dub.m4a', origin: 'upload' },
+    ] });
+    ffmpeg(['-f', 'lavfi', '-i', `testsrc2=s=${WIDTH}x${HEIGHT}:r=30:d=2`,
+      '-f', 'lavfi', '-i', 'sine=frequency=880:sample_rate=48000:duration=2',
+      '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', p.clip]);
+    tone(path.join(p.production, 'media/dub.m4a'), 0.5);
+    // Both source ranges have sound. Notes alone must never unmute them.
+    const render = async (mode: 'silent' | 'keep' | 'dub') => {
+      p.writeManifest(timeline([
+        { id: 'first', design: { sound: 'Original sound' },
+          clips: [{ id: 'first', asset: 'clip', in: 0, dur: 1, audio: mode === 'keep' ? 'keep' : undefined }],
+          ...(mode === 'dub' ? { narration: { text: 'Hello', asset: 'dub' } } : {}) },
+        { id: 'second', clips: [{ id: 'second', asset: 'clip', in: 1, dur: 1, audio: 'mute' }] },
+      ], { schema_version: 4 }));
+      expect(await renderVideoTimeline(p.options())).toMatchObject({ ok: true });
+    };
+    await render('silent');
+    expect(probe(p.output).streams.some(s => s.codec_type === 'audio')).toBe(false);
+    await render('keep');
+    expect(rmsAt(p.output, 0.1, 0.8)).toBeGreaterThan(-35);
+    expect(rmsAt(p.output, 1.1, 0.8)).toBeLessThan(-60);
+    await render('dub');
+    expect(rmsAt(p.output, 0.1, 0.3)).toBeGreaterThan(-35);
+    expect(rmsAt(p.output, 0.6, 0.3)).toBeLessThan(-60);
+    expect(rmsAt(p.output, 1.1, 0.8)).toBeLessThan(-60);
+  });
+
   it('reads a kept clip from its in point and only for its length', () => {
     const root = makeRoot();
     // Silence for 2s, then tone: the source's sound starts at 2s.
@@ -777,6 +923,23 @@ describe('timeline audio mix', () => {
     // Includes both sides of repeated source boundaries, well beyond the original file.
     for (const start of [0.4, 0.72, 1.5, 2.4, 3.2]) expect(rmsAt(out, start, 0.15)).toBeGreaterThan(-35);
     expect(rmsAt(out, 3.9, 0.1)).toBeLessThan(rmsAt(out, 3.2, 0.15) - 10);
+  });
+
+  // Reported 2026-12-23: surf ran under a whole film, and the shot added after it was silent.
+  it.each([[2.5, true], [1, false]])('carries on a %ds sound under a 4s video to its end: %s', async (seconds, goesOn) => {
+    const root = makeRoot();
+    const p = setup(root);
+    sourceClip(p.clip, 4);
+    ffmpeg(['-f', 'lavfi', '-i', `sine=frequency=220:sample_rate=48000:duration=${seconds}`, path.join(p.production, 'media', 'surf.wav')]);
+    fs.writeFileSync(path.join(p.production, 'assets.json'), JSON.stringify({ assets: [
+      { id: 'clip', kind: 'video', label: 'Clip', path: 'media/clip.mp4', origin: 'upload' },
+      { id: 'surf', kind: 'audio', label: 'Surf', path: 'media/surf.wav', origin: 'upload' },
+    ] }));
+    p.writeManifest(timeline([{ id: 'a', clips: [{ id: 'c1', asset: 'clip', in: 0, dur: 4 }] }], { tracks: [{ kind: 'sfx', asset: 'surf', volume: 1 }] }));
+    expect(await renderVideoTimeline(p.options())).toMatchObject({ ok: true });
+    expect(rmsAt(p.output, 0.4, 0.3)).toBeGreaterThan(-35);
+    if (goesOn) for (const start of [2.4, 3, 3.6]) expect(rmsAt(p.output, start, 0.3)).toBeGreaterThan(-35);
+    else expect(rmsAt(p.output, 2, 1.8)).toBeLessThan(-60);
   });
 
   it.each(['narration', 'sfx'] as const)('does not repeat a short %s track', (kind) => {

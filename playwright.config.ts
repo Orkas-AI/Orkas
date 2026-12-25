@@ -17,9 +17,11 @@ export default defineConfig({
   },
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 1 : 0,
-  reporter: process.env.CI
-    ? [['line'], ['html', { outputFolder: `playwright-report/${runId}`, open: 'never' }], ['./scripts/e2e-attempt-reporter.ts']]
-    : [['list'], ['html', { outputFolder: `playwright-report/${runId}`, open: 'never' }], ['./scripts/e2e-attempt-reporter.ts']],
+  reporter: [
+    [process.env.CI ? 'line' : 'list'],
+    ['html', { outputFolder: `playwright-report/${runId}`, open: 'never' }],
+    ['./scripts/e2e-attempt-reporter.ts', { retentionRoot: __dirname }],
+  ],
   projects: [
     {
       name: `electron-${process.platform}`,

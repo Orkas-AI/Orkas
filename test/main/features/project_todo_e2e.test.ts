@@ -43,6 +43,7 @@ vi.mock('../../../src/main/features/chats', () => ({
 vi.mock('../../../src/main/features/group_chat', () => ({
   send: vi.fn(),
   setFloor: vi.fn(async () => ({ ok: true })),
+  validateFloor: vi.fn(async () => ({ ok: true })),
   busIsQuiescent: vi.fn(() => true),
 }));
 
@@ -110,6 +111,87 @@ async function seedProject(projects: any, name = 'Iterate'): Promise<string> {
 }
 
 describe('project to-do › end-to-end', () => {
+
+  it.each([
+    ['manual', 'global'], ['manual', 'project'],
+    ['automatic', 'global'], ['automatic', 'project'],
+  ])('waits when a prerequisite reopens during %s preparation (%s)', async (mode, scope) => {
+    const { pt, runner, projects, drv, groupChat, chats } = await load();
+    const pid = scope === 'global' ? '' : await seedProject(projects);
+    const check = await pt.createTask(UID, pid, { content: 'Check prices', status: 'done' });
+    if (!check.ok) throw new Error(check.error);
+    const quote = await pt.createTask(UID, pid, { content: 'Prepare quote', depends_on: [check.task.id],
+      owner_agent_id: 'commander', due_at: '2026-12-01' });
+    if (!quote.ok) throw new Error(quote.error);
+    const original = await pt.getTask(UID, pid, quote.task.id);
+    expect(original?.depends_on).toEqual([check.task.id]);
+    // Only the local prerequisite changes while the dependent task prepares.
+    vi.mocked(groupChat.setFloor).mockImplementationOnce(async () => {
+      await pt.updateTask(UID, pid, check.task.id, { status: 'progress', status_actor: 'user' });
+      return { ok: true };
+    });
+    const run = () => runner.runTaskNow(UID, pid, quote.task.id);
+    const tick = () => runner.advanceProjectIfDue(UID, pid);
+    if (mode === 'manual') {
+      expect(await run()).toEqual({ ok: false, error: 'dependencies_open' });
+    } else {
+      await drv.writeConfig(UID, pid, { enabled: true });
+      expect(await tick()).toBe('no_actionable_task');
+      const state = await drv.readState(UID, pid);
+      expect(state.advance_count).toBe(0);
+      expect(state.last_advance_at).toBeUndefined();
+    }
+    expect(await pt.getTask(UID, pid, check.task.id)).toMatchObject({ status: 'progress' });
+    expect(await pt.getTask(UID, pid, quote.task.id)).toEqual(original);
+    expect(chats.deleteConversation).toHaveBeenCalledWith(UID, 'c_1', pid || null);
+    const sent = () => vi.mocked(groupChat.send).mock.calls.map(([input]) => input.text);
+    expect(sent()).toEqual([]);
+
+    expect(await pt.completeTask(UID, pid, check.task.id)).toMatchObject({ ok: true });
+    if (mode === 'manual') expect(await run()).toMatchObject({ ok: true });
+    else {
+      expect(await tick()).toBe('advanced');
+    }
+    expect(sent()).toEqual(['Prepare quote']);
+  });
+
+  it.each(['global', 'project'])('waits for an unreadable dependency, advances independent work, and recovers after deletion (%s)', async scope => {
+    const { pt, runner, projects, drv, groupChat, chats } = await load();
+    const { projectTaskFile, userTaskFile } = await import('../../../src/main/paths');
+    const pid = scope === 'project' ? await seedProject(projects, 'Dependent work') : '';
+    const seed = async (content: string, depends_on?: string[]) => {
+      const result = await pt.createTask(UID, pid, { content, depends_on, assignee_uid: UID });
+      if (!result.ok) throw new Error('task fixture failed');
+      return result.task;
+    };
+    const first = await seed('Prepare source records');
+    const second = await seed('Approve the completed records', [first.id]);
+    const complete = await seed('Verify sources');
+    expect(await pt.completeTask(UID, pid, complete.id)).toMatchObject({ ok: true });
+    const ready = await seed('Use the verified sources', [complete.id]);
+    const file = pid ? projectTaskFile(UID, pid, first.id) : userTaskFile(UID, first.id);
+    const original = fs.readFileSync(file);
+    fs.writeFileSync(file, '{"content":"unavailable');
+    await drv.writeConfig(UID, pid, { enabled: true });
+    expect(await runner.runTaskNow(UID, pid, second.id)).toEqual({ ok: false, error: 'dependencies_open' });
+    expect(groupChat.send).not.toHaveBeenCalled();
+    expect(chats.createConversation).not.toHaveBeenCalled();
+    expect(await runner.runTaskNow(UID, pid, ready.id)).toMatchObject({ ok: true });
+    expect(await runner.advanceProjectIfDue(UID, pid)).toBe('no_actionable_task');
+    expect((await drv.readState(UID, pid)).advance_count).toBe(0);
+    const independent = await seed('Summarize meeting notes');
+    expect(await runner.advanceProjectIfDue(UID, pid)).toBe('advanced');
+    expect(vi.mocked(groupChat.send).mock.calls.map(([input]) => input.text)).toEqual([ready.content, independent.content]);
+    expect(await pt.getTask(UID, pid, second.id)).toMatchObject({ status: 'todo', depends_on: [first.id] });
+    expect(fs.readFileSync(file, 'utf8')).toBe('{"content":"unavailable');
+
+    fs.writeFileSync(file, original);
+    expect(await runner.runTaskNow(UID, pid, second.id)).toEqual({ ok: false, error: 'dependencies_open' });
+    expect(await pt.deleteTask(UID, pid, first.id)).toEqual({ ok: true });
+    expect(await runner.runTaskNow(UID, pid, second.id)).toMatchObject({ ok: true });
+    expect(vi.mocked(groupChat.send).mock.calls.map(([input]) => input.text)).toEqual([ready.content, independent.content, second.content]);
+    expect(await pt.getTask(UID, pid, second.id)).toMatchObject({ status: 'progress', depends_on: [first.id] });
+  });
 
   it('restores saved files and keeps staged bytes when the task record cannot be saved', async () => {
     const { pt } = await load();
@@ -497,7 +579,7 @@ describe('project to-do › end-to-end', () => {
     // task leaves todo), not stall on it.
     const deps = (nowMs: number) => ({
       now: () => nowMs,
-      listTasks: (u: string, p: string) => pt.listTasks(u, p),
+      readBacklog: pt.listTaskSnapshot,
       isQuiescent: () => false,
       advance: runner.advance,
     });

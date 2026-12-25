@@ -15,7 +15,11 @@ it('main and renderer records bypass direct file/console sinks and snapshot once
   process.env.ORKAS_TEST_DISABLE_LOG_DELIVERY = '0';
   delete process.env.ORKAS_DEVTOOLS;
   const send = vi.fn(), canAccept = vi.fn(() => true), noteDrop = vi.fn();
-  vi.doMock('../../src/main/util/log-delivery', () => ({ createLogDelivery: () => ({ send, canAccept, noteDrop }) }));
+  const deliveryOptions: Record<string, unknown>[] = [];
+  vi.doMock('../../src/main/util/log-delivery', () => ({ createLogDelivery: (options: Record<string, unknown>) => {
+    deliveryOptions.push(options);
+    return { send, canAccept, noteDrop };
+  } }));
   vi.resetModules();
   const { default: electronLog } = await import('electron-log/main');
   const originalFile = electronLog.transports.file;
@@ -43,6 +47,10 @@ it('main and renderer records bypass direct file/console sinks and snapshot once
     expect(structuredClone(send.mock.calls[1][0]).data[1]).toMatchObject({ message: 'failed Authorization: Basic ***', code: 'ECONNRESET', token: '***REDACTED***' });
     logFromRenderer({ level: 'warn', module: 'ui', message: 'renderer result' });
     expect(send.mock.calls[2][0].scope).toBe('renderer/ui');
+    // Desktop delivery keeps the text console and its record shape.
+    expect(deliveryOptions).toHaveLength(1);
+    expect(deliveryOptions[0]).not.toHaveProperty('consoleFormat');
+    expect(send.mock.calls.every(([record]) => !('engineScope' in record) && !('runId' in record))).toBe(true);
     canAccept.mockReturnValue(false);
     logger.info('saturated', data);
     expect(noteDrop).toHaveBeenCalledOnce();

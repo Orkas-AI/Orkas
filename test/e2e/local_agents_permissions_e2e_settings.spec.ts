@@ -26,6 +26,7 @@ else process.exitCode = 1;
       await (window as any).setLang('zh');
       await (window as any).openAgentDetail(id);
     }, created.agent.agent_id);
+    await expect(page.locator('#agents-detail-model-section')).toBeHidden();
     await expect(settings.locator('[data-role="model"]')).toBeVisible();
     await expect(settings.locator('[data-role="thinking"]')).toBeVisible();
     return created.agent.agent_id;

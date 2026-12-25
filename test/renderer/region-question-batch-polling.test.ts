@@ -5,7 +5,9 @@ import { expect, it } from 'vitest';
 
 const source = fs.readFileSync(path.resolve(__dirname, '../../src/renderer/modules/region-questions.js'), 'utf8');
 function fixture() {
-  let clock = 0, seq = 0, cid = 'chat', status = 'running', calls = 0, retries = 0;
+  let clock = 0, seq = 0, cid = 'chat', status = 'running', calls = 0;
+  const retries: any[] = [];
+  const selectedReplies: string[] = [];
   let hold: Promise<void> | undefined;
   const timers = new Map<number, { fn: () => Promise<void>; at: number }>();
   const node = (tag: string): any => ({
@@ -17,9 +19,11 @@ function fixture() {
   const items = () => Array.from({ length: 20 }, (_, i) => ({
     region: { id: 'r' + i, page: 1, hasText: true },
     status: i === 0 ? status : i < 10 ? 'completed' : status === 'running' ? 'queued' : 'completed',
+    ...(i === 0 && status === 'failed' ? { failedAttemptId: 'attempt-b' } : {}),
+    ...(i === 0 && status === 'waiting_input' ? { replyMessageId: 'current-prompt' } : {}),
   }));
   const window: any = { orkas: { invoke: async (_name: string, p: any) => {
-    if (p.action === 'retry') { retries++; status = 'running'; return { ok: true }; }
+    if (p.action === 'retry') { retries.push(p); status = 'running'; return { ok: true }; }
     if (p.action !== 'batch_status') throw new Error('Unexpected ' + p.action);
     calls++;
     const result = { ok: true, batch: { items: items() }, canResume: false };
@@ -29,6 +33,7 @@ function fixture() {
   const context = vm.createContext({
     window, document: { createElement: node }, get currentCid() { return cid; },
     t: (k: string) => k, uiAlert: async () => {},
+    _stageRegionQuestionReply: (_row: unknown, message: { id: string }) => selectedReplies.push(message.id),
     setTimeout: (fn: () => Promise<void>, ms: number) => { timers.set(++seq, { fn, at: clock + ms }); return seq; },
     clearTimeout: (id: number) => timers.delete(id),
   });
@@ -51,7 +56,8 @@ function fixture() {
     while ([...timers.values()].some(t => t.at <= end)) await nextTimer();
     clock = end;
   }
-  return { row, advance, nextTimer, text, timers, calls: () => calls, retries: () => retries,
+  return { row, advance, nextTimer, text, timers, calls: () => calls, retries, selectedReplies,
+    taskChanged: () => window.RegionQuestions.taskChanged(cid, { source_msg_id: 'batch' }),
     setStatus: (value: string) => { status = value; }, switchChat: () => { cid = 'other'; },
     hold: () => { let release!: () => void; hold = new Promise<void>(resolve => { release = resolve; }); return release; } };
 }
@@ -83,10 +89,31 @@ it('refreshes every visible row immediately after a failed item is retried', asy
   const button = reply.bubble.children[0].children[0].children.find((n: any) => n.textContent === 'chat.retry_btn');
   expect(button).toBeTruthy();
   await button.handlers.click({ currentTarget: button });
-  expect(h.retries()).toBe(1);
+  expect(h.retries).toEqual([{ action: 'retry', cid: 'chat', batchId: 'batch', regionId: 'r0', failedAttemptId: 'attempt-b' }]);
   expect(h.text(parent.bubble)).toContain('chat.task_status_running');
   expect(h.text(reply.bubble)).toContain('chat.task_status_running');
   expect(h.timers.size).toBe(1);
+});
+
+it('gives only the current text prompt a reply action and refreshes a parked item when its task changes', async () => {
+  const h = fixture();
+  h.setStatus('waiting_input');
+  const regionItem = { batchId: 'batch', regionId: 'r0' };
+  const old = h.row({ id: 'old-prompt', region_item: regionItem });
+  const current = h.row({ id: 'current-prompt', region_item: regionItem });
+  await h.advance(0);
+  expect(h.text(current.bubble)).toContain('chat.task_status_waiting_input');
+  expect(h.text(current.bubble)).not.toContain('chat.retry_btn');
+  expect(h.text(old.bubble)).not.toContain('new_chat.home.action.reply');
+  const reply = current.bubble.children[0].children[0].children.find((node: any) => node.textContent === 'new_chat.home.action.reply');
+  await reply.handlers.click();
+  expect(h.selectedReplies).toEqual(['current-prompt']);
+  expect(h.timers.size).toBe(0);
+  h.setStatus('completed');
+  h.taskChanged();
+  await h.advance(0);
+  expect(h.text(current.bubble)).toContain('chat.task_status_done');
+  expect(h.text(current.bubble)).not.toContain('new_chat.home.action.reply');
 });
 
 it('does not paint a late batch result or restart polling after switching conversations', async () => {

@@ -189,6 +189,35 @@ describe('produced-file finalization is scoped by the managed-root boundary', ()
     expect(finalized).toEqual([]);
   });
 
+  it('keeps both deliverables after correcting a partial publication with the complete set', async () => {
+    const { createLocalTools } = await import('../../../../src/main/model/core-agent/local-tools');
+    const cid = 'cid-publish-complete-set';
+    const report = writeFileAt(path.join(wsRoot, 'report.md'), 'summary');
+    const table = writeFileAt(path.join(wsRoot, 'rows-2.csv'), 'units\n17');
+    const original = writeFileAt(path.join(wsRoot, 'rows.csv'), 'existing data');
+    const notes = writeFileAt(path.join(wsRoot, 'notes.txt'), 'scratch');
+    inProcessFiles.paths = [report, table, notes];
+    const receipts: unknown[] = [];
+    inProcessFiles.afterRegistration = async opts => {
+      const publish = createLocalTools({ onOutputsPublished: opts.onOutputsPublished })
+        .find(tool => tool.name === 'publish_outputs')!;
+      for (const paths of [[report, original], [report, table]]) {
+        const result = await publish.execute({ paths }, { workingDir: wsRoot, state: {} });
+        receipts.push(JSON.parse(result.content));
+      }
+    };
+    await runTurn(INPROC_AGENT_NAME, cid);
+    expect(receipts).toMatchObject([
+      { selection_complete: false, published: 1, outputs: [{ path: report }],
+        rejected: [{ index: 1, reason: 'not_registered_this_turn' }] },
+      { selection_complete: true, published: 2, outputs: [{ path: report }, { path: table }] },
+    ]);
+    const { readMessages } = await import('../../../../src/main/features/group_chat');
+    const reply = (await readMessages(TEST_UID, cid)).find(message => message.from === INPROC_AGENT_ID);
+    expect(reply?.produced).toEqual([report, table]);
+    expect(fs.readFileSync(original, 'utf8')).toBe('existing data');
+  });
+
   it('rechecks an observed output after finalizing a different deliverable', async () => {
     const cid = 'cid-shell-replaced-during-finalization';
     const shellFile = writeFileAt(path.join(wsRoot, 'script-output.md'), 'shell output');

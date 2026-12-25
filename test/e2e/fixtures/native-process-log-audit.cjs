@@ -192,6 +192,15 @@ function beginNativeProcessAudit(directory, { maxStreamBytes = MAX_STREAM_BYTES,
       try {
         if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 5000)
           throw new Error('Invalid native process log completion wait');
+        // On test timeout the case may never reach its preview shutdown.
+        // Keep that failure visible even if the owned server now exits cleanly.
+        for (const [child, record] of scope.children) {
+          if (record.producer !== 'python-http-preview' || record.closed || child.killed
+            || child.exitCode !== null || child.signalCode !== null) continue;
+          record.issues.preview_outlived_case = 1;
+          try { child.kill('SIGTERM'); }
+          catch (error) { record.issues['preview_stop_' + codeOf(error)] = 1; }
+        }
         await Promise.race([Promise.all(scope.records.map(record => record.close)),
           new Promise(resolve => { timer = setTimeout(resolve, waitMs); })]);
         if (!scope.records.length) note(scope, 'no_process_captured');

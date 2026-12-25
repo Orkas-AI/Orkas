@@ -36,9 +36,9 @@ A script-only request ends with this document.
 Write `cast.md` in the production before you check service availability with
 `video.request_budget`:
 
-- For each recurring character, one look line: age, face, hair, build and the
-  clothes they keep, in words a camera can see. Then what may change, and the
-  voice for any lines voiced separately.
+- For each recurring character, one short reusable look line: age, face, hair, build and the
+  clothes they keep, in words a camera can see. Record changes and voice notes separately
+  so you can paste the entire line without shortening it.
 - For each recurring place, its layout, light and time of day.
 
 When continuing a production with an existing `cast.md` or reusing its cast
@@ -50,8 +50,9 @@ appearance changes explicitly requested by the user or established in the storyb
   with `generate_image` from its look line, and reuse it for every shot. Do not
   remake a key image to fix one shot. A photo the user gives for a character is
   its key image.
-- Paste each visible character's look line word for word into every prompt
-  that shows them, and into every shot of a prompt with several shots. A model
+- Build each numbered shot from its visible cast first. Paste each visible
+  character's look line word for word into every prompt that shows them,
+  including each appearance within a multi-shot prompt. A model
   reads each prompt, and often each shot, afresh: a name, a pronoun, "the same
   man" or "the person in the reference image" does not carry the look, and
   where the words and the key image disagree the words tend to win. For

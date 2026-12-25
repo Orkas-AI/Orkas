@@ -14,7 +14,7 @@ export function buildSaveAppTool(resolveScope: () => AppSaveScope | Promise<AppS
           description: 'Exact recorded application artifact ID in this conversation. If you only know its title, retrieve the ID with chat_history first.' },
         path: { type: 'string', description: 'Application folder or HTML entry, absolute or relative to this task workspace. Use a dedicated app folder.' },
         mode: { type: 'string', enum: ['auto', 'new', 'update'], default: 'auto',
-          description: 'Auto creates if unbound and otherwise updates. New explicitly saves an independent copy. Update requires an available bound destination.' },
+          description: 'Auto creates if unbound or updates. New saves a copy. Update requires a bound destination and keeps its entry path.' },
         app_id: { type: 'string', description: 'For updates, the bound app_id returned by inspect; this verifies the destination and cannot select another application.' },
         expected_revision: { type: 'string', description: 'For updates, the opaque revision returned by inspect. Changed destinations are rejected.' },
       },

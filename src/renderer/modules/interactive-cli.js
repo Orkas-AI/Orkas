@@ -5,6 +5,41 @@ const _interactiveCliLog = createLogger('interactive-cli');
 
 const _interactiveCliSessions = new Map();
 let _interactiveCliHost = null;
+let _interactiveCliRestore = null;
+
+function restoreInteractiveCliPanels() {
+  const userId = _iclActiveUserId();
+  if (!userId || typeof window.orkas?.invoke !== 'function') return Promise.resolve();
+  if (_interactiveCliRestore?.userId === userId) return _interactiveCliRestore.pending;
+  const restore = { userId, observed: new Set(), pending: null };
+  _interactiveCliRestore = restore;
+  restore.pending = (async () => {
+    try {
+      const result = await window.orkas.invoke('interactiveCli.list', { restore_panels: true });
+      if (_interactiveCliRestore !== restore || _iclActiveUserId() !== userId) return;
+      for (const snapshot of Array.isArray(result?.sessions) ? result.sessions : []) {
+        if (snapshot?.user_id !== userId || snapshot.presentation !== 'agent_terminal'
+          || snapshot.status !== 'running' || typeof snapshot.session_id !== 'string' || !snapshot.session_id
+          || typeof snapshot.conversation_id !== 'string' || !snapshot.conversation_id.trim()
+          || restore.observed.has(snapshot.session_id) || _interactiveCliSessions.has(snapshot.session_id)) continue;
+        const session = _iclEnsureSession(snapshot, { reveal: false });
+        session.output = typeof snapshot.output === 'string' ? snapshot.output : '';
+        session.urls = Array.isArray(snapshot.urls) ? snapshot.urls.filter(url => typeof url === 'string') : [];
+        session.prompt_kind = ['auth_code', 'secret', 'confirm', 'generic'].includes(snapshot.prompt_kind)
+          ? snapshot.prompt_kind : '';
+        session.sensitive_hint = snapshot.sensitive_hint === true;
+        // Restore the existing form without replaying a command, input, or automatic URL opening.
+        if (_iclShouldRevealForOutput(snapshot, session)) _iclRevealSession(session);
+      }
+      syncInteractiveCliVisibility();
+    } catch (_) {
+      _interactiveCliLog.warn('could not restore interactive input panels');
+    } finally {
+      if (_interactiveCliRestore === restore) _interactiveCliRestore = null;
+    }
+  })();
+  return restore.pending;
+}
 
 // Only trusted host call sites grant presentation; labels, commands and CLI output never do.
 function _iclPresentation(value) {
@@ -236,6 +271,7 @@ function _iclApplyState(session) {
 function _iclRemoveSession(id) {
   const session = _interactiveCliSessions.get(id);
   if (!session) return;
+  if (_interactiveCliRestore) _interactiveCliRestore.observed.add(id);
   if (session.dismissTimer) clearTimeout(session.dismissTimer);
   if (session.card) session.card.remove();
   _interactiveCliSessions.delete(id);
@@ -575,6 +611,7 @@ function _iclHandleEvent(payload) {
     }).catch(() => _interactiveCliLog.warn('could not report interactive panel state'));
     return;
   }
+  if (_interactiveCliRestore?.userId === owner) _interactiveCliRestore.observed.add(payload.session_id);
   const session = _iclEnsureSession(payload, { reveal: false });
   if (!session) return;
   if (payload.status) session.status = String(payload.status);

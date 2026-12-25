@@ -44,6 +44,7 @@ function createHarness() {
   const window = {
     currentUserId: 'account-a',
     orkas: { stream },
+    dispatchEvent: vi.fn(),
     Monitor: { event: monitorEvent, error: monitorError },
     addEventListener: vi.fn((type: string, listener: () => void) => {
       if (type === 'beforeunload') unloadListeners.push(listener);
@@ -51,6 +52,7 @@ function createHarness() {
   } as Record<string, any>;
   const context = vm.createContext({
     window,
+    Event,
     currentUserId: 'account-a',
     createLogger: () => ({ warn }),
     t: (key: string) => key,
@@ -162,6 +164,39 @@ describe('automation event subscription', () => {
     });
     expect(harness.observeRun).toHaveBeenCalledTimes(1);
     expect(harness.observeRun).toHaveBeenCalledWith('fired', expect.objectContaining({ attachExisting: true }));
+  });
+
+  it('refreshes activity for final scheduled failures and accepted sends in the active account only', () => {
+    const harness = createHarness();
+    harness.window.startAutoEventsSubscription();
+    const fire = (fields: Record<string, string>) => harness.streamRecords[0].callback({
+      event: { type: 'fire_failed', source: 'scheduled', task_id: 'task', user_id: 'account-a', error_code: 'send_not_ok', ...fields },
+    });
+    fire({ user_id: 'account-b' });
+    fire({ source: 'manual' });
+    fire({ error_code: 'mark_ran_failed' });
+    expect(harness.window.dispatchEvent).not.toHaveBeenCalled();
+    fire({});
+    fire({ type: 'conv_created', source: 'manual' });
+    fire({ type: 'launch_missed', user_id: 'account-b' });
+    expect(harness.window.dispatchEvent).toHaveBeenCalledTimes(2);
+    fire({ type: 'launch_missed' });
+    expect(harness.window.dispatchEvent).toHaveBeenCalledTimes(3);
+    expect(harness.window.dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'automation-activity-change' }));
+  });
+
+  it('reconciles Activity on subscription without closing an open automation menu or replaying a fire', () => {
+    const harness = createHarness();
+    harness.window.startAutoEventsSubscription();
+    const ready = (user_id: string) => harness.streamRecords[0].callback({ event: { type: 'subscription_ready', user_id } });
+    ready('account-b');
+    expect(harness.window.dispatchEvent).not.toHaveBeenCalled();
+    ready('account-a');
+    expect(harness.window.dispatchEvent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: 'automation-activity-change' }));
+    expect(harness.loadAutoList).not.toHaveBeenCalled();
+    expect(harness.loadConversations).not.toHaveBeenCalled();
+    expect(harness.observeRun).not.toHaveBeenCalled();
+    expect(harness.uiToast).not.toHaveBeenCalled();
   });
 
   it('never reports telemetry from the best-effort UI stream', () => {

@@ -288,14 +288,18 @@ describe('ipc › conversations.sendStream', () => {
     expect(groupChatMock.sendCalls).toHaveLength(2);
   });
 
-  it('refuses to replay an untracked submission outside the receipt window', async () => {
+  it('refuses to replay an untracked submission outside the receipt window', async ({ onTestFinished }) => {
+    // Separate the new submission from IPC startup even on a fast test host.
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 120_000 });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const now = Date.now();
     const cid = 'c123abc';
     const send = (retry_submission_started_at: number) => callGroupChatSend({
       cid, content: 'Prepare notes', client_msg_id: 'lost-before-admission', retry_submission_started_at,
     });
-    await expect(send(Date.now() - 60_001)).resolves.toMatchObject({ ok: false, send_receipt: 'unconfirmed' });
+    await expect(send(now - 60_001)).resolves.toMatchObject({ ok: false, send_receipt: 'unconfirmed' });
     expect(groupChatMock.sendCalls).toHaveLength(0);
-    const retry = send(Date.now());
+    const retry = send(now);
     await groupChatMock.sendStarted;
     groupChatMock.releaseSend?.();
     await expect(retry).resolves.toMatchObject({ ok: true });
@@ -332,6 +336,30 @@ describe('ipc › conversations.sendStream', () => {
     expect(sender.send).not.toHaveBeenCalledWith('stream:stream-that-closes', expect.objectContaining({ type: 'send_accepted' }));
   });
 
+  it('keeps only the rejection code for exact-identity receipt recovery', async () => {
+    const chats = await import('../../../src/main/features/chats');
+    const group = await import('../../../src/main/features/group_chat');
+    const { conversation_id: cid } = await chats.createConversation(TEST_UID, {});
+    const sender = trustedIpcSender({ isDestroyed: () => false, send: vi.fn() });
+    vi.mocked(group.send).mockResolvedValueOnce({
+      ok: false, error: 'private detail', admission_rejected: true, rejection_code: 'agent_disabled',
+    });
+    await streamStartHandler!({ sender }, {
+      requestId: 'rejected', channel: 'conversations.sendStream',
+      payload: { cid, content: 'Hello', client_msg_id: 'client-rejected' },
+    });
+    expect(sender.send).toHaveBeenCalledWith('stream:rejected', expect.objectContaining({
+      type: 'error', admission_rejected: true, rejection_code: 'agent_disabled',
+    }));
+    const read = (id: string) => invokeHandler!({ sender }, {
+      channel: 'conversations.history', payload: { cid, receipt_client_msg_id: id },
+    });
+    const receipt = await read('client-rejected');
+    expect(receipt).toMatchObject({ send_receipt: 'rejected', rejection_code: 'agent_disabled' });
+    expect(JSON.stringify(receipt)).not.toContain('private detail');
+    expect(await read('other-client')).not.toHaveProperty('rejection_code');
+  });
+
   it('reports a pre-admission empty request as rejected without sending it to the bus', async () => {
     const sender = trustedIpcSender({ isDestroyed: () => false, send: vi.fn() });
     await streamStartHandler!({ sender }, {
@@ -340,7 +368,7 @@ describe('ipc › conversations.sendStream', () => {
       payload: { cid: 'c123abc', content: ' ', client_msg_id: 'client-empty' },
     });
     expect(sender.send).toHaveBeenCalledWith('stream:empty-request', {
-      type: 'error', text: 'empty message', admission_rejected: true,
+      type: 'error', text: 'empty message', admission_rejected: true, rejection_code: 'empty_message',
     });
     expect(groupChatMock.sendCalls).toHaveLength(0);
   });

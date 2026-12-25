@@ -5,8 +5,16 @@
 // recorded status, headers and body (each redirect hop as recorded); plain
 // HTTP requests for a recorded origin are answered the same way. A path the
 // snapshot does not hold on a recorded origin is fetched live and logged, so
-// the harness never invents a 404. Every other host is tunneled to the
-// original upstream proxy, or connected directly without one.
+// the harness never invents a 404; a HEAD for such a path (a link status
+// check) is declined with an RFC 9209 Proxy-Status instead, so the check
+// reports it as not checked without live traffic. The snapshot holds only
+// GET responses, so any other method than GET or HEAD on a recorded origin
+// is refused (405) and logged rather than answered as a GET. Every other host
+// is tunneled to the original upstream proxy, or connected directly without
+// one.
+//
+// The served log is shared by every case and attempt of one launcher run; the
+// runner writes a case-start marker so a check reads only its own case.
 //
 // The evaluated Electron process trusts the CA through NODE_EXTRA_CA_CERTS;
 // bundled-Python Skills (seo-crawl) through a wrapper named by the existing
@@ -54,6 +62,33 @@ export function availableReplaySites(snapshotRoot) {
   } catch {
     return [];
   }
+}
+
+const CASE_START_MARKER = "case-start";
+
+/** Mark the start of a case in the served log (no-op without a log). */
+export function markSiteReplayCase(logPath, scenarioId) {
+  if (!logPath) return;
+  fs.appendFileSync(logPath, `${JSON.stringify({ marker: CASE_START_MARKER, scenario: scenarioId })}\n`);
+}
+
+/** The served records after the latest start of this case and before the
+ * next case starts; null when the case never started in this log. */
+export function siteReplayCaseRecords(logText, scenarioId) {
+  const lines = String(logText).split("\n").filter((line) => line.trim()).map((line) => {
+    try { return JSON.parse(line); } catch { return null; }
+  });
+  let start = -1;
+  lines.forEach((record, index) => {
+    if (record?.marker === CASE_START_MARKER && record.scenario === scenarioId) start = index;
+  });
+  if (start < 0) return null;
+  const records = [];
+  for (const record of lines.slice(start + 1)) {
+    if (record?.marker) break;
+    if (record) records.push(record);
+  }
+  return records;
 }
 
 /** origin -> path -> { entry, bodyFile } for the selected sites. */
@@ -130,13 +165,33 @@ export async function startSiteReplay({ snapshotRoot, siteIds, upstreamProxy, pc
   async function answer(origin, req, res) {
     const url = new URL(req.url, origin);
     const key = `${url.pathname}${url.search}`;
+    // Which client asked: the snapshot was captured with seo-crawl's agent.
+    const userAgent = String(req.headers["user-agent"] ?? "").slice(0, 200);
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      log({ origin, path: key, mode: "refused", method: String(req.method).slice(0, 16), userAgent });
+      req.resume();
+      res.writeHead(405, { allow: "GET, HEAD", "content-length": "0" });
+      res.end();
+      return;
+    }
     const hit = records.get(origin)?.get(key);
     if (hit) {
-      log({ origin, path: key, mode: "replay", status: hit.entry.status ?? null });
+      log({ origin, path: key, mode: "replay", status: hit.entry.status ?? null, userAgent, ...(req.method === "HEAD" ? { method: "HEAD" } : {}) });
       if (!hit.entry.status) { req.socket.destroy(); return; }
       const body = hit.bodyFile ? zlib.gunzipSync(fs.readFileSync(hit.bodyFile)) : Buffer.alloc(0);
       res.writeHead(hit.entry.status, { ...hit.entry.headers, "content-length": String(body.length) });
       res.end(req.method === "HEAD" ? undefined : body);
+      return;
+    }
+    if (req.method === "HEAD") {
+      // HEAD is a status check (seo-crawl's representative link check). The
+      // snapshot holds no answer for this path and a live one would bring
+      // live traffic into the evaluation, so the replay declines it as an
+      // intermediary (RFC 9209); the check reports such a link as not
+      // checked, never as broken.
+      log({ origin, path: key, mode: "unrecorded", method: "HEAD", userAgent });
+      res.writeHead(403, { "proxy-status": 'orkas-site-replay; error=http_request_denied; details="path not recorded"', "content-length": "0" });
+      res.end();
       return;
     }
     try {
@@ -148,11 +203,11 @@ export async function startSiteReplay({ snapshotRoot, siteIds, upstreamProxy, pc
       for (const [name, value] of live.headers) {
         if (!["content-encoding", "transfer-encoding", "content-length", "connection", "set-cookie"].includes(name)) headers[name] = value;
       }
-      log({ origin, path: key, mode: "live", status: live.status });
+      log({ origin, path: key, mode: "live", status: live.status, userAgent });
       res.writeHead(live.status, { ...headers, "content-length": String(body.length) });
       res.end(req.method === "HEAD" ? undefined : body);
     } catch (error) {
-      log({ origin, path: key, mode: "live-error", error: String(error?.cause?.code || error?.message || error) });
+      log({ origin, path: key, mode: "live-error", error: String(error?.cause?.code || error?.message || error), userAgent });
       req.socket.destroy();
     }
   }

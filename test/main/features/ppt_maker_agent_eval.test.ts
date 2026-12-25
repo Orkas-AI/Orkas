@@ -55,7 +55,7 @@ describe('PptMaker built-in agent evaluation', () => {
     expect(agent).toMatchObject({
       agent_id: AGENT_ID,
       name: 'PptMaker',
-      min_app_version: '1.6.1',
+      min_app_version: '1.6.6',
     });
     // `version` carries no behavior — every content change bumps it by policy,
     // so pinning an exact value only breaks this test on legitimate edits (it
@@ -199,9 +199,30 @@ describe('PptMaker built-in agent evaluation', () => {
     expect(combined).toContain('patch OpenXML directly');
     expect(craft).toMatch(/reread the same returned object\s+path on the output/i);
     expect(craft).toMatch(/requested properties do not match/i);
-    expect(craft).toMatch(/does not establish SmartArt, animation sequences, speaker notes, or master\/layout authoring/i);
+    expect(craft).toMatch(/does not establish SmartArt, animation sequences, or master\/layout authoring/i);
     expect(craft).toContain('supports native text, shapes, pictures, charts, tables');
-    expect(craft).toContain('speaker notes');
+  });
+
+  it('checks required content against its intended slide or object and form during deck review', () => {
+    const review = readSkill('ppt-review');
+    const content = review.split('### Content')[1].split('### Design')[0];
+    // The same review criterion must bind the target, related material and form.
+    const criteria = content.split(/\n- /).map(item => item.replace(/\s+/g, ' '));
+    const mapping = criteria.find(item => /user.*request/i.test(item) && /(?:slide|object).*by .*content/i.test(item));
+    expect(mapping).toBeDefined();
+    expect(mapping).toMatch(/(?:related|linked|associated).*requested form/i);
+    expect(mapping).toMatch(/readback.*render/i);
+    const findings = review.split('## Findings and repair')[1].split('## Delivery gate')[0];
+    expect(findings).toMatch(/`BLOCKER`[^\n]*(?:misplaced|misassigned|wrongly placed).*content/i);
+  });
+
+  it('plans requested speaker notes apart from the slide body and verifies them on the final deck', () => {
+    const planner = readSkill('ppt-planner');
+    const craft = readSkill('ppt-craft');
+    expect(planner).toMatch(/requested speaker notes[^.]*separate from[^.]*slide body/i);
+    expect(planner).not.toMatch(/Do not prescribe[^.]*speaker notes/i);
+    expect(craft).toMatch(/When the user requests speaker notes[\s\S]*?`edit_office`[\s\S]*?`office_read`[\s\S]*?before review/i);
+    expect(craft).toMatch(/`office_read`[^.]*slide[^.]*notes[^.]*before review/i);
   });
 
   // 2026-12-05 baseline: both revision rounds named a new output and left two

@@ -84,6 +84,7 @@ export async function* streamGoogleNativeSearch(modelInput: Model<Api>, context:
   apiKey?: string; headers?: Record<string, string>; signal?: AbortSignal;
   maxTokens?: number; temperature?: number; reasoning?: "minimal" | "low" | "medium" | "high";
   onPayload: (payload: unknown, model: Model<Api>) => unknown | Promise<unknown>;
+  onProviderStreamEvent?: (event: unknown) => void;
 }): AsyncGenerator<AssistantMessageEvent> {
   const model = modelInput as GoogleModel;
   options.signal?.throwIfAborted();
@@ -163,6 +164,7 @@ export async function* streamGoogleNativeSearch(modelInput: Model<Api>, context:
       if (output.stopReason === 'stop' && output.content.some(c => c.type === 'toolCall')) output.stopReason = 'toolUse';
     }
     if (chunk.usageMetadata) {
+      options.onProviderStreamEvent?.(chunk);
       const u = chunk.usageMetadata;
       output.usage = { ...output.usage, input: (u.promptTokenCount ?? 0) - (u.cachedContentTokenCount ?? 0),
         output: (u.candidatesTokenCount ?? 0) + (u.thoughtsTokenCount ?? 0), cacheRead: u.cachedContentTokenCount ?? 0,

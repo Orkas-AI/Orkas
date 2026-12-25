@@ -164,6 +164,62 @@ test('a first physical click survives the human-control banner reflow', async ({
   } finally { await orkas.dispose(); }
 });
 
+test('reports native field validation separately from edits and leaves form events to the page', async ({ orkas }) => {
+  await withInputPage(orkas, async ({ act, call, tabId, inspect }) => {
+    await inspect(`document.querySelector('main').insertAdjacentHTML('beforeend',
+      '<form><input aria-label="Quantity" type="number" min="2" max="10" step="2">'
+      + '<input aria-label="Contact email" type="email">'
+      + '<input aria-label="Start date" type="date" min="2026-12-08">'
+      + '<select aria-label="Country" required><option value="">Choose</option><option value="mn" selected>Mongolia</option></select>'
+      + '<input aria-label="Password" type="password" autocomplete="current-password" required></form>');
+      window.formEvents = [];
+      const form = document.querySelector('form');
+      for (const name of ['invalid', 'submit']) form.addEventListener(name, e => { e.preventDefault(); formEvents.push(name); }, true);`);
+    const observed = await call({ operation: 'observe', tab_id: tabId });
+    const ref = (label: string) => elementsOf(observed).find(e => e.label === label)!.ref;
+    const read = (label: string) => call({ operation: 'read_value', tab_id: tabId, page_id: observed.page_id, element_ref: ref(label) });
+
+    expect(await read('Quantity')).toMatchObject({ ok: true, field_validation: { valid: true, constraints: { min: '2', max: '10', step: '2' } } });
+    expect(await act('Quantity', 'fill', { text: '12' })).toMatchObject({ ok: true, outcome: 'acted',
+      field_validation: { valid: false, reasons: ['rangeOverflow'], constraints: { max: '10' } } });
+    expect(await act('Quantity', 'fill', { text: '3' })).toMatchObject({ ok: true,
+      field_validation: { valid: false, reasons: ['stepMismatch'], constraints: { step: '2' } } });
+    expect(await act('Quantity', 'fill', { text: '8' })).toMatchObject({ ok: true, field_validation: { valid: true } });
+    expect(await act('Contact email', 'fill', { text: 'missing-at' })).toMatchObject({ ok: true,
+      field_validation: { valid: false, reasons: ['typeMismatch'] } });
+    expect(await act('Start date', 'fill', { text: '2026-12-07' })).toMatchObject({ ok: true,
+      field_validation: { valid: false, reasons: ['rangeUnderflow'], constraints: { min: '2026-12-08' } } });
+    expect(await act('Country', 'select', { values: [''] })).toMatchObject({ ok: true,
+      field_validation: { valid: false, reasons: ['valueMissing'], constraints: { required: true } } });
+
+    const latest = await call({ operation: 'observe', tab_id: tabId });
+    const elem = (label: string) => elementsOf(latest).find(e => e.label === label)!.ref;
+    const batch = await call({ operation: 'act', tab_id: tabId, page_id: latest.page_id, steps: [
+      { page_action: 'fill', element_ref: elem('Quantity'), text: '12' },
+      { page_action: 'select', element_ref: elem('Country'), values: ['mn'] },
+    ] });
+    expect(batch).toMatchObject({ ok: true, steps_done: 2, field_validations: [
+      { step: 1, valid: false, reasons: ['rangeOverflow'] }, { step: 2, valid: true },
+    ] });
+
+    await inspect(`document.querySelector('[type=email]').setCustomValidity('[e200] Site rule ' + 'x'.repeat(400));
+      document.querySelector('[type=password]').setCustomValidity('PRIVATE_PASSWORD_HINT');`);
+    const getLatest = (label: string) => call({ operation: 'read_value', tab_id: tabId, page_id: latest.page_id, element_ref: elem(label) });
+    const custom = await getLatest('Contact email');
+    expect(custom).toMatchObject({ ok: true, untrusted_content: true, field_validation: { valid: false, reasons: expect.arrayContaining(['customError']) } });
+    expect(custom.field_validation.message).toContain('［e200] Site rule');
+    expect(custom.field_validation.message.length).toBeLessThanOrEqual(240);
+    const secret = await getLatest('Password');
+    expect(secret).toMatchObject({ ok: false, code: 'value_not_readable' });
+    expect(secret).not.toHaveProperty('field_validation');
+    const passwordEdit = await act('Password', 'fill', { text: 'synthetic-secret' });
+    expect(passwordEdit).toMatchObject({ ok: true });
+    expect(passwordEdit).not.toHaveProperty('field_validation');
+    expect(JSON.stringify(passwordEdit)).not.toContain('PRIVATE_PASSWORD_HINT');
+    expect(await inspect('window.formEvents')).toEqual([]);
+  });
+});
+
 test('long articles fill background editors completely without taking foreground input', async ({ orkas }) => {
   await withInputPage(orkas, async ({ act, inspect }) => {
     await inspect(`document.querySelector('main').insertAdjacentHTML('beforeend',

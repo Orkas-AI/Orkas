@@ -80,6 +80,15 @@ describe.skipIf(!['darwin', 'win32'].includes(process.platform))('Word footnotes
     return found;
   }
 
+  it('reads just the requested Word paragraph without returning adjacent text', async () => {
+    const read = await tool('office_read').execute({ path: source, mode: 'text', targets: ['/body/p[2]'] },
+      { workingDir: workspace, state: {} });
+    expect(read.isError, read.content).toBeUndefined();
+    expect(read.content).toContain(CITED);
+    expect(read.content).not.toContain('Closing paragraph.');
+    expect(fs.readFileSync(source)).toEqual(before);
+  });
+
   it('adds a native footnote to the cited paragraph and preserves the source', async () => {
     const target = path.join(workspace, 'report-cited.docx');
     const result = await tool('edit_office').execute({ path: source, output_path: target, preview: false,

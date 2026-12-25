@@ -43,7 +43,7 @@
             id:w.id,title:m.displayTitle(w),summary:w.brief.trim().slice(0,160)||w.title,
             kind:w.kind,...w.productId?{productId:w.productId}:{},updatedAt:w.updatedAt,status:job?.status||'',
             ...job?.status==='failed'&&job.errorCode?{errorCode:job.errorCode}:{},
-            failureText:decodeFailureNotice(failure.notice).slice(0,320),replyExcerpt:failure.reply.slice(0,320),
+            failureText:publicFailureNotice(failure).slice(0,320),replyExcerpt:failure.reply.slice(0,320),
             assetIds:[...w.assetIds],resultAssetIds:w.results.map(r=>r.assetId),
             collectionPending:m.uncollected(w).length>0||m.needsReply(w),collectionError:!!w.collectionError,
             collectionFailures:w.collectionFailures||0,autoSaved:true
@@ -227,9 +227,9 @@
         finally{clearTimeout(timer);img.src='';URL.revokeObjectURL(url);}
     }
 
-    function decodeFailureNotice(value){
-        if(!value)return '';
-        const template=document.createElement('template');template.innerHTML=value;return template.content.textContent||'';
+    function publicFailureNotice({notice,plain}){
+        if(plain||!notice)return notice;
+        const template=document.createElement('template');template.innerHTML=notice;return template.content.textContent||'';
     }
     function taskFailure(job,work){
         if(job?.errorCode==='E_OUTPUT_SAVE_FAILED')return t('resultSaveFailed');
@@ -252,15 +252,15 @@
     function renderTask(){
         const host=$('output-list'),w=opened,job=w?.jobs[0];
         const agent=w&&replyAgent(w.kind);
-        const key=JSON.stringify([w?.id,w?.results,job?.outputs,job?.status,job?.text,job?.errorCode,w?.collectionError,agent,locale]);if(host.dataset.work===key)return;
+        const key=JSON.stringify([w?.id,w?.results,job?.outputs,job?.status,job?.text,job?.errorCode,job?.failureNotice,w?.collectionError,agent,locale]);if(host.dataset.work===key)return;
         const previous=host.querySelector('.result-tools'),previousId=host.dataset.record;
         if(previous&&previousId){if(previous.open)moreFilesOpen.add(previousId);else moreFilesOpen.delete(previousId);}
         const summaryFocused=previous?.querySelector('summary')===document.activeElement;
         host.dataset.work=key;host.dataset.record=w?.id||'';host.setAttribute('aria-label',t('results'));host.replaceChildren();
         if(!w)return;
-        const {reply,notice}=m.failureContent(job);
+        const failure=m.failureContent(job),{reply}=failure;
         $('record-error').hidden=job?.status!=='failed';
-        $('record-error').textContent=taskFailure(job,w)||decodeFailureNotice(notice)||t(job?.errorCode==='E_FILE'?'fileMissing':job?.errorCode==='E_UNAVAILABLE'&&w.settings.serviceId?'serviceUnavailable':'error');
+        $('record-error').textContent=taskFailure(job,w)||publicFailureNotice(failure)||t(job?.errorCode==='E_FILE'?'fileMissing':job?.errorCode==='E_UNAVAILABLE'&&w.settings.serviceId?'serviceUnavailable':'error');
         $('record-reply').hidden=!reply;
         $('record-reply-label').textContent=reply?(agent?t('agentReplyFrom').replace('{agent}',()=>agent):t('agentReply')):'';
         $('record-reply-text').textContent=reply;

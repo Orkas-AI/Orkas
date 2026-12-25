@@ -81,8 +81,7 @@ For unchanged full-canvas single-image packaging of a generated original, bind
 the recorded original as `raster_source` instead; its pixels must equal the
 helper preview. The host verifies generation provenance. Adding text, masks,
 cropping or compositing uses the new preview and does not inherit that exemption.
-For every revision, write the helper PNG and PSD to working paths distinct
-from the user's requested delivery paths. Keep the helper preview and receipt.
+Keep the helper preview and receipt.
 Inspect that version, complete any required review, and use native export to
 write the requested final PNG before exporting the requested final PSD.
 

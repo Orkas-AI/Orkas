@@ -108,7 +108,8 @@ describe('project_files › explicit versioned replacement', () => {
     const editRevision = await projectEditRevision(files, 'procedure.md');
     const originalWrite = fs.writeFileSync;
     const write = vi.spyOn(mutableFs, 'writeFileSync').mockImplementation(((file: fs.PathOrFileDescriptor, data: any, options: any) => {
-      if (String(file) === target || String(file).startsWith(target + '.')) {
+      const staged = typeof file === 'number' && String(data) === 'New complete procedure';
+      if (staged || String(file) === target || String(file).startsWith(target + '.')) {
         originalWrite(file, String(data).slice(0, 7), options);
         throw Object.assign(new Error('controlled short write'), { code: 'ENOSPC' });
       }
@@ -122,8 +123,13 @@ describe('project_files › explicit versioned replacement', () => {
     expect(await files.readProjectTextFile('u1', 'p1', 'procedure.md')).toMatchObject({ content: 'Current complete procedure' });
     expect(fs.readdirSync(path.dirname(target)).filter(n => n.startsWith('procedure.md'))).toEqual(['procedure.md']);
     expect(enqueueCalls).toHaveLength(enqueueCount);
-    expect(await files.updateProjectTextFile('u1', 'p1', 'procedure.md', 'New complete procedure', editRevision)).toMatchObject({ ok: true });
-    if (process.platform !== 'win32') expect(fs.statSync(target).mode & 0o777).toBe(0o640);
+    const priorMask = process.platform === 'win32' ? undefined : process.umask(0o077);
+    try {
+      expect(await files.updateProjectTextFile('u1', 'p1', 'procedure.md', 'New complete procedure', editRevision)).toMatchObject({ ok: true });
+      if (priorMask !== undefined) expect(fs.statSync(target).mode & 0o777).toBe(0o640);
+    } finally {
+      if (priorMask !== undefined) process.umask(priorMask);
+    }
     vi.resetModules();
     expect(await (await import('../../../src/main/features/project_files')).readProjectTextFile('u1', 'p1', 'procedure.md')).toMatchObject({ content: 'New complete procedure' });
   });
@@ -185,18 +191,19 @@ describe('project_files › explicit versioned replacement', () => {
     expect(enqueueCalls).toHaveLength(1);
   });
 
-  it('imports exactly 200 MiB from disk without a full-file read and rejects the next byte', async () => {
+  it.each(['txt', 'pdf'])('imports exactly 200 MiB of %s from disk without a full-file read and rejects the next byte', async (ext) => {
     const files = await import('../../../src/main/features/project_files');
-    const source = path.join(tmpDir, 'large.txt');
+    const name = 'large.' + ext;
+    const source = path.join(tmpDir, name);
     fs.closeSync(fs.openSync(source, 'w'));
     fs.truncateSync(source, 200 * 1024 * 1024);
     const read = vi.spyOn(fs.promises, 'readFile');
-    const imported = await files.importProjectFileFromPath('u1', 'p1', 'large.txt', source);
+    const imported = await files.importProjectFileFromPath('u1', 'p1', name, source);
     expect(imported).toMatchObject({ ok: true, info: { bytes: 200 * 1024 * 1024 } });
     expect(read.mock.calls.some(([file]) => file === source)).toBe(false);
     fs.truncateSync(source, 200 * 1024 * 1024 + 1);
-    expect(await files.importProjectFileFromPath('u1', 'p1', 'too-large.txt', source)).toMatchObject({ ok: false });
-    expect((await files.listProjectFiles('u1', 'p1')).map(file => file.name)).toEqual(['large.txt']);
+    expect(await files.importProjectFileFromPath('u1', 'p1', 'too-large.' + ext, source)).toMatchObject({ ok: false });
+    expect((await files.listProjectFiles('u1', 'p1')).map(file => file.name)).toEqual([name]);
     expect(enqueueCalls).toHaveLength(1);
   }, 60_000); // This case validates and copies a real file at the 200 MiB limit.
 
@@ -276,6 +283,27 @@ describe('project_files › explicit versioned replacement', () => {
 });
 
 describe('project_files › diagnostic privacy', () => {
+  it('classifies a failed save into a bounded code, never a path, message or localized text', async () => {
+    const files = await import('../../../src/main/features/project_files');
+    const exe = path.join(tmpDir, 'tool.exe');
+    fs.writeFileSync(exe, 'x');
+    const large = path.join(tmpDir, 'photo.png');
+    fs.writeFileSync(large, '');
+    fs.truncateSync(large, 200 * 1024 * 1024 + 1);
+    expect(files.libraryFailureCode('unsupported_destination', exe, 'tool.exe')).toBe('unsupported_type');
+    expect(files.libraryFailureCode('unsupported_destination', large, 'photo.png')).toBe('file_too_large');
+    expect(files.libraryFailureCode('unsupported_destination', tmpDir, 'folder')).toBe('unsupported_destination');
+    expect(files.libraryFailureCode('target_exists')).toBe('target_exists');
+    expect(files.libraryFailureCode('conflict: Library file changed; checkout again before saving')).toBe('conflict');
+    expect(files.libraryFailureCode('invalid filename', undefined, 'a.md')).toBe('invalid_name');
+    expect(files.libraryFailureCode('folder name too long')).toBe('name_too_long');
+    expect(files.libraryFailureCode(`ENOENT: no such file or directory, lstat '${tmpDir}/secret.md'`)).toBe('ENOENT');
+    expect(files.libraryFailureCode(`EWHATEVER: ${tmpDir}`)).toBe('unknown');
+    // The unsupported-extension refusal is localized; the target name identifies it.
+    expect(files.libraryFailureCode('不支持的文件类型：.exe', undefined, 'tool.exe')).toBe('unsupported_type');
+    expect(files.libraryFailureCode('source must be a regular file', undefined, 'notes.md')).toBe('unknown');
+  });
+
   async function captureDiagnostics(): Promise<unknown[][]> {
     const logger = await import('../../../src/main/logger');
     const original = logger.createLogger;
@@ -476,6 +504,27 @@ describe('project_files › async project tree', () => {
 });
 
 describe('project_files › file-system moves', () => {
+  it('renames a private Library file with only a capitalization change and keeps its bytes', async () => {
+    const files = await import('../../../src/main/features/project_files');
+    await files.createProjectDir('u1', 'p1', 'notes');
+    expect(await files.uploadProjectFile('u1', 'p1', 'notes/report.md', Buffer.from('Report')))
+      .toMatchObject({ ok: true });
+    await files.listProjectFileTree('u1', 'p1');
+    enqueueCalls.length = 0;
+
+    expect(await files.renameProjectFile('u1', 'p1', 'notes/report.md', 'notes/Report.md'))
+      .toMatchObject({ ok: true, name: 'notes/Report.md', type: 'file' });
+
+    const root = (await files.getProjectFilesRoot('u1', 'p1'))!;
+    expect(fs.readdirSync(path.join(root, 'notes'))).toEqual(['Report.md']);
+    expect(fs.readFileSync(path.join(root, 'notes/Report.md'), 'utf8')).toBe('Report');
+    expect((await files.listProjectFiles('u1', 'p1')).map(file => file.relPath)).toEqual(['notes/Report.md']);
+    expect(enqueueCalls).toEqual([
+      { userId: 'u1', projectId: 'p1', name: 'notes/report.md', op: 'delete' },
+      { userId: 'u1', projectId: 'p1', name: 'notes/Report.md', op: 'upsert' },
+    ]);
+  });
+
   it('moves a file into another folder and re-enqueues both paths', async () => {
     const projectFiles = await import('../../../src/main/features/project_files');
     await projectFiles.createProjectDir('u1', 'p1', 'inbox');

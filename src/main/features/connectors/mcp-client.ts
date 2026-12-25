@@ -191,15 +191,54 @@ async function closeOwnedTransport(
 export class McpConnection {
   private _client: import('@modelcontextprotocol/sdk/client/index.js').Client | null = null;
   private _closing: Promise<void> | null = null;
-  private _connected = false;
+  private _toolsDirty = false;
+  private _refreshTimer?: NodeJS.Timeout;
+  private _refreshing = false;
+  private _refresh?: () => Promise<void>;
+  onDisconnect?: () => void;
 
   constructor(private readonly id: string, private readonly transport: Transport) {}
 
-  get isConnected(): boolean { return this._connected; }
+  get isConnected(): boolean { return !!this._client; }
+
+  // Discovery can race a notification, including while bootstrap is batching
+  // its first write. Keep one pending change until the manager is ready.
+  set onToolsChanged(refresh: () => Promise<void>) {
+    this._refresh = refresh;
+    this.scheduleRefresh();
+  }
+
+  private scheduleRefresh(): void {
+    if (!this._toolsDirty || !this._refresh || this._refreshTimer || this._refreshing) return;
+    // Fixed window: bursts cannot postpone discovery indefinitely. A change
+    // during a paged read gets one follow-up, never an overlapping read.
+    this._refreshTimer = setTimeout(async () => {
+      this._refreshTimer = undefined;
+      this._toolsDirty = false;
+      this._refreshing = true;
+      try { await this._refresh?.(); }
+      catch (error) {
+        if (this.isConnected) log.warn('MCP tool list refresh failed', { error: logErrorSummary(error, { closed: true }) });
+      } finally {
+        this._refreshing = false;
+        this.scheduleRefresh();
+      }
+    }, 300);
+    this._refreshTimer.unref();
+  }
+
+  private detach(): void {
+    this._client = null;
+    clearTimeout(this._refreshTimer);
+    this._refreshTimer = undefined;
+    this._refresh = undefined;
+    this._toolsDirty = false;
+    this.onDisconnect = undefined;
+  }
 
   async connect(): Promise<void> {
     if (this._closing) await this._closing;
-    if (this._connected) return;
+    if (this.isConnected) return;
     const startedAt = Date.now();
     const sdk = await _loadSdk();
     let activeTransportKind: Transport['kind'] | 'sse' = this.transport.kind;
@@ -259,15 +298,28 @@ export class McpConnection {
       }
       transport = new sdk.StreamableHTTPClientTransport(url, opts);
     }
-    let client = new sdk.Client(CLIENT_INFO, {});
+    // Let the SDK negotiate listChanged. Its automatic refresh only reads
+    // the first page, so use the manager's bounded, policy-filtered discovery.
+    const createClient = () => {
+      const next = new sdk.Client(CLIENT_INFO, {
+        listChanged: { tools: { autoRefresh: false, debounceMs: 0, onChanged: () => {
+          if (this._client !== next) return;
+          this._toolsDirty = true;
+          this.scheduleRefresh();
+        } } },
+      });
+      return next;
+    };
+    let client = createClient();
     const connectTimeoutMs = resolveMcpConnectTimeoutMs(this.transport.kind);
     let connectDeadline = 0;
     const connectAttempt = async (
       nextClient: typeof client,
       nextTransport: typeof transport,
     ): Promise<void> => {
-      if (!connectDeadline) connectDeadline = Date.now() + connectTimeoutMs;
-      const remaining = Math.max(1, connectDeadline - Date.now());
+      const now = Date.now();
+      if (!connectDeadline) connectDeadline = now + connectTimeoutMs;
+      const remaining = Math.max(1, connectDeadline - now);
       let to: NodeJS.Timeout | undefined;
       const timeout = new Promise<never>((_resolve, reject) => {
         const seconds = Math.round(connectTimeoutMs / 1000);
@@ -297,14 +349,20 @@ export class McpConnection {
             ...(headers && Object.keys(headers).length ? { requestInit: { headers } } : {}),
           });
           activeTransportKind = 'sse';
-          client = new sdk.Client(CLIENT_INFO, {});
+          client = createClient();
           await connectAttempt(client, transport);
         } else {
           throw error;
         }
       }
+      if (!client.transport) throw new Error('MCP connection closed during initialization');
       this._client = client;
-      this._connected = true;
+      client.onclose = () => {
+        if (this._client !== client) return;
+        const notify = this.onDisconnect;
+        this.detach();
+        notify?.();
+      };
       log.info('MCP connect ok', {
         id: this.id.startsWith('custom-') ? 'custom' : this.id,
         transport: activeTransportKind,
@@ -331,7 +389,8 @@ export class McpConnection {
   }
 
   async listTools(opts: McpRequestOptions = {}): Promise<ToolSchema[]> {
-    if (!this._client || !this._connected) throw new Error('not connected');
+    const client = this._client;
+    if (!client) throw new Error('not connected');
     // Collect the complete remote catalog before manager publishes its cache.
     // All pages share one deadline; a server must not extend it with cursors.
     const deadline = Date.now() + (opts.timeoutMs || DEFAULT_LIST_TOOLS_TIMEOUT_MS);
@@ -342,7 +401,7 @@ export class McpConnection {
       opts.signal?.throwIfAborted();
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw new Error('MCP tools/list discovery timed out');
-      const res = await this._client.listTools(cursor === undefined ? undefined : { cursor }, {
+      const res = await client.listTools(cursor === undefined ? undefined : { cursor }, {
         timeout: remaining,
         ...(opts.signal ? { signal: opts.signal } : {}),
       }).catch(error => { tagTransportFailure(error); throw error; });
@@ -357,7 +416,7 @@ export class McpConnection {
   }
 
   async callTool(name: string, args: Record<string, unknown>, opts: McpRequestOptions = {}): Promise<unknown> {
-    if (!this._client || !this._connected) throw new Error('not connected');
+    if (!this._client) throw new Error('not connected');
     const res = await this._client.callTool(
       { name, arguments: args, ...(opts.localFileOutputDirectory ? {
         _meta: { 'orkas/local-file-output-directory': opts.localFileOutputDirectory },
@@ -377,8 +436,7 @@ export class McpConnection {
     if (this._closing) return this._closing;
     const client = this._client;
     if (!client) return Promise.resolve();
-    this._client = null;
-    this._connected = false;
+    this.detach();
     // Share the whole cleanup lifetime across disconnect/shutdown callers.
     this._closing = Promise.resolve().then(() => client.close())
       .catch(err => {

@@ -488,6 +488,38 @@ test('seals complete commentary in order without delayed writes into the next ro
   expect(result.commits).toBeLessThan(16);
 });
 
+test('a streaming delivery waits for its task media URL without fetching an app-relative file', async ({ page }) => {
+  const logs = await setup(page);
+  const requests: string[] = [];
+  page.on('request', req => { if (req.resourceType() === 'media') requests.push(req.url()); });
+  const body = page.locator('[data-role="final"]');
+  const stream = (text: string) => page.evaluate(piece => {
+    const w = window as any;
+    w._streamingAppendFinalDelta(w.msg, piece, 'final_answer');
+  }, text);
+  await stream('[销售周报](sales-weekly/versions/demo.mp4)');
+  await expect(body).toContainText('销售周报');
+  await expect(body.locator('video')).toHaveCount(0);
+  await stream('\n\n[Download cut](chat-media://local/temporary/userWorkSpace/%E7%94');
+  await expect(body).toContainText('Download cut');
+  await expect(body).not.toContainText('userWorkSpace');
+  expect(requests).toEqual([]);
+  // Main normally supplies a versioned chat-media URL. Use a real local clip
+  // through the browser's test origin for the same resolved-link transition.
+  await page.route('https://video.test/**', route => route.fulfill({
+    path: path.join(__dirname, 'fixtures/content-workbench-preview.mp4'), contentType: 'video/mp4',
+  }));
+  await page.evaluate(() => {
+    const w = window as any;
+    w._streamingSetFinal(w.msg, '[销售周报](https://video.test/demo.mp4)');
+  });
+  await expect(body.locator('video')).toHaveCount(1);
+  await expect.poll(() => body.locator('video').evaluate((v: HTMLVideoElement) => v.videoWidth)).toBeGreaterThan(0);
+  expect(requests.length).toBeGreaterThan(0);
+  expect(requests.every(url => url === 'https://video.test/demo.mp4')).toBe(true);
+  expect(logs.filter(item => item.level === 'error')).toEqual([]);
+});
+
 test('incremental blocks match the canonical DOM at syntax boundaries and reject unsafe HTML', async ({ page }) => {
   await setup(page);
   const result = await page.evaluate(() => {
@@ -757,6 +789,137 @@ test('stored native classification survives live delivery, recovery and standalo
   await expect(page.locator('.stream-process-commentary')).toHaveText('Inspecting the project.');
   await page.screenshot({ path: testInfo.outputPath('stored-classification.png') });
 });
+
+for (const ending of ['completed', 'stopped', 'reopened'] as const) {
+  test(`a working note joins process information without folding it (${ending})`, async ({ page }, testInfo) => {
+    await setup(page);
+    const send = (seg: number, data: Record<string, unknown>) => page.evaluate(({ seg, data }) => {
+      (window as any)._handleGroupBusEvent('fixture', (window as any).msg,
+        { type: 'process', actor: 'claude', turn_id: 'note-turn', seg, data });
+    }, { seg, data });
+    const tool = (seg: number, callId: string) => send(seg, { type: 'event', event: { stream: 'cli',
+      data: { type: 'tool-event', phase: 'use', tool: 'Read', callId, input: { file_path: `${callId}.log` } } } });
+    const dictionary = JSON.parse(fs.readFileSync(path.join(renderer, 'locales', 'en.json'), 'utf8'));
+    await page.evaluate(dictionary => {
+      const w = window as any;
+      w.t = (key: string, vars: Record<string, unknown> = {}) => String(dictionary[key] || key)
+        .replace(/\{(\w+)\}/g, (_match, name) => String(vars[name] ?? ''));
+      w.isGroupConversationBusy = () => true;
+      Object.assign(w.msg.dataset, { fromActor: 'claude', turnId: 'note-turn' });
+      w._stampRenderKey(w.msg, 'fixture', w._segmentRenderKey('note-turn', 0));
+      w.msg.querySelector('.stream-process').open = true;
+    }, dictionary);
+    const process = page.locator('.stream-process');
+    const body = page.locator('[data-role="final"]');
+    // Rail content top to bottom, including rows inside a grouped operation.
+    const rail = () => page.locator('[data-role="process"]').evaluate(el =>
+      (el.textContent || '').match(/First note|Second note|(?:one|two|three)\.log/g));
+
+    await send(0, { type: 'delta', text: 'First note.', phase: 'pending' });
+    await expect(body).toHaveText('First note.');
+    await expect(process).toHaveAttribute('open');
+    await send(0, { type: 'native-message-commentary', text: 'First note.' });
+    await expect(body).toBeHidden();
+    await tool(0, 'one');
+    await tool(0, 'two');
+    expect(await rail()).toEqual(['First note', 'one.log', 'two.log']);
+    await expect(process).toHaveAttribute('open');
+
+    if (ending === 'stopped') {
+      await send(0, { type: 'commentary-finalized', text: 'First note.' });
+      expect(await rail()).toEqual(['First note', 'one.log', 'two.log']);
+      await expect(body).toBeHidden();
+      return;
+    }
+    if (ending === 'reopened') {
+      await page.evaluate(() => (window as any)._restoreLiveDisplaySnapshot('fixture', { sequence: 1, turns: [{
+        actor: 'claude', turn_id: 'note-turn', records: [{ id: '', from: 'claude', to: ['user'], turn_id: 'note-turn',
+          seg: 0, text: '', display_phase: 'pending', process: [
+            { type: 'progress', text: 'First note.', event: { stream: 'assistant', data: { phase: 'commentary', native_segment: 0 } } },
+            ...['one', 'two'].map(callId => ({ type: 'event', event: { stream: 'cli', data: { type: 'tool-event',
+              phase: 'use', tool: 'Read', callId, input: { file_path: `${callId}.log` } } } })),
+          ] }] }] }));
+      expect(await rail()).toEqual(['First note', 'one.log', 'two.log']);
+      await expect(body).toBeHidden();
+    }
+    // The next message closes the first one; its own note goes after those tools.
+    await send(0, { type: 'native-message-finalized', phase: 'commentary', text: 'First note.' });
+    await send(1, { type: 'delta', text: 'Second note.', phase: 'pending' });
+    await send(1, { type: 'native-message-commentary', text: 'Second note.' });
+    await tool(1, 'three');
+    expect(await rail()).toEqual(['First note', 'one.log', 'two.log', 'Second note', 'three.log']);
+    await expect(process).toHaveAttribute('open');
+    await page.screenshot({ path: testInfo.outputPath(`working-${ending}.png`) });
+
+    // A reader who closed the rail keeps it closed; nothing reopens it.
+    await page.locator('.stream-process-summary').click();
+    await send(1, { type: 'native-message-finalized', phase: 'commentary', text: 'Second note.' });
+    await send(2, { type: 'delta', text: 'The answer.', phase: 'pending' });
+    await expect(body).toHaveText('The answer.');
+    await expect(process).not.toHaveAttribute('open');
+    await page.locator('.stream-process-summary').click();
+    await send(2, { type: 'delta', text: ' It timed out.', phase: 'pending' });
+    await expect(body).toHaveText('The answer. It timed out.');
+    await expect(process).toHaveAttribute('open');
+    await page.evaluate(() => (window as any)._streamingSetFinal((window as any).msg, 'The answer. It timed out.'));
+    await expect(process).not.toHaveAttribute('open');
+    await expect(body).toHaveText('The answer. It timed out.');
+    await page.screenshot({ path: testInfo.outputPath(`answered-${ending}.png`) });
+  });
+}
+
+for (const [locale, width, height] of [['zh', 1280, 800], ['en', 760, 560]] as const) {
+  test(`reply actions follow runtime failure state in live and reopened messages (${locale})`, async ({ page }, testInfo) => {
+    await page.setViewportSize({ width, height });
+    await setup(page);
+    const dictionary = JSON.parse(fs.readFileSync(path.join(renderer, 'locales', `${locale}.json`), 'utf8'));
+    const example = '<span class="msg-error" style="color:var(--danger)">Access denied.</span>';
+    const text = locale === 'zh' ? '这是错误提示的 HTML 示例。' : 'Here is an HTML example of the error notice.';
+    const denied = locale === 'zh' ? '模型服务拒绝访问（HTTP 403）。' : 'The model provider denied access (HTTP 403).';
+    const records = [
+      { id: 'completed-reply', text: `${text}\n\n\`\`\`html\n${example}\n\`\`\`` },
+      { id: 'failed-reply', text: denied, failure_kind: 'model', failure_code: 'provider_permission' },
+    ].map((record, i) => ({ ...record, from: 'claude', to: ['user'], seg: 0,
+      ts: new Date(Date.UTC(2026, 11, 12, 1, i)).toISOString(), turn_id: `turn-${i}` }));
+    for (const live of [true, false]) {
+      await page.evaluate(({ dictionary, locale, records, live }) => {
+        const w = window as any;
+        w.t = (key: string, values: Record<string, unknown> = {}) => String(dictionary[key] || key)
+          .replace(/\{(\w+)\}/g, (_: string, name: string) => String(values[name] ?? ''));
+        document.documentElement.lang = locale;
+        document.querySelector('#composer')?.remove();
+        const history = document.querySelector('#chat-history') as HTMLElement;
+        history.style.width = '100%';
+        history.replaceChildren();
+        for (const record of records) {
+          if (live) {
+            const message = w._createStreamingAssistantMessage(history, { archive: true });
+            w._stampRenderKey(message, 'fixture', w._segmentRenderKey(record.turn_id, record.seg));
+            w._finalizeActorPlaceholder(message, record, 'fixture', true);
+          } else {
+            w.appendChatMessage(w._groupMsgToLegacy(record), false, { archive: true, historyHydration: true });
+          }
+        }
+      }, { dictionary, locale, records, live });
+      const completed = page.locator('[data-msg-id="completed-reply"]');
+      await expect(completed).toContainText(text);
+      await expect(completed.locator('pre code')).toContainText(example);
+      await expect(completed.locator('.bubble-retry-btn')).toHaveCount(0);
+      const archive = completed.locator('.bubble-archive-btn');
+      await archive.focus();
+      await expect(archive).toBeFocused();
+      await expect(archive).toBeInViewport();
+      const failed = page.locator('[data-msg-id="failed-reply"]');
+      await expect(failed).toContainText(denied);
+      await expect(failed.locator('.bubble-archive-btn')).toHaveCount(0);
+      const retry = failed.locator('.bubble-retry-btn');
+      await retry.focus();
+      await expect(retry).toBeFocused();
+      await expect(retry).toBeInViewport();
+      await page.screenshot({ path: testInfo.outputPath(live ? 'live-reply-actions.png' : 'history-reply-actions.png') });
+    }
+  });
+}
 
 for (const expanded of [false, true]) {
 test(`a forward history page preserves process open=${expanded}`, async ({ page }) => {

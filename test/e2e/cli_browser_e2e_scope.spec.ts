@@ -202,7 +202,9 @@ test('native and CLI browsers read fields, fill credentials, upload and submit o
         };
         observed = await observe();
         expect(JSON.stringify(observed)).not.toContain('fixture-private-value');
-        expect(await submitCall({ operation: 'read_value', ...control(observed, 'Question') })).toMatchObject({ ok: true, value: 'orkas', untrusted_content: true });
+        expect(await submitCall({ operation: 'read_value', ...control(observed, 'Question') })).toMatchObject({
+          ok: true, value: 'orkas', untrusted_content: true, field_validation: { valid: true },
+        });
         const longValue = ('  中文🙂\tJapanese\n\n').repeat(800) + '  tail\n';
         expect(await submitCall({ operation: 'act', ...control(observed, 'Long draft'), page_action: 'fill', text: longValue })).toMatchObject({ ok: true });
         observed = await observe();
@@ -296,9 +298,12 @@ test('native and CLI browsers read fields, fill credentials, upload and submit o
     for (const policy of policies) expect(remaining.includes(policy.id)).toBe(policy.retention !== 'temporary');
     expect(remaining).toContain(tabId); // An unmarked model page stays open.
     expect(remaining).toContain(foreignId); // A user page in another task stays open.
-    const nativePaths = await orkas.electronApp!.evaluate(({ webContents }, base) => webContents.getAllWebContents()
-      .map(contents => contents.getURL()).filter(url => url.startsWith(base)).map(url => new URL(url).pathname), origin);
-    for (const policy of policies) expect(nativePaths.includes(policy.path)).toBe(policy.retention !== 'temporary');
+    // Tab removal above is immediate. Chromium disposal can follow the existing macOS compositor grace period.
+    await expect.poll(async () => {
+      const nativePaths = await orkas.electronApp!.evaluate(({ webContents }, base) => webContents.getAllWebContents()
+        .map(contents => contents.getURL()).filter(url => url.startsWith(base)).map(url => new URL(url).pathname), origin);
+      return policies.map(policy => nativePaths.includes(policy.path));
+    }).toEqual(policies.map(policy => policy.retention !== 'temporary'));
     expect(await call({ operation: 'open', url: origin + '/late' })).toMatchObject({ ok: false, code: 'task_run_ended', isError: true });
     expect(await nativeCall({ operation: 'open', url: origin + '/late' })).toMatchObject({ ok: false, code: 'task_run_ended', isError: true });
     expect(submissions).toEqual(['orkas', 'orkas']);

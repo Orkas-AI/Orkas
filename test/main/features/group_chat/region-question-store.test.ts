@@ -73,7 +73,7 @@ describe('region-question durable store (storage boundary only)', () => {
     await api.updateAcceptance('account-a', source.conversationId, batch.id, { status: 'accepted', messageId: 'message-a' });
     await api.claimBatchItem('account-a', source.conversationId, batch.id, 'region-a', 'attempt-a');
     await api.settleBatchItem('account-a', source.conversationId, batch.id, 'region-a', 'attempt-a', { status: 'failed', errorCode: 'provider_error' });
-    await api.retryBatchItem('account-a', source.conversationId, batch.id, 'region-a');
+    await api.retryBatchItem('account-a', source.conversationId, batch.id, 'region-a', 'attempt-a');
     const next = await api.loadBatch('account-a', source.conversationId, batch.id);
     expect(next.id).toBe(batch.id);
     expect(next.items[0]).toMatchObject({ status: 'queued', attempts: 1 });
@@ -145,7 +145,7 @@ describe('region-question durable store (storage boundary only)', () => {
     const result = await api.loadBatch('account-a', source.conversationId, batch.id);
     expect(result.cancelled).toBe(true);
     expect(result.items[0]).toMatchObject({ status: 'uncertain', attemptId: 'attempt-a' });
-    await expect(api.retryBatchItem('account-a', source.conversationId, batch.id, 'region-a')).rejects.toMatchObject({ code: 'batch_cancelled' });
+    await expect(api.retryBatchItem('account-a', source.conversationId, batch.id, 'region-a', 'attempt-a')).rejects.toMatchObject({ code: 'batch_cancelled' });
   });
   it('persists task-only completion as a non-retryable v1 item and restores its exact receipt', async () => {
     const api = await saved();
@@ -163,7 +163,7 @@ describe('region-question durable store (storage boundary only)', () => {
     expect((await api.recoverStoredBatch('account-a', cid, batch.id)).items[0]).toMatchObject({
       status: 'completed', completedTaskId: 'task-a',
     });
-    await expect(api.retryBatchItem('account-a', cid, batch.id, region.id)).rejects.toMatchObject({ code: 'item_not_failed' });
+    await expect(api.retryBatchItem('account-a', cid, batch.id, region.id, 'attempt-a')).rejects.toMatchObject({ code: 'item_not_failed' });
     raw.items[0].attemptId = 'attempt-b';
     await fs.writeFile(file, JSON.stringify(raw));
     expect((await api.loadBatch('account-a', cid, batch.id)).items[0].status).toBe('uncertain');

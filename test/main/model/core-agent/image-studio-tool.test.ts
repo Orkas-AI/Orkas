@@ -684,6 +684,45 @@ describe('image_studio tool', () => {
     });
   });
 
+  it('explains the raster path base without selecting a same-named file for the caller', async () => {
+    const manifestPath = path.join(projectDir, 'image-manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    Object.assign(manifest, {
+      route: 'generate', canvas: { width: 128, height: 128 }, raster_source: 'source.png', generation_budget: { max_calls: 1 },
+    });
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+    const raster = path.join(projectDir, 'source.png');
+    await generateProviderOutput(raster);
+    fs.writeFileSync(path.join(root, 'source.png'), 'not the project image');
+    const opts = { userId: USER_ID, agentId: IMAGE_STUDIO_AGENT_ID, extraRoots: [root] };
+    const tool = createImageStudioTool(opts);
+    const ctx = { workingDir: root } as any;
+    const args = { op: 'project.inspect', project_dir: 'image-project' };
+    const failed = await tool.execute({ ...args, input_path: 'source.png' }, ctx);
+    expect(failed.isError).toBe(true);
+    expect(JSON.parse(failed.content)).toMatchObject({
+      inspection: { blockers: [{ code: 'E_RASTER_SOURCE_OUTSIDE_PROJECT',
+        message: expect.stringMatching(/input_path.*workspace.*project_dir.*raster_source/) }] },
+    });
+    expect(fs.existsSync(imageStudioStatePath(opts, projectDir))).toBe(false);
+    expect(tool.inputSchema.properties).toMatchObject({
+      input_path: { description: expect.stringContaining('art/photo.png') },
+    });
+    fs.writeFileSync(manifestPath, JSON.stringify({ ...manifest, raster_source: '../source.png' }));
+    const invalidBinding = await tool.execute(args, ctx);
+    expect(invalidBinding.isError).toBe(true);
+    expect(JSON.parse(invalidBinding.content).inspection.blockers).toEqual([
+      expect.objectContaining({ code: 'E_RASTER_SOURCE_OUTSIDE_PROJECT',
+        message: expect.stringContaining('raster_source relative to the folder') }),
+    ]);
+    expect(fs.existsSync(imageStudioStatePath(opts, projectDir))).toBe(false);
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+    for (const retry of [args, { ...args, input_path: 'image-project/source.png' }]) {
+      const checked = await tool.execute(retry, ctx);
+      expect(JSON.parse(checked.content).inspection).toMatchObject({ ok: true, source_path: raster });
+    }
+  });
+
   it('rejects a manifest passed as the raster and accepts an explicit corrected inspection', async ({ onTestFinished }) => {
     const manifestPath = path.join(projectDir, 'image-manifest.json');
     const rasterPath = path.join(projectDir, 'source.png');
@@ -1734,10 +1773,16 @@ describe('image_studio fixed-page document journeys', () => {
     const legacy = imageStudioStatePath({ userId: USER_ID }, projectDir);
     let result = await tool.execute({ op: 'project.inspect', project_dir: projectDir, page_id: 'cover' }, { workingDir: root } as any);
     expect(result.isError).toBe(true); expect(result.content).toContain('E_IMAGE_DOCUMENT_PAGE_UNEXPECTED');
+    // A model that fills every optional field sends a blank selector; it selects nothing.
+    for (const op of ['project.inspect', 'generation.quote']) for (const page_id of ['', '  ', null]) {
+      result = await tool.execute({ op, project_dir: projectDir, page_id }, { workingDir: root } as any);
+      expect(result.content).not.toContain('E_IMAGE_DOCUMENT_PAGE');
+    }
     book();
     for (const page_id of ['missing', '../cover', '', 1]) {
       result = await tool.execute({ op: 'project.snapshot', project_dir: projectDir, page_id, output_path: path.join(root, 'bad.png') }, { workingDir: root } as any);
       expect(result.isError).toBe(true);
+      if (page_id === '') expect(result.content).toContain('E_IMAGE_DOCUMENT_PAGE_REQUIRED');
     }
     expect(imageStudioStatePath({ userId: USER_ID }, projectDir)).toBe(legacy);
     expect(fs.existsSync(path.join(root, 'bad.png'))).toBe(false);

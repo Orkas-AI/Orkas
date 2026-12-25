@@ -7,6 +7,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { safeLocalCliAuthUrl } from '../../src/main/util/window-security';
 
 type InteractiveCliFunctions = {
+  restoreInteractiveCliPanels: () => Promise<void>;
+  _iclRemoveSession: (id: string) => void;
   _iclConnectorPrompt: (session: Record<string, unknown>) => { label: string; choices: string[]; selected: number } | null;
   _iclEsc: (value: unknown) => string;
   _iclAutoOpenLocalConnectorAuthUrls: (session: Record<string, unknown>) => void;
@@ -87,6 +89,8 @@ function loadInteractiveCli(input: {
   return {
     cli: context as typeof context & InteractiveCliFunctions,
     sessionCount: () => vm.runInContext('_interactiveCliSessions.size', context) as number,
+    session: (id: string) => vm.runInContext(`_interactiveCliSessions.get(${JSON.stringify(id)})`, context) as any,
+    setUser: (id: string) => { sandbox.currentUserId = id; },
     invoke,
     toast,
     push: (payload: Record<string, unknown>) => {
@@ -97,6 +101,79 @@ function loadInteractiveCli(input: {
 }
 
 describe('interactive CLI renderer', () => {
+  const restoredPanel = { session_id: 'restore-a', user_id: 'account-a', conversation_id: 'conversation-a',
+    presentation: 'agent_terminal', status: 'running', output: 'Enter password: ',
+    prompt_kind: 'secret', sensitive_hint: true, urls: [] };
+
+  it('restores pending task panels from host state without opening links or sending input', async () => {
+    const invoke = vi.fn(async () => ({ sessions: [restoredPanel,
+      { ...restoredPanel, session_id: 'foreign', user_id: 'account-b' },
+      { ...restoredPanel, session_id: 'connector', presentation: 'browser_auth' },
+      { ...restoredPanel, session_id: 'taskless', conversation_id: '' },
+      { ...restoredPanel, session_id: 'finished', status: 'exited' },
+    ] }));
+    const { cli, session, sessionCount } = loadInteractiveCli({ invoke, view: 'new-chat' });
+    expect(cli.restoreInteractiveCliPanels).toEqual(expect.any(Function));
+    await cli.restoreInteractiveCliPanels();
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('interactiveCli.list', { restore_panels: true });
+    expect(sessionCount()).toBe(1);
+    expect(session('restore-a')).toMatchObject({ userId: 'account-a', conversationId: 'conversation-a',
+      output: 'Enter password: ', sensitive_hint: true, revealRequested: true });
+  });
+
+  it('single-flights restoration and keeps newer pushed state instead of the delayed snapshot', async () => {
+    const gate = deferred<any>();
+    const invoke = vi.fn(() => gate.promise);
+    const { cli, push, session } = loadInteractiveCli({ invoke, view: 'new-chat' });
+    expect(cli.restoreInteractiveCliPanels).toEqual(expect.any(Function));
+    const first = cli.restoreInteractiveCliPanels();
+    const second = cli.restoreInteractiveCliPanels();
+    push({ ...restoredPanel, type: 'output', text: 'Fresh output.' });
+    gate.resolve({ sessions: [restoredPanel] });
+    await Promise.all([first, second]);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(session('restore-a').output).toBe('Fresh output.');
+  });
+
+  it.each(['dismissed', 'closed'])('does not resurrect a %s panel from a delayed restore', async disposition => {
+    const gate = deferred<any>();
+    const { cli, push, sessionCount } = loadInteractiveCli({ invoke: vi.fn(() => gate.promise), view: 'new-chat' });
+    expect(cli.restoreInteractiveCliPanels).toEqual(expect.any(Function));
+    push({ ...restoredPanel, type: 'started' });
+    const pending = cli.restoreInteractiveCliPanels();
+    if (disposition === 'closed') push({ ...restoredPanel, type: 'closed', status: 'closed' });
+    cli._iclRemoveSession('restore-a');
+    gate.resolve({ sessions: [restoredPanel] });
+    await pending;
+    expect(sessionCount()).toBe(0);
+  });
+
+  it('discards a previous account snapshot and does not request panels while logged out', async () => {
+    const gate = deferred<any>();
+    const invoke = vi.fn(() => gate.promise);
+    const { cli, setUser, sessionCount } = loadInteractiveCli({ invoke, view: 'new-chat' });
+    expect(cli.restoreInteractiveCliPanels).toEqual(expect.any(Function));
+    const pending = cli.restoreInteractiveCliPanels();
+    setUser('account-b');
+    gate.resolve({ sessions: [restoredPanel] });
+    await pending;
+    expect(sessionCount()).toBe(0);
+    setUser('');
+    await cli.restoreInteractiveCliPanels();
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves live state on a failed restore and permits a later explicit restore', async () => {
+    const invoke = vi.fn().mockRejectedValueOnce(new Error('fixture IPC unavailable'))
+      .mockResolvedValueOnce({ sessions: [restoredPanel] });
+    const { cli, sessionCount } = loadInteractiveCli({ invoke, view: 'new-chat' });
+    expect(cli.restoreInteractiveCliPanels).toEqual(expect.any(Function));
+    await cli.restoreInteractiveCliPanels();
+    expect(sessionCount()).toBe(0);
+    await cli.restoreInteractiveCliPanels();
+    expect(sessionCount()).toBe(1);
+  });
+
   it('ignores every session event owned by another account', () => {
     const { sessionCount, push } = loadInteractiveCli({ userId: 'account-a' });
 

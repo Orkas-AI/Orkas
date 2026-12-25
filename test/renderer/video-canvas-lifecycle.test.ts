@@ -4,12 +4,19 @@ import { runInNewContext } from 'node:vm';
 
 import { describe, expect, it, vi } from 'vitest';
 
-const source = readFileSync(path.resolve(__dirname, '../../src/renderer/modules/video-canvas.js'), 'utf8');
+const read = (name: string) => readFileSync(path.resolve(__dirname, '../../src/renderer/modules', name), 'utf8');
+// As the page loads them.
+const source = ['video-canvas-model.js', 'video-canvas.js'].map(read).join('\n');
 
 // Transport rejection is tested before native IPC diagnostics are involved.
 // Real-window rendering, refused reads and navigation races live in the E2Es.
 function lifecycle() {
-  const element = () => ({ hidden: true, classList: { toggle: vi.fn() }, setAttribute: vi.fn() });
+  // The rest of the panel is only drawn into here: what it shows is covered in the real window.
+  const element = (): any => ({
+    hidden: true, dataset: {}, style: { setProperty: vi.fn() }, classList: { toggle: vi.fn(), add: vi.fn(), remove: vi.fn(), contains: () => false },
+    setAttribute: vi.fn(), removeAttribute: vi.fn(), append: vi.fn(), appendChild: vi.fn(), contains: () => false, querySelector: () => null, querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ x: 0, y: 0, width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 }),
+  });
   const toggle = element();
   const dot = element();
   const panel = element();
@@ -22,13 +29,17 @@ function lifecycle() {
   runInNewContext(source, {
     window: runtime,
     document: {
-      readyState: 'loading', addEventListener() {},
-      getElementById: (id: string) => elements.get(id) ?? null,
+      readyState: 'loading', addEventListener() {}, createElement: element,
+      getElementById: (id: string) => elements.get(id) ?? elements.set(id, element()).get(id),
     },
     t: (key: string) => key,
+    getLang: () => 'en',
+    uiIconHtml: () => '',
+    escapeHtml: (text: string) => text,
+    requestAnimationFrame: () => 0,
     createLogger: () => ({ warn, error }),
   });
-  const reply = (name: string) => ({ ok: true, video_studio: true, productions: [{ dir: 'ad', name }] });
+  const reply = (name: string) => ({ ok: true, video_studio: true, productions: [{ dir: 'ad', name, videos: [], shots: [], assets: [] }] });
   return { runtime, toggle, dot, panel, warn, error, reply, invoke: runtime.orkas.invoke, canvas: runtime.VideoCanvas };
 }
 

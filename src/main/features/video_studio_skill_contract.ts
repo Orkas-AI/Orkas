@@ -11,25 +11,22 @@
  * Compatibility resolution, in order:
  * 1. `video_studio_contract` in the installed agent.json — must equal the
  *    host contract exactly.
- * 2. No declared contract: installed `version` >= the floor below is treated
- *    as compatible (those releases already speak the current protocol but
- *    predate the field).
- * 3. Missing/unreadable agent.json: compatible. Absence is not the incident
- *    class (dev harnesses and tests run without a marketplace install), and
- *    failing closed there would break every non-marketplace runtime.
+ * 2. Both hosts require the exact declaration for timeline writes.
+ *    A package version alone never selects a data protocol.
+ * 3. Standalone use without an installed package remains possible for legacy operations.
  */
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { userMarketplaceAgentDir } from '../paths';
-import { compareVersions } from '../util/app-version-compat';
 
-/** Bump when the tool's operations change incompatibly. */
-export const VIDEO_STUDIO_TOOL_CONTRACT = 3;
+import { VIDEO_STUDIO_TOOL_CONTRACT } from './video_studio_protocol';
+export { VIDEO_STUDIO_TOOL_CONTRACT };
 
-/** First agent release whose skills speak the current (contract 3) protocol. */
-export const VIDEO_STUDIO_MIN_COMPATIBLE_AGENT_VERSION = '2.0.0';
+export function videoStudioContract() {
+  return VIDEO_STUDIO_TOOL_CONTRACT;
+}
 
 export type VideoStudioContractCheck =
   | { compatible: true }
@@ -43,7 +40,11 @@ export type VideoStudioContractCheck =
 export function checkInstalledVideoStudioContract(
   uid: string,
   agentId: string,
+  requireDeclaration = false,
 ): VideoStudioContractCheck {
+  const missing: VideoStudioContractCheck = requireDeclaration
+    ? { compatible: false, direction: 'skill_outdated', installed_version: '', declared_contract: null }
+    : { compatible: true };
   let parsed: Record<string, unknown>;
   try {
     parsed = JSON.parse(fs.readFileSync(
@@ -51,24 +52,20 @@ export function checkInstalledVideoStudioContract(
       'utf8',
     )) as Record<string, unknown>;
   } catch {
-    return { compatible: true };
+    return missing;
   }
-  if (!parsed || typeof parsed !== 'object') return { compatible: true };
+  if (!parsed || typeof parsed !== 'object') return missing;
   const installedVersion = typeof parsed.version === 'string' ? parsed.version : '';
-  const declaredRaw = Number((parsed as { video_studio_contract?: unknown }).video_studio_contract);
-  const declared = Number.isFinite(declaredRaw) && declaredRaw > 0 ? declaredRaw : null;
+  const value = parsed.video_studio_contract;
+  const declared = typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
   if (declared !== null) {
-    if (declared === VIDEO_STUDIO_TOOL_CONTRACT) return { compatible: true };
+    if (declared === videoStudioContract()) return { compatible: true };
     return {
       compatible: false,
-      direction: declared > VIDEO_STUDIO_TOOL_CONTRACT ? 'host_outdated' : 'skill_outdated',
+      direction: declared > videoStudioContract() ? 'host_outdated' : 'skill_outdated',
       installed_version: installedVersion,
       declared_contract: declared,
     };
-  }
-  if (installedVersion
-    && compareVersions(installedVersion, VIDEO_STUDIO_MIN_COMPATIBLE_AGENT_VERSION) >= 0) {
-    return { compatible: true };
   }
   return {
     compatible: false,

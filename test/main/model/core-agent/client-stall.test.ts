@@ -702,6 +702,24 @@ describe('streamChatWithModel — phase-aware idle watchdog (Phase 1)', () => {
     expect(result.error).not.toBe('');
   });
 
+  it('blocking chat omits a discarded draft when later recovery also fails', async () => {
+    h.makeStream = () => (async function* () {
+      yield { type: 'text_delta', text: 'Abandoned draft.', phase: 'final_answer' };
+      yield { type: 'provider_call', outcome: 'failed', durationMs: 1, model: 'mock-model' };
+      yield { type: 'retry', attempt: 1, reason: 'fetch failed', resetDraft: true, silent: true };
+      yield { type: 'text_delta', text: 'Latest partial.', phase: 'final_answer' };
+      yield { type: 'done', result: { text: '', content: [], meta: {
+        durationMs: 25, model: 'mock-model', provider: 'mock-provider', stopReason: 'error',
+        usage: { inputTokens: 1, outputTokens: 8, totalTokens: 9 },
+        error: { kind: 'provider_error', message: 'fetch failed', code: 'PROVIDER_NETWORK' },
+      } } };
+    })();
+    const client = await import('../../../../src/main/model/core-agent/client');
+    const result = await client.chatWithModel({ userId: 'u1', message: 'hi', sessionId: 'gconv-discarded-draft' });
+    expect(result.ok).toBe(false);
+    expect(result.text).toBe('Latest partial.');
+  });
+
   it('streams a task draft immediately and preserves it when cancelled before phase resolution', async () => {
     const controller = new AbortController();
     h.makeStream = () => (async function* () {
@@ -1106,6 +1124,31 @@ describe('streamChatWithModel — phase-aware idle watchdog (Phase 1)', () => {
     expect(types[types.length - 1]).toBe('done');
   }, 8000);
 
+  it.each([
+    [undefined, 2500, 0],
+    [500, 200, 200],
+    [500, 500, 500],
+    [500, 2500, 500],
+  ] as const)('accounts for explicit wait %s only until cancellation at %i ms', async (waitMs, elapsed, expectedWait) => {
+    await import('../../../../src/main/model/core-agent/client');
+    const controller = new AbortController();
+    let started!: () => void;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    vi.useFakeTimers();
+    h.makeStream = async function* () {
+      yield { type: 'retry', silent: true, attempt: 1, reason: 'fixture', waitMs };
+      started();
+      await new Promise(() => {});
+    };
+    const pending = drain({ abortSignal: controller.signal, idleTimeout: 10 });
+    await ready;
+    await vi.advanceTimersByTimeAsync(elapsed);
+    controller.abort();
+    const { events } = await pending;
+    const data = events.find(e => e.event?.stream === 'agent_run_terminal')?.event?.data;
+    expect(data).toMatchObject({ result: 'aborted', retry_wait_ms: expectedWait, provider_ms: elapsed - expectedWait });
+  });
+
   it('reports a live phase snapshot when the user aborts before runner done metadata', async () => {
     const controller = new AbortController();
     h.makeStream = () =>
@@ -1148,6 +1191,14 @@ describe('streamChatWithModel — phase-aware idle watchdog (Phase 1)', () => {
     await drain({});
     expect(h.lastBuildRunnerParams?.maxToolLoops).toBeUndefined();
   }, 8000);
+
+  it('forwards the project shortcut observer unchanged to the native runner', async () => {
+    h.makeStream = () => (async function* () { yield { type: 'text_delta', text: 'ok' }; })();
+    const onProjectCreated = vi.fn();
+    await drain({ onProjectCreated } as any);
+    expect(h.lastBuildRunnerParams?.onProjectCreated).toBe(onProjectCreated);
+    expect(onProjectCreated).not.toHaveBeenCalled();
+  });
 
   it('forwards attachment metadata used by conditional OCR tool exposure', async () => {
     h.makeStream = () => (async function* () { yield { type: 'text_delta', text: 'ok' }; })();

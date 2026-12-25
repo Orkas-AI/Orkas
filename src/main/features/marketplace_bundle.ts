@@ -150,6 +150,30 @@ export function parseMarketplaceBundle(bundle: Buffer): AdmZip {
   return zip;
 }
 
+export type ArchiveFailure =
+  | { code: 'archive_invalid' | 'archive_unsupported' | 'archive_entry_unreadable' }
+  | { code: 'archive_too_many_entries'; actual: number; limit: number }
+  | { code: 'archive_uncompressed_too_large'; observed_bytes: number; limit_bytes: number };
+
+export class MarketplaceArchiveError extends Error {
+  constructor(message: string, readonly facts: ArchiveFailure) {
+    super(message);
+  }
+}
+
+function entryLimitError(actual: number): MarketplaceArchiveError {
+  const limit = MAX_MARKETPLACE_BUNDLE_ENTRIES;
+  return new MarketplaceArchiveError(`zip entry count ${actual} exceeds limit ${limit}`,
+    { code: 'archive_too_many_entries', actual, limit });
+}
+
+function expandedLimitError(observed: number): MarketplaceArchiveError {
+  // Inspection stops at the first excess. This is not necessarily the full size.
+  const limit = MAX_MARKETPLACE_BUNDLE_UNCOMPRESSED_BYTES;
+  return new MarketplaceArchiveError(`zip uncompressed total exceeds ${limit} bytes`,
+    { code: 'archive_uncompressed_too_large', observed_bytes: observed, limit_bytes: limit });
+}
+
 /** Read the central directory limits before AdmZip allocates one object per entry. */
 function _preflightMarketplaceBundle(bundle: Buffer): void {
   let endOffset = -1;
@@ -162,7 +186,7 @@ function _preflightMarketplaceBundle(bundle: Buffer): void {
       break;
     }
   }
-  if (endOffset < 0) throw new Error('zip end-of-central-directory record missing');
+  if (endOffset < 0) throw new MarketplaceArchiveError('zip end-of-central-directory record missing', { code: 'archive_invalid' });
 
   const diskNumber = bundle.readUInt16LE(endOffset + 4);
   const centralDisk = bundle.readUInt16LE(endOffset + 6);
@@ -174,32 +198,32 @@ function _preflightMarketplaceBundle(bundle: Buffer): void {
     diskNumber !== 0 || centralDisk !== 0 || entriesOnDisk !== totalEntries
     || totalEntries === 0xffff || centralBytes === 0xffffffff || centralOffset === 0xffffffff
   ) {
-    throw new Error('multi-disk or ZIP64 marketplace bundles are not supported');
+    throw new MarketplaceArchiveError('multi-disk or ZIP64 marketplace bundles are not supported', { code: 'archive_unsupported' });
   }
   if (totalEntries > MAX_MARKETPLACE_BUNDLE_ENTRIES) {
-    throw new Error(`zip entry count ${totalEntries} exceeds limit ${MAX_MARKETPLACE_BUNDLE_ENTRIES}`);
+    throw entryLimitError(totalEntries);
   }
   if (centralOffset + centralBytes > endOffset || centralOffset > bundle.length) {
-    throw new Error('zip central directory is out of bounds');
+    throw new MarketplaceArchiveError('zip central directory is out of bounds', { code: 'archive_invalid' });
   }
 
   let cursor = centralOffset;
   let totalUncompressed = 0;
   for (let index = 0; index < totalEntries; index += 1) {
     if (cursor + 46 > bundle.length || bundle.readUInt32LE(cursor) !== ZIP_CENTRAL_ENTRY_SIGNATURE) {
-      throw new Error('zip central directory entry is invalid');
+      throw new MarketplaceArchiveError('zip central directory entry is invalid', { code: 'archive_invalid' });
     }
     const size = bundle.readUInt32LE(cursor + 24);
-    if (size === 0xffffffff) throw new Error('ZIP64 marketplace bundle entries are not supported');
+    if (size === 0xffffffff) throw new MarketplaceArchiveError('ZIP64 marketplace bundle entries are not supported', { code: 'archive_unsupported' });
     totalUncompressed += size;
     if (totalUncompressed > MAX_MARKETPLACE_BUNDLE_UNCOMPRESSED_BYTES) {
-      throw new Error(`zip uncompressed total exceeds ${MAX_MARKETPLACE_BUNDLE_UNCOMPRESSED_BYTES} bytes`);
+      throw expandedLimitError(totalUncompressed);
     }
     const nameBytes = bundle.readUInt16LE(cursor + 28);
     const extraBytes = bundle.readUInt16LE(cursor + 30);
     const commentBytes = bundle.readUInt16LE(cursor + 32);
     cursor += 46 + nameBytes + extraBytes + commentBytes;
-    if (cursor > centralOffset + centralBytes) throw new Error('zip central directory entry is out of bounds');
+    if (cursor > centralOffset + centralBytes) throw new MarketplaceArchiveError('zip central directory entry is out of bounds', { code: 'archive_invalid' });
   }
 }
 
@@ -209,17 +233,17 @@ export function inspectMarketplaceBundle(zip: AdmZip): ValidatedZipEntry[] {
 
   const entries = zip.getEntries();
   if (entries.length > MAX_MARKETPLACE_BUNDLE_ENTRIES) {
-    throw new Error(`zip entry count ${entries.length} exceeds limit ${MAX_MARKETPLACE_BUNDLE_ENTRIES}`);
+    throw entryLimitError(entries.length);
   }
 
   let total = 0;
   const inspected = entries.map((entry) => {
     if (!entry.isDirectory) {
       const size = entry.header.size;
-      if (!Number.isSafeInteger(size) || size < 0) throw new Error('zip entry has invalid uncompressed size');
+      if (!Number.isSafeInteger(size) || size < 0) throw new MarketplaceArchiveError('zip entry has invalid uncompressed size', { code: 'archive_invalid' });
       total += size;
       if (total > MAX_MARKETPLACE_BUNDLE_UNCOMPRESSED_BYTES) {
-        throw new Error(`zip uncompressed total exceeds ${MAX_MARKETPLACE_BUNDLE_UNCOMPRESSED_BYTES} bytes`);
+        throw expandedLimitError(total);
       }
     }
     return { entry, relPath: safeRelPath(entry.entryName) };
@@ -239,7 +263,10 @@ export function extractBundleSafely(zip: AdmZip, dst: string): void {
     }
     const out = path.join(dst, relPath);
     fs.mkdirSync(path.dirname(out), { recursive: true });
-    fs.writeFileSync(out, entry.getData());
+    let data: Buffer;
+    try { data = entry.getData(); }
+    catch { throw new MarketplaceArchiveError('zip entry could not be decoded', { code: 'archive_entry_unreadable' }); }
+    fs.writeFileSync(out, data);
   }
   if (skipped) log.warn('skipped unsafe marketplace bundle entries', { count: skipped });
 }

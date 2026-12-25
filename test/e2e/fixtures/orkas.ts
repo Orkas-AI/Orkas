@@ -20,7 +20,7 @@ import AdmZip from 'adm-zip';
 import { estimateTextTokens } from '../../../src/core-agent/src/agent/session';
 import { closeElectronFixture, requestElectronQuit } from './electron-cleanup';
 import { ownFixtureServer } from './server-cleanup';
-import { expectedBrowserDenialIndices, expectedResourceDenialIndex, invokeFailureReceipt, navigationFailureReceipt, analyzeWebAppLogs,
+import { expectedBrowserDenialIndices, expectedResourceDenialIndex, invokeFailureReceipt, navigationFailureReceipt, contextOverflowReceipt, analyzeWebAppLogs,
   type BrowserDenialObservation, type RecoveredRendererRange } from './web-app-log-analysis';
 import {
   _electron as electron,
@@ -94,7 +94,7 @@ export type CliStubState = {
   hermesInitializations?: number;
 };
 
-type ModelStubMode = 'success' | 'refusal' | 'http-error' | 'auth-error' | 'model-not-open' | 'slow' | 'very-slow' | 'controlled-slow' | 'truncated';
+type ModelStubMode = 'success' | 'refusal' | 'http-error' | 'auth-error' | 'primary-context-small' | 'model-not-open' | 'custom-model-missing' | 'slow' | 'very-slow' | 'controlled-slow' | 'truncated';
 export type ScriptedModelReply = {
   calls?: Array<{ callId: string; name: string; args: Record<string, unknown> }>;
   text?: string;
@@ -1512,6 +1512,7 @@ export class OrkasTestApp {
     await this.page.evaluate((input) => {
       const NativeWebSocket = window.WebSocket;
       (window as any).__e2eVoiceSocketUrls = [];
+      (window as any).__e2eVoiceTrackStops = 0;
       class FixtureWebSocket extends NativeWebSocket {
         constructor(url: string | URL, protocols?: string | string[]) {
           const intended = new URL(String(url));
@@ -1912,6 +1913,11 @@ export class OrkasTestApp {
     this.modelToolScenario.synthesisUnavailable = false;
   }
 
+  getModelApiBaseUrl(): string {
+    if (!this.modelStub) throw new Error('The local model stub is not enabled for this fixture');
+    return `${this.apiBaseUrl}/v1`;
+  }
+
   async selectLocalResponsesModel(): Promise<void> {
     if (!this.modelStub) throw new Error('The local model stub is not enabled for this fixture');
     const entry = await this.invoke<{ ok: boolean; entryId: string }>('auth.addCustomModelEntry', {
@@ -2087,6 +2093,13 @@ export class OrkasTestApp {
   async acknowledgeInvokeFailures(channel: string, count: number, after = 0): Promise<void> {
     await this.acknowledgeMainFailures(line => invokeFailureReceipt(line, channel), count, after,
       { reason: 'expected-ipc-failure', channel });
+  }
+
+  /** Use after verifying the injected service rejection, terminal task,
+   * scoped recovery guidance and unchanged request count. */
+  async acknowledgeContextOverflow(after: number): Promise<void> {
+    await this.acknowledgeMainFailures(contextOverflowReceipt, 1, after,
+      { reason: 'expected-context-overflow' });
   }
 
   async acknowledgeNavigationFailure(url: string, netError: string, after: number): Promise<void> {
@@ -2613,6 +2626,34 @@ export class OrkasTestApp {
         const shouldFailCommanderSynthesis = scenario?.kind === 'commander-segments'
           && requestNumber >= 3
           && scenario.synthesisUnavailable;
+        if (mode === 'primary-context-small') {
+          response.writeHead(400, { 'Content-Type': 'application/json' });
+          response.end(JSON.stringify({ error: {
+            type: 'exceed_context_size_error', code: 400,
+            n_ctx: 8192, n_prompt_tokens: 19502,
+            message: 'Fixture input exceeds the service context.',
+          } }));
+          return;
+        }
+        if (mode === 'custom-model-missing' && requestBody.model === 'missing-local-chat') {
+          response.writeHead(404, { 'Content-Type': 'application/json' });
+          response.end(JSON.stringify({ error: { type: 'invalid_request_error', code: 'model_not_found',
+            message: 'The requested model does not exist.' } }));
+          return;
+        }
+        if (mode === 'model-not-open') {
+          response.writeHead(404, { 'Content-Type': 'application/json' });
+          response.end(JSON.stringify({
+            error: {
+              type: 'invalid_request_error',
+              code: 'ModelNotOpen',
+              message:
+                'Your account e2e-private-account has not activated the requested model. '
+                + 'Request id: req_e2e_private_model_access',
+            },
+          }));
+          return;
+        }
         if (mode === 'auth-error') {
           response.writeHead(401, { 'Content-Type': 'application/json' });
           response.end(JSON.stringify({
@@ -3678,8 +3719,13 @@ export class OrkasTestApp {
         // Keep the HTTP upgrade pending until the client cancels. This makes
         // the negotiation-cancellation contract deterministic under load;
         // a fixed delay can expire before Playwright gets its second click in.
+        const russian = requestUrl.searchParams.get('ui_lang') === 'ru';
         if (this.voiceStubMode !== 'blocked-open') {
           openSocket();
+          if (russian) {
+            const first = Buffer.from(JSON.stringify({ result: { text: 'Привет!' } }));
+            socket.write(Buffer.concat([Buffer.from([0x81, first.length]), first]));
+          }
         }
 
         let buffered = Buffer.alloc(0);
@@ -3725,7 +3771,7 @@ export class OrkasTestApp {
               is_last_package: true,
               payload_msg: {
                 result: {
-                  text: 'E2E dictated launch note',
+                  text: russian ? 'Привет! Как дела?' : 'E2E dictated launch note',
                   last: true,
                 },
               },
@@ -3810,6 +3856,7 @@ export async function openSidebarEntry(page: Page, selector: string): Promise<vo
 
 type OrkasFixtures = {
   projectRecapTabEnabled: boolean;
+  configuredModel: boolean;
   traceDomSnapshots: boolean;
   orkas: OrkasTestApp;
   appPage: Page;
@@ -3823,10 +3870,11 @@ type OrkasFixtures = {
 };
 
 export const test = base.extend<OrkasFixtures>({
+  configuredModel: [true, { option: true }],
   traceDomSnapshots: [true, { option: true }],
   projectRecapTabEnabled: [false, { option: true }],
-  orkas: async ({ projectRecapTabEnabled, traceDomSnapshots }, use, testInfo) => {
-    const app = new OrkasTestApp(testInfo, { projectRecapTabEnabled, traceDomSnapshots });
+  orkas: async ({ projectRecapTabEnabled, configuredModel, traceDomSnapshots }, use, testInfo) => {
+    const app = new OrkasTestApp(testInfo, { projectRecapTabEnabled, configuredModel, traceDomSnapshots });
     try {
       await app.launch();
       await use(app);

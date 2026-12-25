@@ -31,7 +31,7 @@ import {
 } from '../../paths';
 import { conversationMessageReadFile, listProjectIds } from '../../util/project-layout';
 import { appConversationOwner } from '../../paths';
-import { getActiveUserId } from '../users';
+import { getActiveUserId, hasActiveUser } from '../users';
 import { createLogger } from '../../logger';
 import { closeChatSnippetReader } from './chat-snippets';
 import { logErrorSummary, logPathRef } from '../../util/log-redact';
@@ -139,6 +139,7 @@ function _queueChatWrite(uid: string, work: () => Promise<void>): Promise<void> 
       return;
     }
     await work();
+    scheduleChatMaintenance(uid);
   }).catch(async err => {
     _currentChatIndexes.delete(uid);
     _invalidatedChats.add(uid);
@@ -182,6 +183,53 @@ export function cancelChatIndexRepair(uid: string): void {
 }
 
 export function hasPendingChatRepair(uid: string): boolean { return _chatRepairTasks.has(uid); }
+
+const maintenance = new Map<string, ScheduledBootBackgroundTask>();
+let activeSearches = 0;
+let searchQuietUntil = 0;
+
+export function beginChatSearch(): () => void {
+  activeSearches++;
+  return () => {
+    activeSearches--;
+    searchQuietUntil = Date.now() + 2_000;
+  };
+}
+
+/** Do not occupy the shared disk slot waiting for idle. Recheck admission
+ * between commands so live writes wait behind at most one small transaction. */
+export function scheduleChatMaintenance(uid: string, delay = 15_000, failures = 0): void {
+  if (_closing || maintenance.has(uid)) return;
+  let retry = 0;
+  const task = scheduleBootBackground('search:chat-maintenance', async signal => {
+    const started = performance.now();
+    try {
+      for (let batch = 0; batch < 12; batch++) {
+        if (_closing || signal.aborted || !hasActiveUser() || getActiveUserId() !== uid) return;
+        if (activeSearches || Date.now() < searchQuietUntil || !isBootAdmissionIdle(5_000)
+            || _chatReconcileRuns.has(uid) || _chatRepairTasks.has(uid) || _pendingChatWrites.get(uid)) {
+          retry = 5_000;
+          return;
+        }
+        if (!batch && !chatStore.hasChatMaintenance(uid)) return;
+        if (!await _chatWorker(uid).maintain()) return;
+        failures = 0;
+        if (performance.now() - started >= 40) break;
+      }
+      retry = 250;
+    } catch {
+      // Maintenance never revokes coverage or starts a history rebuild.
+      if (failures++ < 2) retry = 60_000;
+      log.warn('chat index maintenance deferred', { failures });
+    }
+  }, delay, { resourceClass: 'disk' });
+  maintenance.set(uid, task);
+  void task.promise.then(() => {
+    if (maintenance.get(uid) !== task) return;
+    maintenance.delete(uid);
+    if (retry) scheduleChatMaintenance(uid, retry, failures);
+  });
+}
 
 /** One idle disk job per account. A partial pass releases its slot before
  * scheduling the next slice; failures back off instead of spinning. */
@@ -287,6 +335,8 @@ export async function flushOne(idxPath: string): Promise<void> {
 
 export async function flushAll(): Promise<void> {
   _closing = true;
+  for (const task of maintenance.values()) task.cancel();
+  maintenance.clear();
   await closeChatSnippetReader();
   for (const uid of _chatRepairTasks.keys()) cancelChatIndexRepair(uid);
   await Promise.allSettled([..._chatReconcileRuns.values()]);
@@ -839,6 +889,7 @@ async function _reconcileChatsPass(
       _chatWriterRetryAfter.delete(userId);
       _migratingChats.delete(userId);
       _currentChatIndexes.add(userId);
+      scheduleChatMaintenance(userId);
       cancelChatIndexRepair(userId);
       _chatReconcileRuns.delete(userId);
       await cleanupLegacyChatIndex(userId);

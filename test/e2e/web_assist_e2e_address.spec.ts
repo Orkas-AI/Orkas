@@ -454,7 +454,13 @@ test('empty task browsers keep one blank new tab and preserve existing pages acr
     await expect(tabs).toHaveCount(1);
     await expect(tabs.locator('.web-assist-tab-title')).toHaveText('New tab');
     expect((await taskTabs(cid))[0].tab_id).not.toBe(firstId);
-    expect(await orkas.electronApp!.evaluate(({ webContents }, id) => webContents.fromId(id) === undefined, nativeId)).toBe(true);
+    const remainsMounted = await orkas.electronApp!.evaluate(({ BrowserWindow, WebContentsView }, id) =>
+      BrowserWindow.getAllWindows()[0].contentView.children.some(view =>
+        view instanceof WebContentsView && view.webContents.id === id), nativeId);
+    expect(remainsMounted).toBe(false);
+    // A safe native view can be retired after it leaves the compositor.
+    await expect.poll(() => orkas.electronApp!.evaluate(({ webContents }, id) =>
+      webContents.fromId(id) === undefined, nativeId)).toBe(true);
     expect(await taskTabs(otherCid)).toHaveLength(1);
   } finally {
     await orkas.invoke('webAssist.close', {});

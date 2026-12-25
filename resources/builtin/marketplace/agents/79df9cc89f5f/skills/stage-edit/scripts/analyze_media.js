@@ -15,7 +15,7 @@ function help() {
     ok: true,
     script: 'analyze_media',
     ops: [...OPS],
-    usage: 'stage-edit analyze_media -- --op <silence|scenes|quality> --input <media>; --op phrases --input <media> --transcript <speech.transcribe JSON> [--output phrases.txt] [--break 0.5] [--noise-db -40]; --op activity --input <media> --regions <JSON list of {id, box: [left, top, right, bottom]}> (fractions of the frame) [--window 0.5 (positive seconds; at most 100000 summary windows per clip)] [--lead-ratio 1.5] [--min-turn 1]; --op beats --input <music, or a cut video to check> [--fps 30]. Use video_studio op "speech.transcribe" for transcription.',
+    usage: 'stage-edit analyze_media -- --op <silence|scenes|quality> --input <media>; --op phrases --input <media> --transcript <speech.transcribe JSON> [--output phrases.txt] [--break 0.5] [--noise-db -40]; --op activity --input <media> --regions <JSON list of {id, box: [left, top, right, bottom]}> (fractions of the frame) [--window 0.5 (positive seconds; at most 100000 summary windows per clip)] [--lead-ratio 1.5] [--min-turn 1]; --op beats --input <music, or a cut video to check> [--fps 30]; --op beats --boundaries <JSON array of selected seconds including in and out> --fps <output rate> computes frame counts without media. Use video_studio op "speech.transcribe" for transcription.',
   };
 }
 
@@ -58,6 +58,8 @@ function parseArgs(args) {
     else if (a.startsWith('--regions=')) out.regions = parseJsonOrFile(a.slice('--regions='.length), '--regions');
     else if (a === '--window') { out.windowSec = parseNumber(nextValue(args, i, a), a); i += 1; }
     else if (a === '--lead-ratio') { out.leadRatio = parseNumber(nextValue(args, i, a), a); i += 1; }
+    else if (a === '--boundaries') { out.boundaries = nextValue(args, i, a); i += 1; }
+    else if (a.startsWith('--boundaries=')) out.boundaries = a.slice('--boundaries='.length);
     else if (a === '--fps') { out.fps = parseNumber(nextValue(args, i, a), a); i += 1; }
     else if (a.startsWith('--fps=')) out.fps = parseNumber(a.slice('--fps='.length), '--fps');
     else if (a === '--min-turn') { out.minTurnSec = parseNumber(nextValue(args, i, a), a); i += 1; }
@@ -78,6 +80,31 @@ function parseArgs(args) {
     else fail('E_ARGS', `unexpected argument: ${a}`);
   }
   return out;
+}
+
+// Quantize the selected positions once, relative to the music in point.
+function beatSpans({ op, boundaries, fps, inputPath }) {
+  if (op !== 'beats' || inputPath || !(fps > 0)) {
+    fail('E_ARGS', '--boundaries needs --op beats and a positive --fps without --input.');
+  }
+  let times;
+  try { times = JSON.parse(boundaries); }
+  catch { fail('E_ARGS', '--boundaries must be a JSON array of seconds.'); }
+  if (!Array.isArray(times) || times.length < 2 || times.length > 602) {
+    fail('E_ARGS', 'Include the music in and out points and up to 600 cuts in --boundaries.');
+  }
+  const frames = [];
+  let previous = 0;
+  for (const [i, time] of times.entries()) {
+    if (!Number.isFinite(time) || time < 0) fail('E_ARGS', '--boundaries requires nonnegative seconds.');
+    const end = Math.round((time - times[0]) * fps);
+    if (!Number.isSafeInteger(end) || (i && end <= previous)) {
+      fail('E_ARGS', 'Use increasing --boundaries with at least one output frame per shot.');
+    }
+    if (i) frames.push(end - previous);
+    previous = end;
+  }
+  return { ok: true, op, summary: { fps, frames, total_frames: previous } };
 }
 
 function resolveInput(raw) {
@@ -117,6 +144,7 @@ module.exports = async function analyzeMediaScript({ args }) {
   const opts = parseArgs(args || []);
   if (opts.help) return help();
   if (!OPS.has(opts.op)) fail('E_ARGS', `op must be one of: ${[...OPS].join(', ')}`);
+  if (opts.boundaries !== undefined) return beatSpans(opts);
   if (!opts.inputPath) fail('E_ARGS', '--input is required');
 
   const { analyzeMedia, PHRASES_INLINE_MAX_LINES } = require('./lib/video_analyze_core.cjs');

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { ToolReadContinuation } from "../tools/base.js";
+import type { ToolReadContinuation, ToolResult } from "../tools/base.js";
 
 /**
  * Run-scoped spin guards for the agent loop, extracted from `runWithProvider`
@@ -30,14 +30,8 @@ import type { ToolReadContinuation } from "../tools/base.js";
 export const LOOP_WARN = 3;
 export const LOOP_HARD = 5;
 
-/** Near-duplicate loop_detection: nudge after this many CONSECUTIVE calls that
- *  are identical except for volatile id/timestamp
- *  fields. This tier catches "same call, fresh request-id/uuid each time"
- *  proposals without giving normalized matching stop authority. WARN-only by
- *  design: normalized matching is fuzzier than the exact tier, so a false
- *  positive must stay a benign one-time nudge, never a stop. An ignored nudge
- *  is bounded by the tool-round cap like any other unproductive work. */
-export const NEAR_DUP_LOOP_WARN = 6;
+/** One advisory per streak of similar calls, validation failures or identical errors. */
+export const NEAR_DUP_LOOP_WARN = 3;
 
 /** Advisory thresholds only. Successful investigation can require many rounds;
  *  the global tool-loop budget and independent repeat guards still apply. */
@@ -135,6 +129,43 @@ export function normalizedToolCallSignature(call: { name: string; input: unknown
   return `${call.name}\u0000${args}`;
 }
 
+/** Compare only complete error receipts. Never infer a cause from diagnostic
+ * text, retain raw output, or count a command's exit code alone. */
+function errorOutputKey(name: string, result?: ToolResult): string | null {
+  if (!result?.isError || result.observations?.inputRejection || result.persistedOutput
+    || result.streamedOutput || result.images?.length) return null;
+  let output = result.content;
+  if (typeof output !== "string" || output.length > 32 * 1024 || !output.trim()) return null;
+  const exec = result.observations?.execution;
+  if (exec) {
+    if (exec.status !== "failed" || exec.exitCode === null || exec.timedOut || exec.outputLimitExceeded
+      || exec.stdout.truncated || exec.stderr.truncated || exec.stdout.ref || exec.stderr.ref
+      || !(exec.stdout.bytes || exec.stderr.bytes)) return null;
+    // Only the host-rendered command header carries volatile timing. Leave raw
+    // diagnostics (including any duration-like text in them) byte-for-byte intact.
+    const prefix = `<command-result status="failed" exit_code="${exec.exitCode}" duration_ms="${exec.durationMs}" `;
+    if (output.startsWith(prefix)) output = output.slice(prefix.length);
+  }
+  const digest = createHash("sha256").update(output, "utf16le").digest("hex");
+  return JSON.stringify([name, exec?.exitCode, exec?.stdout.bytes, exec?.stderr.bytes, digest]);
+}
+
+/** Keep a pending advisory through longer batches only while its streak holds. */
+class AdviceStreak {
+  private key: string | null = null;
+  private count = 0;
+  pending: string | null = null;
+
+  observe(key: string | null): boolean {
+    if (key !== this.key) {
+      this.key = key;
+      this.count = 0;
+      this.pending = null;
+    }
+    return key !== null && ++this.count === NEAR_DUP_LOOP_WARN;
+  }
+}
+
 export type ProgressGovernorOutcome = {
   /** Fire this nudge through the request-control channel (the caller owns
    *  wording, delivery, and logging). At most one per stalled episode. */
@@ -144,16 +175,14 @@ export type ProgressGovernorOutcome = {
 };
 
 export class LoopGuards {
-  // Completed-round evidence and the separate proposal-only advisory.
+  // Completed-round evidence and the separate call-level advisory.
   private completedSignature: string | null = null;
   private completedRounds = 0;
   private feedbackDelivered = false;
   private afterFeedbackRounds = 0;
   private evidenceNudgePending = false;
-  private normSig: string | null = null;
-  private normRepeat = 0;
-  private normWarnedForStreak = false;
-  private pendingRepeatNudge: string | null = null;
+  private readonly calls = new AdviceStreak();
+  private readonly errors = new AdviceStreak();
 
   // ── Progress governor ──
   private noProgressRounds = 0;
@@ -174,37 +203,37 @@ export class LoopGuards {
   noProgressNudgeSent = false;
   discoveryStallNudgeSent = false;
 
-  /** Proposal similarity can advise, but never proves that execution stalled. */
-  observeProposedCalls(
-    calls: ReadonlyArray<{ name: string; input: unknown }>,
-    inspectRead?: (call: { name: string; input: unknown }) => ToolReadContinuation | undefined,
+  /** Compare results in call order. Executor-owned validation identities take
+   * precedence over identical text that could describe different targets. */
+  observeCallForAdvice(
+    call: { name: string; input: unknown },
+    read?: ToolReadContinuation,
+    result?: ToolResult,
   ): void {
-    for (const call of calls) {
-      const read = inspectRead?.(call);
-      if (read?.waiting) {
-        // Waiting on a live operation is not re-executing it. Its executor
-        // owns the bounded wait/deadline; the global run budget still applies.
-        this.normSig = null;
-        this.normRepeat = 0;
-        this.normWarnedForStreak = false;
-        continue;
-      }
-      const nsig = read ? JSON.stringify([normalizedToolCallSignature(call), read.version]) : normalizedToolCallSignature(call);
-      if (nsig === this.normSig) {
-        this.normRepeat += 1;
-      } else {
-        this.normSig = nsig;
-        this.normRepeat = 1;
-        this.normWarnedForStreak = false;
-      }
-      if (this.normRepeat >= NEAR_DUP_LOOP_WARN && !this.normWarnedForStreak && !this.pendingRepeatNudge) {
-        this.normWarnedForStreak = true;
-        this.pendingRepeatNudge =
-          `You have called ${call.name} ${this.normRepeat} times in a row with effectively the same arguments `
-          + `(only volatile fields such as ids or timestamps differ). This is likely not making progress. `
-          + `Change the target or your approach, or stop and report what you have so far.`;
-      }
+    if (read?.waiting) {
+      this.resetCallAdvice();
+      return;
     }
+    const rejected = result?.isError && result.observations?.inputRejection;
+    const signature = rejected
+      ? JSON.stringify([call.name, rejected.code, rejected.target])
+      : read ? JSON.stringify([normalizedToolCallSignature(call), read.version]) : normalizedToolCallSignature(call);
+    if (this.errors.observe(errorOutputKey(call.name, result))) {
+      const code = result?.observations?.execution?.exitCode;
+      this.errors.pending = `${call.name} returned identical error output ${NEAR_DUP_LOOP_WARN} times in a row`
+        + (code == null ? "." : ` (exit code ${code}).`);
+    }
+    if (!this.calls.observe(signature)) return;
+    this.calls.pending = rejected
+      ? `${call.name} returned the same validation failure ${NEAR_DUP_LOOP_WARN} times in a row. `
+        + "Correct the rejected input using the tool feedback or choose another approach. Rewording the request alone will not fix it."
+      : `You have called ${call.name} ${NEAR_DUP_LOOP_WARN} times in a row with effectively the same arguments. `
+        + "Check the results and change approach if the work is not advancing.";
+  }
+
+  resetCallAdvice(): void {
+    this.calls.observe(null);
+    this.errors.observe(null);
   }
 
   resetCompletedRepeats(): void {
@@ -258,9 +287,10 @@ export class LoopGuards {
    * the flag records a DELIVERED intervention, not an armed one.
    */
   takePendingRepeatNudge(): string | null {
-    const nudge = this.pendingRepeatNudge;
+    const nudge = this.calls.pending ?? this.errors.pending;
+    this.calls.pending = this.errors.pending = null;
+    if (this.evidenceNudgePending) return null;
     if (nudge) {
-      this.pendingRepeatNudge = null;
       this.repetitiveToolCallsDetected = true;
     }
     return nudge;

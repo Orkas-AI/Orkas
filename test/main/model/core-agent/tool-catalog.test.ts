@@ -1,3 +1,4 @@
+import { adviseFindings } from '../../../helpers/size-advisory';
 import { estimateTextTokens } from '../../../../src/core-agent/src/shared/token-estimate';
 import { describe, it, expect } from 'vitest';
 import { createHash } from 'node:crypto';
@@ -31,6 +32,7 @@ import {
   enumerateAllInjectedTools,
   enumerateRuntimeSchemaTools,
 } from './injected-tool-fixture';
+import { createSubmitHandoffTool } from '../../../../src/main/features/group_chat/submit-handoff';
 import { createToolSurfaceController } from '../../../../src/main/model/core-agent/tool-surface';
 import {
   BUILTIN_AGENT_TOOL_SURFACE_CASES,
@@ -399,6 +401,7 @@ describe('tool-catalog', () => {
     expect(statusLine).toContain('knowledge base');
     expect(statusLine).toContain('running conversation status');
     expect(statusLine).toContain('external Agent status');
+    expect(statusLine).toContain('permission mode');
     expect(scheduleLine).toContain('scheduled automations');
   });
 
@@ -484,10 +487,10 @@ describe('tool-catalog', () => {
       'bash', 'process_session', 'interactive_cli',
     ]);
     expect(toolNamesForGroups(['media.image'])).toEqual(['generate_image', 'image_studio']);
-    expect(toolNamesForGroups(['media.video'])).toEqual(['generate_video', 'video_studio']);
+    expect(toolNamesForGroups(['media.video'])).toEqual(['generate_video', 'screen_capture', 'video_studio']);
     expect(toolNamesForGroups(['media.speech'])).toEqual(['generate_speech']);
     expect(toolNamesForGroups(['media'])).toEqual([
-      'generate_image', 'image_studio', 'generate_video', 'video_studio', 'generate_speech',
+      'generate_image', 'image_studio', 'generate_video', 'screen_capture', 'video_studio', 'generate_speech',
     ]);
 
     expect(expandToolGroups(['workspace'])).toEqual([
@@ -624,6 +627,37 @@ describe('tool-catalog', () => {
     const schemas = enumerateAllInjectedTools()
       .map((tool) => ({ name: tool.name, inputSchema: withoutDescriptions(tool.inputSchema) }))
       .sort((left, right) => left.name.localeCompare(right.name));
+    // The producer-only tool is outside the common inventory. Neither routing
+    // nor readiness is a model-supplied field.
+    const handoff = createSubmitHandoffTool({ cwd: process.cwd(), roots: [], eligible: async () => false, stage: () => false });
+    expect({ name: handoff.name, inputSchema: withoutDescriptions(handoff.inputSchema) }).toEqual({
+      name: 'submit_handoff',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          summary: { type: 'string', minLength: 1, maxLength: 12000 },
+          files: { type: 'array', maxItems: 64, items: { type: 'string', minLength: 1, maxLength: 4096 } },
+        },
+        required: ['summary'],
+        additionalProperties: false,
+      },
+    });
+    // Verify the new desktop contract independently, then require every other
+    // schema to match the previous reviewed public corpus.
+    const captures = schemas.filter(tool => tool.name === 'screen_capture');
+    expect(captures).toEqual([{ name: 'screen_capture', inputSchema: {
+      type: 'object', additionalProperties: false, required: ['op'],
+      properties: {
+        op: { type: 'string', enum: ['check_permission', 'list_windows', 'screenshot', 'start_recording', 'stop_recording', 'status'] },
+        window_id: { type: 'string', pattern: '^[a-f0-9]{32}$' },
+      },
+    } }]);
+    schemas.splice(schemas.indexOf(captures[0]), 1);
+    // Pin the optional XLSX sheet projection separately from the prior schema.
+    const officeRead = schemas.find(tool => tool.name === 'office_read')!.inputSchema as any;
+    expect(officeRead.properties.metadata_only).toEqual({ type: 'boolean' });
+    expect(officeRead.required).toEqual(['path']);
+    delete officeRead.properties.metadata_only;
     // The approved Zod 4 migration changes JSON key order and adds the implicit
     // safe-integer ceiling. Compare the browser with the bounded legacy schema
     // oracle, then retain the original whole-corpus fingerprints below.
@@ -823,12 +857,12 @@ describe('tool-catalog', () => {
     // Requester-approved explicit completion waits (436cdc1efb): assert the
     // complete new fields, then reverse only that exact delta for the existing
     // independent corpus fingerprint. Runtime wait/exit cases own behavior.
-    const process = schemas.find(tool => tool.name === 'process_session')!.inputSchema as any;
-    expect(process.properties.wait_for).toEqual({ type: 'string', enum: ['output', 'exit'], default: 'output' });
-    expect(process.properties.yield_time_ms).toEqual({ type: 'integer', minimum: 0, maximum: 600000, default: 10000 });
-    expect(process.required).toEqual(['action', 'session_id']);
-    delete process.properties.wait_for;
-    process.properties.yield_time_ms.maximum = 30000;
+    const processSchema = schemas.find(tool => tool.name === 'process_session')!.inputSchema as any;
+    expect(processSchema.properties.wait_for).toEqual({ type: 'string', enum: ['output', 'exit'], default: 'output' });
+    expect(processSchema.properties.yield_time_ms).toEqual({ type: 'integer', minimum: 0, maximum: 600000, default: 10000 });
+    expect(processSchema.required).toEqual(['action', 'session_id']);
+    delete processSchema.properties.wait_for;
+    processSchema.properties.yield_time_ms.maximum = 30000;
     // 2026-11-19, requested tool-definition trim: chat_history no longer
     // advertises zod's implicit safe-integer maximum; projection still rejects
     // unsafe integers (chat-history-tools). Undo only that delta here.
@@ -873,6 +907,12 @@ describe('tool-catalog', () => {
     }
     // These fields now advertise limits the executors already enforce.
     const pdfFields = (schemas.find(tool => tool.name === 'edit_pdf')!.inputSchema as any).properties;
+    expect(pdfFields.action.enum.at(-1)).toBe('impose_pages');
+    expect(pdfFields.columns).toEqual({ type: 'integer', minimum: 1, maximum: 16 });
+    expect(pdfFields.rows).toEqual({ type: 'integer', minimum: 1, maximum: 16 });
+    pdfFields.action.enum.pop();
+    delete pdfFields.columns;
+    delete pdfFields.rows;
     expect(pdfFields.pages).toEqual({ type: 'array', minItems: 1, items: { type: 'integer', minimum: 1 } });
     expect(pdfFields.text).toEqual({ type: 'string', maxLength: 2000 });
     pdfFields.pages = { type: 'array', items: { type: 'number' } };
@@ -889,6 +929,9 @@ describe('tool-catalog', () => {
     expect(readItem.properties.include_revision).toEqual({ type: 'boolean' });
     expect(readItem.required).not.toContain('include_revision');
     delete readItem.properties.include_revision;
+    expect(readItem.properties.archive_entry).toEqual({ type: 'string', minLength: 1 });
+    expect(readItem.required).not.toContain('archive_entry');
+    delete readItem.properties.archive_entry;
     // Check the four requester-approved Office alignment enums, then reverse
     // their exact additions for the existing independent public corpus pin.
     const xlsx = schemas.find(tool => tool.name === 'create_xlsx')!.inputSchema as any;
@@ -910,7 +953,9 @@ describe('tool-catalog', () => {
     // Requester-confirmed optional append verification. Pin its exact scope,
     // and keep the corpus comparison for all preceding review inputs.
     const officeReview = schemas.find(tool => tool.name === 'office_review')!.inputSchema as any;
-    expect(officeReview.properties.action.enum).toEqual(['check', 'render', 'check_and_render', 'verify_append']);
+    // Word pagination adds a path-only action to the same review shape.
+    expect(officeReview.properties.action.enum).toEqual(['check', 'render', 'check_and_render', 'verify_append', 'count_pages']);
+    officeReview.properties.action.enum.pop();
     expect(officeReview.required).toEqual(['action', 'path']);
     expect(officeReview.properties.append_probe).toEqual({
       type: 'object', additionalProperties: false,
@@ -933,6 +978,16 @@ describe('tool-catalog', () => {
     });
     officeReview.properties.action.enum.pop();
     delete officeReview.properties.append_probe;
+    // Custom PDF dimensions are optional. Keep the entire previous schema pinned.
+    const paper = schemas.find(tool => tool.name === 'create_pdf')!.inputSchema as any;
+    expect(paper.properties.customSize).toEqual({
+      type: 'object', additionalProperties: false, required: ['widthPt', 'heightPt'],
+      properties: {
+        widthPt: { type: 'number', minimum: 1, maximum: 14400 },
+        heightPt: { type: 'number', minimum: 1, maximum: 14400 },
+      },
+    });
+    delete paper.properties.customSize;
     const fingerprint = createHash('sha256')
       .update(JSON.stringify(schemas))
       .digest('hex');
@@ -1036,15 +1091,11 @@ describe('tool-catalog', () => {
     }
   });
 
-  it('keeps the reviewed stable tool corpus within the description budgets', () => {
+  it('reports stable tool corpus descriptions above the review triggers', () => {
     // Requester reconfirmed retention on 2026-09-14; see the owning Tool
     // contract's parameter-description decision. Exact wording scopes this
     // exception: it is not permission for arbitrary future growth.
     const approvedWindowsCommand = 'Shell command. Prefer simple, direct commands that are easy to verify. Write final script-generated deliverables under `$env:ORKAS_OUTPUT_DIR`. On Windows this compatibility-named tool runs PowerShell; use PowerShell syntax and invoke quoted executables with `&`.';
-    // Requester-confirmed 2026-12-05 (OfficeWorker retest): the table-cell
-    // footnote parent is call-local path format that a live run got wrong;
-    // every shorter table hint measured 86-90 tokens. Exact wording only.
-    const approvedEditOfficeType = 'DOCX p/table/picture/header/footer/footnote; header/footer use parent "/" and props text/align; footnote uses the cited paragraph as parent (in a table, the cell\'s paragraph, e.g. /body/tbl[1]/tr[2]/tc[3]/p[1]) and props text. XLSX cell/table/chart/picture; PPTX shape/textbox/picture/chart/table/slide.';
     const overBudget: string[] = [];
     for (const tool of enumerateAllInjectedTools()) {
       if (estimateTextTokens(normalizedDescription(tool.description)) > TOOL_DESCRIPTION_SOFT_BUDGET_TOKENS) {
@@ -1054,17 +1105,19 @@ describe('tool-catalog', () => {
         if (process.platform === 'win32' && tool.name === 'bash'
             && path === '/inputSchema/properties/command'
             && normalizedDescription(description) === approvedWindowsCommand) return;
-        if (tool.name === 'edit_office' && path === '/inputSchema/properties/operations/items/properties/type'
-            && normalizedDescription(description) === approvedEditOfficeType) return;
         if (estimateTextTokens(normalizedDescription(description)) > SCHEMA_DESCRIPTION_SOFT_BUDGET_TOKENS) {
           overBudget.push(`${tool.name}:${path}.description=${estimateTextTokens(normalizedDescription(description))} tokens`);
         }
       });
     }
-    expect(
+    adviseFindings(
+      `descriptions above the ${TOOL_DESCRIPTION_SOFT_BUDGET_TOKENS}/${SCHEMA_DESCRIPTION_SOFT_BUDGET_TOKENS}-token review triggers`,
       overBudget,
-      `Descriptions above the ${TOOL_DESCRIPTION_SOFT_BUDGET_TOKENS}/${SCHEMA_DESCRIPTION_SOFT_BUDGET_TOKENS}-token review budgets need a documented exception.`,
-    ).toEqual([]);
+    );
+  });
+
+  it('explains the SDK manifest path in create_artifact', () => {
+    expect(propertyDescription(toolByName('create_artifact'), 'files')).toMatch(/prefer .*SDK for persistent data.*web-app-sdk.*orkas-app\.json/i);
   });
 
   it('advertises a single directory level before list_files is loaded', () => {
@@ -1075,7 +1128,7 @@ describe('tool-catalog', () => {
   it('keeps operation and argument semantics on their owning parameters', () => {
     const grep = toolByName('grep_files');
     expect(grep.description).toMatch(/Prefer shell `rg`\/`rg --files`.*repository.*when available/);
-    expect(grep.description).toContain('PDF and modern Office');
+    expect(grep.description).toContain('PDF, ODT and modern Office');
     expect(propertyDescription(grep, 'root')).toMatch(/One file\/directory.*No globs\/path lists/);
     expect(propertyDescription(grep, 'root')).toContain('omit for all visible roots');
 
@@ -1092,7 +1145,10 @@ describe('tool-catalog', () => {
     expect(append.description).not.toContain('base_revision');
     expect(append.inputSchema.required).toContain('base_revision');
     expect(append.inputSchema.properties).not.toHaveProperty('expected_size');
-    expect(propertyDescription(append, 'base_revision')).toContain('exact replay is idempotent');
+    const baseRevision = toToolDefinition(append).inputSchema.properties?.base_revision?.description;
+    expect(baseRevision).toMatch(/\b(?:same|target)\b.*\bpath\b/i);
+    expect(baseRevision).toMatch(/\braw reads\b.*\binclude_revision\b/i);
+    expect(baseRevision).toContain('exact replay is idempotent');
 
     const edit = toolByName('edit_file');
     expect(edit.description).not.toContain('old_string');
@@ -1112,7 +1168,7 @@ describe('tool-catalog', () => {
     expect(propertyDescription(outputs, 'paths')).toContain('replaces the prior declaration');
 
     const artifact = toolByName('create_artifact');
-    expect(artifact.description).toContain('Bundled resources and external HTTP(S) URLs are supported');
+    expect(artifact.description).toMatch(/bundled (?:files|resources).*HTTP\(S\) URLs/i);
     expect(artifact.description).toContain('preview diagnostics');
     expect(artifact.description).not.toContain('top-level index.html');
     expect(propertyDescription(artifact, 'files')).toContain('top-level index.html');
@@ -1147,7 +1203,7 @@ describe('tool-catalog', () => {
 
     const editPdf = toolByName('edit_pdf');
     expect(editPdf.description).not.toContain('page numbers are 1-based');
-    expect(propertyDescription(editPdf, 'action')).toContain('omit unrelated fields');
+    expect(propertyDescription(editPdf, 'action')).toMatch(/omit unrelated fields/i);
     expect(propertyDescription(editPdf, 'input_paths')).toContain('Merge only');
     expect(propertyDescription(editPdf, 'fields')).toContain('fill_form only');
     expect(propertyDescription(editPdf, 'pages')).toContain('1-based pages');

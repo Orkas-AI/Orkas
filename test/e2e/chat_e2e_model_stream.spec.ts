@@ -149,7 +149,7 @@ test.describe('real chat pipeline with a local model', () => {
     expect(modelOrkas.modelRequests).toHaveLength(1);
   });
 
-  test('displays Chat Completions commentary between real tools before completion and after relaunch', async ({ modelOrkas }, testInfo) => {
+  test('displays Chat Completions commentary once across task switches and relaunch', async ({ modelOrkas }, testInfo) => {
     const config = '{"limit":100}\n';
     const orders = '[{"amount":60},{"amount":70}]\n';
     const configPath = modelOrkas.createWorkspaceFile('commentary/config.json', config);
@@ -617,7 +617,23 @@ test.describe('real chat pipeline with a local model', () => {
     expect(modelOrkas.modelRequests).toHaveLength(1);
   });
 
-  test('treats a truncated partial model stream as failed and keeps retry recoverable', async ({ modelOrkas }) => {
+  test('turns model activation failures into private actionable guidance', async ({ modelOrkas }) => {
+    modelOrkas.setModelMode('model-not-open');
+    modelOrkas.expectApiFailure('POST', '/api/v1/chat/completions', 404);
+    const page = await sendNewChat(modelOrkas, 'E2E show a safe model-access failure.');
+    const retry = page.locator('#chat-history .bubble-retry-btn').last();
+    await expect(retry).toBeVisible({ timeout: 30_000 });
+
+    const failedBubble = retry.locator('xpath=ancestor::*[contains(@class, "chat-message")]');
+    await expect(failedBubble).toContainText(
+      'This account cannot use the selected model. Check account access or switch models in Settings.',
+    );
+    await expect(failedBubble).not.toContainText('ModelNotOpen');
+    await expect(failedBubble).not.toContainText('e2e-private-account');
+    await expect(failedBubble).not.toContainText('req_e2e_private_model_access');
+  });
+
+  test('treats a truncated partial model stream as failed and keeps retry recoverable', async ({ modelOrkas }, testInfo) => {
     modelOrkas.setModelMode('truncated');
     const page = await sendNewChat(modelOrkas, 'E2E reject a truncated partial response.');
     const retry = page.locator('#chat-history .bubble-retry-btn').last();
@@ -650,9 +666,15 @@ test.describe('real chat pipeline with a local model', () => {
     await relaunchedPage.waitForTimeout(500);
     expect(modelOrkas.modelRequests).toHaveLength(requestsAfterFailure);
 
-    modelOrkas.setModelMode('success');
+    modelOrkas.setModelMode('controlled-slow');
     await persistedRetry.locator('xpath=ancestor::*[contains(@class, "chat-message")]').hover();
     await persistedRetry.click();
+    await expect.poll(() => modelOrkas.modelRequests.length).toBe(requestsAfterFailure + 1);
+    await expect(persistedFailedConversation.locator('.conv-status-badge.is-streaming')).toBeVisible();
+    await expect(persistedFailedConversation.locator('.conv-item-status-label.is-failed')).toHaveCount(0);
+    await relaunchedPage.screenshot({ path: testInfo.outputPath('retry-running.png') });
+    modelOrkas.releaseControlledModelChunk();
+    modelOrkas.finishControlledModelStream();
     await expect(relaunchedPage.locator('#chat-history .chat-message.assistant .chat-bubble > :is(.markdown-body, [data-role="final"])', {
       hasText: 'Hello from the local E2E model.',
     })).toBeVisible({ timeout: 20_000 });
@@ -703,8 +725,7 @@ test.describe('real chat pipeline with a local model', () => {
     expect(input).not.toContain('Handle the unrelated birch inventory.');
   });
 
-  for (const newerTask of [false, true]) accountTest(`retries a truncated Responses stream with the original file write result (newer task: ${newerTask})`, async ({ modelOrkas }) => {
-    await modelOrkas.selectLocalResponsesModel();
+  for (const newerTask of [false, true]) accountTest(`retries a truncated Responses stream with the original file write result (newer task: ${newerTask})`, async ({ modelOrkas }, testInfo) => {
     const filePath = modelOrkas.createWorkspaceFile('stream-retry/report.txt', 'Report\n');
     const writeCallId = 'stream-retry-append';
     const receiptMarker = 'report append completed';
@@ -758,11 +779,29 @@ test.describe('real chat pipeline with a local model', () => {
       await expect(page.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
     }
     const requestsBeforeRetry = modelOrkas.modelRequests.length;
+    if (!newerTask) {
+      modelOrkas.setModelMode('controlled-slow');
+      await expect(conversation.locator('.conv-item-status-label.is-failed')).toBeVisible();
+    }
     await restoredFailure.hover();
-    await restoredFailure.locator('.bubble-retry-btn').evaluate((button, conversationId) => {
+    const failedAtClick = await restoredFailure.locator('.bubble-retry-btn').evaluate((button, conversationId) => {
       setGroupConversationBusy(conversationId, true);
       (button as HTMLButtonElement).click();
+      return document.querySelectorAll(`.conv-item[data-cid="${CSS.escape(conversationId)}"] .conv-item-status-label.is-failed`).length;
     }, cid);
+    expect(failedAtClick).toBe(0);
+    if (!newerTask) {
+      await expect.poll(() => modelOrkas.modelRequests.length).toBe(requestsBeforeRetry + 1);
+      // Keep the original request language for checkpoint reuse, then
+      // exercise a full sidebar repaint while the retry is still running.
+      await page.setViewportSize({ width: 960, height: 640 });
+      await page.evaluate(() => (window as any).setLang('zh'));
+      await expect(conversation.locator('.conv-status-badge.is-streaming')).toBeVisible();
+      await expect(conversation.locator('.conv-item-status-label.is-failed')).toHaveCount(0);
+      await page.screenshot({ path: testInfo.outputPath('retry-busy-zh.png') });
+      modelOrkas.releaseControlledModelChunk();
+      modelOrkas.finishControlledModelStream();
+    }
     await expect(page.locator('#chat-history .chat-message.assistant .chat-bubble > :is(.markdown-body, [data-role="final"])', {
       hasText: 'Hello from the local E2E model.',
     })).toHaveCount(newerTask ? 2 : 1, { timeout: 20_000 });
@@ -826,6 +865,322 @@ test.describe('real chat pipeline with a local model', () => {
     await expect(persistedReplies.nth(1)).toContainText('Hello from the local E2E model.');
     await relaunchedPage.waitForTimeout(500);
     expect(modelOrkas.modelRequests).toHaveLength(2);
+  });
+
+  accountTest('keeps a delayed picker import out of a queued edit', async ({ modelOrkas: app }) => {
+    app.setModelMode('controlled-slow');
+    const page = await sendNewChat(app, 'Prepare the notes.');
+    await expect.poll(() => app.modelRequests.length).toBe(1);
+    const input = page.locator('#chat-input');
+    const queued = 'Review the notes.';
+    const draft = 'Compare the offers.';
+    await input.fill(queued);
+    await input.press('Enter');
+    const row = page.locator('#chat-task-board-list .chat-queue-item', { hasText: queued });
+    await expect(row).toBeVisible();
+    await expectComposerText(input, '');
+    await input.fill(draft);
+    const file = app.createFixtureFile('offer-private.txt', 'Private sample.');
+    const electron = app.electronApp!;
+    // Pause just this copy after the native picker closes, before publication.
+    await electron.evaluate((_, source) => {
+      const fs = process.getBuiltinModule('node:fs')!.promises;
+      const copy = fs.copyFile;
+      fs.copyFile = async (...args: Parameters<typeof copy>) => {
+        if (args[0] === source) {
+          fs.copyFile = copy;
+          await new Promise<void>(resolve => { (globalThis as any).resumeDraftCopy = resolve; });
+        }
+        return copy(...args);
+      };
+    }, file);
+    const edit = row.locator('[data-act="task-edit"]');
+    try {
+      await app.selectFilesOnNextDialog([file]);
+      await page.locator('#chat-attach-btn').click();
+      await expect.poll(() => electron.evaluate(() => !!(globalThis as any).resumeDraftCopy)).toBe(true);
+      await edit.click();
+      await expect(page.locator('.ui-dialog-message:visible')).toContainText('uploading');
+      await expectComposerText(input, draft);
+      await page.keyboard.press('Enter');
+    } finally {
+      await electron.evaluate(() => (globalThis as any).resumeDraftCopy?.());
+    }
+    const labels = page.locator('#chat-attachments .chat-attach-label');
+    await expect(labels).toHaveText(['offer-private.txt']);
+    await edit.click();
+    await expectComposerText(input, queued);
+    await expect(labels).toHaveCount(0);
+    await input.press('Enter');
+    await expectComposerText(input, draft);
+    await expect(labels).toHaveText(['offer-private.txt']);
+    app.setModelMode('success');
+    app.releaseControlledModelChunk();
+    app.finishControlledModelStream();
+    await expect.poll(() => app.modelRequests.length).toBe(2);
+    expect(JSON.stringify(app.modelRequests[1])).not.toContain('offer-private.txt');
+  });
+
+  for (const name of ['offer-private.txt', 'review-public.txt']) {
+    accountTest('keeps identical bytes independent across draft and queue for ' + name, async ({ modelOrkas: app }) => {
+      app.setModelMode('controlled-slow');
+      const page = await sendNewChat(app, 'Prepare the research notes.');
+      await expect.poll(() => app.modelRequests.length).toBe(1);
+      const cid = await page.evaluate(() => currentCid);
+      const input = page.locator('#chat-input');
+      const queued = 'Review the investment.';
+      await input.fill(queued);
+      await input.press('Enter');
+      const row = page.locator('#chat-task-board-list .chat-queue-item', { hasText: queued });
+      await expect(row).toBeVisible();
+      await expectComposerText(input, '');
+      const draft = 'Compare the offer letters.';
+      await input.fill(draft);
+      const labels = page.locator('#chat-attachments .chat-attach-label');
+      const attach = async (file: string) => {
+        await app.selectFilesOnNextDialog([app.createFixtureFile(file, 'Identical sample notes.')]);
+        await page.locator('#chat-attach-btn').click();
+        await expect(labels).toHaveText([file]);
+        await expect(page.locator('#chat-attachments .is-uploading')).toHaveCount(0);
+      };
+      await attach('offer-private.txt');
+      await row.locator('[data-act="task-edit"]').click();
+      await expectComposerText(input, queued);
+      await attach(name);
+      await input.press('Enter');
+      await expectComposerText(input, draft);
+      await expect(labels).toHaveText(['offer-private.txt']);
+      await page.locator('#chat-attachments .chat-attach-remove').click();
+      await expect(labels).toHaveCount(0);
+      app.setModelMode('success');
+      app.releaseControlledModelChunk();
+      app.finishControlledModelStream();
+      await expect.poll(() => app.modelRequests.length).toBe(2);
+      const { history } = await app.invoke<{ history: GroupMessage[] }>('conversations.history', { cid });
+      const files = history.find(message => message.from === 'user' && message.text === queued)?.attachments;
+      expect(files).toHaveLength(1);
+      const delivered = JSON.stringify(app.modelRequests[1]);
+      expect(delivered).not.toContain('attachments-skipped');
+      expect(delivered).toContain(files![0]);
+      if (name === 'review-public.txt') {
+        expect(files).toEqual([name]);
+        expect(delivered).not.toContain('offer-private.txt');
+      }
+    });
+  }
+
+  accountTest('resumes an open queued edit after restart without sending the original', async ({ modelOrkas: app }) => {
+    test.setTimeout(90_000);
+    app.setModelMode('controlled-slow');
+    const page = await sendNewChat(app, 'Prepare the notes.');
+    await expect.poll(() => app.modelRequests.length).toBe(1);
+    const cid = await page.evaluate(() => currentCid);
+    const input = page.locator('#chat-input');
+    const original = 'Write a two page report.';
+    const revised = 'Write a one page summary.';
+    const separate = 'Prepare the next draft.';
+    await input.fill(original);
+    await input.press('Enter');
+    const row = page.locator('#chat-task-board-list .chat-queue-item', { hasText: original });
+    await expect(row).toBeVisible();
+    await expectComposerText(input, '');
+    await input.fill(separate);
+    await row.locator('[data-act="task-edit"]').click();
+    await expectComposerText(input, original);
+    await input.fill(revised);
+    await reopenCompletedConversation(page);
+    await expectComposerText(input, revised);
+    const reopened = await app.relaunch();
+    app.setModelMode('success');
+    await reopened.locator(`#conversation-list .conv-item[data-cid="${cid}"]`).click();
+    const editor = reopened.locator('#chat-input');
+    await expectComposerText(editor, revised);
+    await expect(reopened.locator('#chat-task-board-list .chat-queue-item', { hasText: original })).toContainText('Ready to resend');
+    const send = reopened.locator('#chat-send-btn');
+    await expect(send).toHaveAccessibleName('Send');
+    expect(app.modelRequests).toHaveLength(1);
+    await send.click();
+    await expectComposerText(editor, separate);
+    await expect.poll(() => app.modelRequests.length).toBe(2);
+    await expect(send).not.toHaveClass(/streaming/);
+    const { history } = await app.invoke<{ history: GroupMessage[] }>('conversations.history', { cid });
+    expect(history.filter(message => message.from === 'user').map(message => message.text)).toEqual(['Prepare the notes.', revised]);
+    await expect(reopened.locator('#chat-task-board-list .chat-queue-item')).toHaveCount(0);
+  });
+
+  for (const action of ['remove', 'cancel-edit', 'cancel-queue'] as const) {
+    accountTest('isolates queued attachments from the next draft after ' + action, async ({ modelOrkas: app }) => {
+      app.setModelMode('controlled-slow');
+      const page = await sendNewChat(app, 'Draft the research notes.');
+      await expect.poll(() => app.modelRequests.length).toBe(1);
+      const cid = await page.evaluate(() => currentCid);
+      const input = page.locator('#chat-input');
+      const labels = page.locator('#chat-attachments .chat-attach-label');
+      const attach = async (name: string) => {
+        await app.selectFilesOnNextDialog([app.createFixtureFile(name, 'Sample for ' + name)]);
+        await page.locator('#chat-attach-btn').click();
+        await expect(labels).toHaveText([name]);
+        await expect(page.locator('#chat-attachments .is-uploading')).toHaveCount(0);
+      };
+      const queued = 'Review project costs.';
+      const separate = 'Summarize the breakfast menu.';
+      if (action !== 'cancel-edit') await attach('project-costs.txt');
+      await input.fill(queued);
+      await input.press('Enter');
+      const row = page.locator('#chat-task-board-list .chat-queue-item', { hasText: queued });
+      await expect(row).toBeVisible();
+      await expect(labels).toHaveCount(0);
+      await input.fill(separate);
+      await attach('menu.txt');
+      if (action === 'cancel-queue') {
+        await row.locator('[data-act="task-cancel"]').click();
+        await expect(row).toHaveCount(0);
+      } else {
+        await row.locator('[data-act="task-edit"]').click();
+        await expect(page.locator('#chat-send-btn.queue-editing')).toBeVisible();
+        if (action === 'cancel-edit') {
+          await attach('project-costs.txt');
+          await input.press('Escape');
+        } else {
+          await expect(labels).toHaveText(['project-costs.txt']);
+          await page.locator('#chat-attachments .chat-attach-remove').click();
+          await expect(labels).toHaveCount(0);
+          await input.press('End');
+          await page.keyboard.insertText(' Revised.');
+          await input.press('Enter');
+          await expect(row).toContainText('Revised.');
+        }
+      }
+      await expectComposerText(input, separate);
+      await expect(labels).toHaveText(['menu.txt']);
+      const { items } = await app.invoke<{ items: { name: string }[] }>('conversations.attachments.list', { cid });
+      expect(items.map(item => item.name)).toEqual(['menu.txt']);
+      await reopenCompletedConversation(page);
+      await expectComposerText(input, separate);
+      await expect(labels).toHaveText(['menu.txt']);
+      await input.press('Enter');
+      app.setModelMode('success');
+      app.releaseControlledModelChunk();
+      app.finishControlledModelStream();
+      await expect.poll(() => app.modelRequests.length).toBe(action === 'cancel-queue' ? 2 : 3);
+      const { history } = await app.invoke<{ history: GroupMessage[] }>('conversations.history', { cid });
+      expect(history.find(message => message.from === 'user' && message.text === separate)?.attachments).toEqual(['menu.txt']);
+    });
+  }
+
+  accountTest('keeps only the stopped selection when reopening and resending', async ({ modelOrkas: app }) => {
+    const page = await sendNewChat(app, 'Prepare the draft.');
+    await expect(page.locator('#chat-history .chat-message.assistant').last()).toContainText('Hello from the local E2E model.');
+    await expect(page.locator('#chat-send-btn')).not.toHaveClass(/streaming/);
+    app.setModelMode('controlled-slow');
+    const cid = await page.evaluate(() => currentCid);
+    await app.selectFilesOnNextDialog([app.createFixtureFile('review-north.txt', 'Sample review notes.')]);
+    await page.locator('#chat-attach-btn').click();
+    const labels = page.locator('#chat-attachments .chat-attach-label');
+    await expect(labels).toHaveText(['review-north.txt']);
+    await expect(page.locator('#chat-attachments .is-uploading')).toHaveCount(0);
+    const input = page.locator('#chat-input');
+    const text = 'Summarize the attached file.';
+    await input.fill(text);
+    await input.press('Enter');
+    await expect.poll(() => app.modelRequests.length).toBe(2);
+    await expect(labels).toHaveCount(0);
+    await page.locator('#chat-send-btn').click();
+    await expectComposerText(input, text);
+    await expect(labels).toHaveText(['review-north.txt']);
+    await reopenCompletedConversation(page);
+    await expectComposerText(input, text);
+    await expect(labels).toHaveText(['review-north.txt']);
+    app.setModelMode('success');
+    await input.press('Enter');
+    await expect.poll(() => app.modelRequests.length).toBe(3);
+    const { history } = await app.invoke<{ history: GroupMessage[] }>('conversations.history', { cid });
+    expect(history.filter(message => message.from === 'user').at(-1)?.attachments).toEqual(['review-north.txt']);
+  });
+
+  accountTest('preserves inline resources across two queued edits and dispatch', async ({ modelOrkas: app }) => {
+    app.setModelMode('controlled-slow');
+    const page = await sendNewChat(app, 'Draft the source notes.');
+    await expect.poll(() => app.modelRequests.length).toBe(1);
+    const input = page.locator('#chat-input');
+    const first = await page.evaluate(() => {
+      const w = window as any;
+      const skill = w._chatUseTokenFor({ kind: 'skill', id: 'fixture-write', name: 'Rosewood' });
+      const connector = w._chatUseTokenFor({ kind: 'connector', id: 'fixture-book', name: 'Firwood' });
+      w.composerSetText('chat-input', 'Compare notes using ' + skill + ' then look up ' + connector + ' for the review.');
+      return w.transformWithChatUse(w.composerText('chat-input'));
+    });
+    await input.press('Enter');
+    const row = page.locator('#chat-task-board-list .chat-queue-item', { hasText: 'Compare notes' });
+    for (const suffix of [' v1', ' v2']) {
+      await row.locator('[data-act="task-edit"]').click();
+      await expect(page.locator('#chat-send-btn.queue-editing')).toBeVisible();
+      expect(await page.evaluate(() => (window as any).getChatUseSelections('conversation').length)).toBe(2);
+      await input.press('End');
+      await page.keyboard.insertText(suffix);
+      await input.press('Enter');
+      await expect(row).toContainText(suffix.trim());
+    }
+    const expected = first + ' v1 v2';
+    const cid = await page.evaluate(() => currentCid);
+    const { tasks } = await app.invoke<{ tasks: { status: string; instruction: string }[] }>('groupChat.tasks.list', { cid });
+    expect(tasks.find(task => task.status === 'queued')?.instruction).toBe(expected);
+    app.setModelMode('success');
+    app.releaseControlledModelChunk();
+    app.finishControlledModelStream();
+    await expect.poll(() => app.modelRequests.length).toBe(2);
+    const request = JSON.stringify(app.modelRequests.at(-1));
+    expect(request).toContain(expected);
+    expect(request).not.toContain('queue_parts');
+    const { history } = await app.invoke<{ history: GroupMessage[] }>('conversations.history', { cid });
+    const sent = history.filter(message => message.from === 'user').at(-1);
+    expect(sent?.text).toBe(expected);
+    expect(sent?.use_selections?.map(selection => selection.id)).toEqual(['fixture-write', 'fixture-book']);
+    expect(sent).not.toHaveProperty('queue_parts');
+  });
+
+  accountTest('restores queued chips after restart and drops removed resources on resend', async ({ modelOrkas: app }) => {
+    test.setTimeout(90_000);
+    app.setModelMode('controlled-slow');
+    const page = await sendNewChat(app, 'Draft the source notes.');
+    await expect.poll(() => app.modelRequests.length).toBe(1);
+    const cid = await page.evaluate(() => currentCid);
+    await app.selectFilesOnNextDialog([app.createFixtureFile('queued-source.txt', 'Draft notes for removal.')]);
+    await page.locator('#chat-attach-btn').click();
+    await expect(page.locator('#chat-attachments .chat-attach-label')).toHaveText(['queued-source.txt']);
+    await expect(page.locator('#chat-attachments .is-uploading')).toHaveCount(0);
+    const raw = await page.evaluate(() => {
+      const w = window as any;
+      const skill = w._chatUseTokenFor({ kind: 'skill', id: 'fixture-write', name: 'Rosewood' });
+      const connector = w._chatUseTokenFor({ kind: 'connector', id: 'fixture-book', name: 'Firwood' });
+      // The literal label is user text, even though it looks like a chip.
+      const text = 'Review Rosewood skill with ' + skill + ' and ' + connector;
+      w.composerSetText('chat-input', text);
+      return w.composerText('chat-input');
+    });
+    await page.locator('#chat-input').press('Enter');
+    const rows = '#chat-task-board-list .chat-queue-item';
+    await expect(page.locator(rows, { hasText: 'Review Rosewood' })).toBeVisible();
+    const reopened = await app.relaunch();
+    app.setModelMode('success');
+    await reopened.locator(`#conversation-list .conv-item[data-cid="${cid}"]`).click();
+    const row = reopened.locator(rows, { hasText: 'Review Rosewood' });
+    await row.getByRole('button', { name: 'Edit', exact: true }).click();
+    await expect(reopened.locator('#chat-attachments .chat-attach-label')).toHaveText(['queued-source.txt']);
+    await expect.poll(() => reopened.evaluate(() => (window as any).composerText('chat-input'))).toBe(raw);
+    await reopened.locator('#chat-attachments .chat-attach-remove').click();
+    await expect(reopened.locator('#chat-attachments .chat-attach-label')).toHaveCount(0);
+    await reopened.locator('#chat-input').fill('Review Rosewood skill as plain text.');
+    await reopened.locator('#chat-send-btn').click();
+    await expect.poll(() => app.modelRequests.length).toBe(2);
+    const { history } = await app.invoke<{ history: GroupMessage[] }>('conversations.history', { cid });
+    const sent = history.filter(message => message.from === 'user').at(-1);
+    expect(sent?.text).toBe('Review Rosewood skill as plain text.');
+    expect(sent?.use_selections ?? []).toEqual([]);
+    expect(sent?.attachments ?? []).toEqual([]);
+    expect(sent).not.toHaveProperty('queue_parts');
+    const inventory = await app.invoke<{ items: unknown[] }>('conversations.attachments.list', { cid });
+    expect(inventory.items).toEqual([]);
   });
 
   accountTest('keeps an unstarted queued message editable after a normal restart', async ({ modelOrkas: app }) => {
@@ -918,7 +1273,9 @@ test.describe('real chat pipeline with a local model', () => {
 
   for (const surface of ['composer', 'task board'] as const) {
     test(`keeps queued work after Stop from the ${surface}`, async ({ modelOrkas }, testInfo) => {
-      modelOrkas.setModelMode('slow');
+      // Keep the first response open until the selected Stop action aborts it.
+      // A fixed delay can expire while Electron is painting the queue.
+      modelOrkas.setModelMode('controlled-slow');
       const first = 'E2E work to stop.';
       const next = 'E2E queued work to keep.';
       const page = await sendNewChat(modelOrkas, first);
@@ -1678,4 +2035,34 @@ test.describe('real chat pipeline with a local model', () => {
     expect(readFileSync(firstPath, 'utf8')).toBe('keep after expiry');
     expect(modelOrkas.modelRequests).toHaveLength(4);
   });
+});
+
+accountTest('silently replaces an interrupted model draft in the same task message and persists only recovery', async ({ modelOrkas }, testInfo) => {
+  let calls = 0;
+  let release!: () => void;
+  const resumed = new Promise<void>(resolve => { release = resolve; });
+  modelOrkas.setModelRequestScript(() => {
+    calls += 1;
+    return calls === 1
+      ? { text: 'Interrupted draft from the failed call.', truncated: true }
+      : { text: 'Recovered final answer.', waitFor: resumed };
+  });
+  try {
+    const page = await sendNewChat(modelOrkas, 'Verify recovery of an interrupted reply.');
+    const assistants = page.locator('#chat-history .chat-message.assistant');
+    await expect.poll(() => calls, { timeout: 30_000 }).toBe(2);
+    await expect(assistants).toHaveCount(1);
+    await expect(assistants).not.toContainText('Interrupted draft from the failed call.');
+    await expect(assistants.locator('.msg-error')).toHaveCount(0);
+    await expect(assistants).not.toContainText(/Retrying|Retry attempt|正在重试/);
+    release();
+    await expect(assistants.locator('[data-role="final"]')).toHaveText('Recovered final answer.');
+    await expect(page.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
+    await testInfo.attach('recovered-reply', { body: await page.screenshot({ path: testInfo.outputPath('recovered-reply.png') }), contentType: 'image/png' });
+    await reopenCompletedConversation(page);
+    await expect(assistants).toHaveCount(1);
+    await expect(assistants).toContainText('Recovered final answer.');
+    await expect(assistants).not.toContainText('Interrupted draft from the failed call.');
+    expect(calls).toBe(2);
+  } finally { release(); }
 });

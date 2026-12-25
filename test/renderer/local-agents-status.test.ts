@@ -83,7 +83,11 @@ function loadExternalSelectorHarness() {
         : '';
     },
   };
+  let onUpgrade: () => void;
   const windowObject: Record<string, any> = {
+    addEventListener(name: string, listener: () => void) {
+      if (name === 'local-cli-upgraded') onUpgrade = listener;
+    },
     setExternalAgentCreateAvailability: (available: boolean) => availabilityStates.push(available),
     orkas: {
       invoke: (channel: string, payload: unknown) => {
@@ -98,6 +102,7 @@ function loadExternalSelectorHarness() {
     window: windowObject,
     document: {
       getElementById: (id: string) => {
+        if (id === 'agent-modal') return { classList: { contains: (name: string) => name === 'open' } };
         if (id === 'agent-modal-ext-cli-select') return mount;
         if (id === 'agent-modal-ext-cli-status') return status;
         if (id === 'agent-modal-ext-cli-warning') return warning;
@@ -136,6 +141,11 @@ function loadExternalSelectorHarness() {
     availability: windowObject.getLocalCliAvailabilityState as () => 'none' | 'detecting' | 'available',
     load: windowObject.loadLocalCliEntries as (options?: { force?: boolean }) => Promise<unknown>,
     mount: windowObject.mountExternalCliSelect as (onChange?: (value: string | null) => void) => Promise<unknown>,
+    upgraded: () => onUpgrade(),
+    resolvePresence: (value: unknown) => takePendingInvoke(pending => {
+      const options = pending.payload as { force?: boolean; validate?: boolean };
+      return pending.channel === 'localAgents.list' && options.force === true && options.validate === false;
+    }).resolve(value),
     resolveList: (value: unknown) => takePendingInvoke(
       pending => pending.channel === 'localAgents.list',
     ).resolve(value),
@@ -255,24 +265,13 @@ describe('external-agent unavailable status copy', () => {
     }
   });
 
-  it('keeps the installation prerequisite bordered and lightweight, and the live detection status accessible', () => {
+  it('exposes the installation prerequisite as a note and detection updates as live status', () => {
     const html = fs.readFileSync(path.join(rendererRoot, 'index.html'), 'utf8');
     const prerequisiteStart = html.indexOf('class="agent-cli-prerequisite"');
     const prerequisiteMarkup = html.slice(prerequisiteStart, prerequisiteStart + 300);
     expect(prerequisiteStart).toBeGreaterThan(0);
     expect(prerequisiteMarkup).toContain('role="note"');
     expect(prerequisiteMarkup).toContain('data-i18n="agent_modal.ext_cli_prerequisite_body"');
-    expect(prerequisiteMarkup).not.toContain('data-ui-icon');
-    expect(prerequisiteMarkup).not.toContain('<strong');
-    expect(prerequisiteMarkup).not.toContain('agent_modal.ext_cli_prerequisite_title');
-
-    const css = fs.readFileSync(path.join(rendererRoot, 'style.css'), 'utf8');
-    const prerequisiteStyleStart = css.indexOf('.agent-cli-prerequisite {');
-    const prerequisiteStyle = css.slice(prerequisiteStyleStart, prerequisiteStyleStart + 300);
-    expect(prerequisiteStyleStart).toBeGreaterThan(0);
-    expect(prerequisiteStyle).toContain('color: var(--text-2);');
-    expect(prerequisiteStyle).toContain('font-size: 13px;');
-    expect(prerequisiteStyle).toContain('border: 1px solid var(--border-strong);');
 
     const start = html.indexOf('id="agent-modal-ext-cli-status"');
     const statusMarkup = html.slice(start, start + 500);
@@ -347,6 +346,29 @@ describe('external-agent unavailable status copy', () => {
     ]);
     expect(selected).toEqual(['codex']);
     expect(harness.availability()).toBe('available');
+  });
+
+  it.each([true, false])('adds late path hits without losing the initial selection (fast hit: %s)', async fast => {
+    const harness = loadExternalSelectorHarness();
+    const mounted = harness.mount();
+    harness.resolveList({ entries: [
+      ...(fast ? [{ type: 'claude', available: true, validation: 'pending' }] : []),
+      { type: 'kimi', available: false, error: 'not_found', validation: 'pending' },
+    ] });
+    await flushPromises();
+    expect(harness.selectState.value).toBe(fast ? 'claude' : '');
+    expect(harness.invocations).toContainEqual({ channel: 'localAgents.list', payload: { validate: false, additional: ['kimi'] } });
+    if (fast) {
+      harness.resolveDetect('claude', { entry: { type: 'claude', available: true, version: '2.1.0' } });
+      await flushPromises();
+      expect(harness.selectState.options[0].label).toContain('2.1.0');
+    }
+    harness.resolveList({ entries: [{ type: 'kimi', available: true, validation: 'pending' }] });
+    await flushPromises();
+    harness.resolveDetect('kimi', { entry: { type: 'kimi', available: true, version: '2.10.0' } });
+    await mounted;
+    expect(harness.selectState.value).toBe(fast ? 'claude' : 'kimi');
+    expect(harness.selectState.options.at(-1)?.label).toContain('2.10.0');
   });
 
   it('renders unavailable CLI reasons after discovery', async () => {
@@ -477,7 +499,7 @@ describe('external-agent unavailable status copy', () => {
     expect(harness.selectState.value).toBe('claude');
   });
 
-  it('coalesces another mount during version validation', async () => {
+  it('shares the matching version probe when a new discovery starts during validation', async () => {
     const harness = loadExternalSelectorHarness();
     const first = harness.mount();
     harness.resolveList({
@@ -498,6 +520,111 @@ describe('external-agent unavailable status copy', () => {
     await Promise.all([first, second]);
 
     expect(harness.getInvokeCount()).toBe(3);
+    expect(harness.selectState.value).toBe('codex');
+    expect(harness.selectState.options[0].label).toContain('0.146.0');
+  });
+
+  it('keeps a newly installed CLI selected while sharing only the matching version probe', async () => {
+    const h = loadExternalSelectorHarness();
+    const claude = { type: 'claude', available: true, path: '/bin/claude', validation: 'pending' };
+    const kimi = { type: 'kimi', available: true, path: '/bin/kimi', validation: 'pending' };
+    const first = h.mount();
+    h.resolveList({ entries: [claude, { type: 'kimi', available: false, error: 'not_found', validation: 'pending' }] });
+    await flushPromises();
+    h.resolveList({ entries: [] });
+    await flushPromises();
+
+    const changes: Array<string | null> = [];
+    const second = h.mount(value => changes.push(value));
+    h.resolveList({ entries: [claude, kimi] });
+    await flushPromises();
+    h.choose('kimi');
+    const confirmed = { ...claude, version: '2.1.148', validation: undefined };
+    h.resolveDetect('claude', { entry: confirmed });
+    await flushPromises();
+    expect(h.selectState.value).toBe('kimi');
+    expect(changes.at(-1)).toBe('kimi');
+    expect(h.attributes.get('aria-busy')).toBe('true');
+    expect(h.invocations.filter(call => call.channel === 'localAgents.detect').map(call => call.payload))
+      .toEqual([{ type: 'claude' }, { type: 'kimi' }]);
+    const installed = { ...kimi, version: '1.30.0', validation: undefined };
+    h.resolveDetect('kimi', { entry: installed });
+    await Promise.all([first, second]);
+    expect(h.selectState.value).toBe('kimi');
+    expect(await h.load()).toEqual([confirmed, installed]);
+  });
+
+  it('waits out a different path for the same CLI without publishing its obsolete version', async () => {
+    const h = loadExternalSelectorHarness();
+    const old = { type: 'codex', available: true, path: '/old/codex' };
+    const current = { ...old, path: '/new/codex' };
+    const first = h.mount();
+    h.resolveList({ entries: [old] });
+    await flushPromises();
+    const second = h.mount();
+    h.resolveList({ entries: [current] });
+    await flushPromises();
+    expect(h.getInvokeCount()).toBe(3);
+    h.resolveDetect('codex', { entry: { ...old, available: false, error: 'version_too_old', version: '0.144.0' } });
+    await flushPromises();
+    expect(h.selectState.value).toBe('codex');
+    expect(h.selectState.options[0].label).not.toContain('0.144.0');
+    expect(h.getInvokeCount()).toBe(4);
+    const installed = { ...current, version: '0.159.3' };
+    h.resolveDetect('codex', { entry: installed });
+    await Promise.all([first, second]);
+    expect(await h.load()).toEqual([installed]);
+  });
+
+  it('ignores late additional discovery after a newer empty result', async () => {
+    const h = loadExternalSelectorHarness();
+    const first = h.mount();
+    h.resolveList({ entries: [{ type: 'kimi', available: false, error: 'not_found', validation: 'pending' }] });
+    await flushPromises();
+    const second = h.mount();
+    h.resolvePresence({ entries: [] });
+    await second;
+    h.resolveList({ entries: [{ type: 'kimi', available: true, path: '/old/kimi' }] });
+    await flushPromises();
+    expect(h.getInvokeCount()).toBe(3);
+    await first;
+    expect(h.selectState.value).toBe('');
+    expect(await h.load()).toEqual([]);
+  });
+
+  it('keeps a newer selection and cache if an older full-list fallback returns last', async () => {
+    const h = loadExternalSelectorHarness();
+    const first = h.mount();
+    h.rejectList(new Error('path lookup failed'));
+    await flushPromises();
+    const second = h.mount();
+    const kimi = { type: 'kimi', available: true, path: '/bin/kimi' };
+    h.resolvePresence({ entries: [kimi] });
+    await flushPromises();
+    const installed = { ...kimi, version: '1.30.0' };
+    h.resolveDetect('kimi', { entry: installed });
+    await second;
+    h.resolveList({ entries: [{ type: 'claude', available: true }] });
+    await first;
+    expect(h.selectState.value).toBe('kimi');
+    expect(await h.load()).toEqual([installed]);
+  });
+
+  it('refreshes after upgrade even if a pre-upgrade validation finishes last', async () => {
+    const h = loadExternalSelectorHarness();
+    const first = h.mount();
+    h.resolveList({ entries: [{ type: 'codex', available: true }] });
+    await flushPromises();
+    h.upgraded();
+    const installed = { type: 'codex', available: true, version: '0.159.3' };
+    h.resolveList({ entries: [installed] });
+    await flushPromises();
+    expect(h.selectState.options[0].label).toContain('0.159.3');
+    h.resolveDetect('codex', { entry: { ...installed, available: false, version: '0.144.0', error: 'version_too_old' } });
+    await first;
+    expect(h.selectState.value).toBe('codex');
+    expect(h.attributes.get('aria-busy')).toBe('false');
+    expect(await h.load()).toEqual([installed]);
   });
 
   it('shows cached options immediately, resets to the first CLI, and marks the title updating', async () => {

@@ -61,6 +61,25 @@ describe("repository instructions", () => {
     expect(rendered).toContain("Before modifying files in a deeper or other authorized directory");
     expect(rendered).toContain("a deeper applicable file takes precedence");
     expect(rendered).toContain(`Working directory: ${nested}`);
+    expect(rendered).toContain(`Repository root: ${root}`);
+  });
+
+  it("distinguishes a standalone directory from a Git root even when the scope path stays the same", async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "core-agent-workspace-"));
+    tempDirs.push(cwd);
+    const session = new Session();
+    const render = async () => repositoryInstructionsText(await discoverRepositoryInstructions(cwd, session));
+    const standalone = await render();
+    expect(standalone).toContain(`Working directory: ${cwd}`);
+    expect(standalone).toContain("No Git repository detected");
+    expect(standalone).toContain("no applicable AGENTS.md instructions");
+    expect(standalone).not.toMatch(/repository root/i);
+
+    const marker = path.join(cwd, ".git");
+    fs.mkdirSync(marker);
+    expect(await render()).toContain(`Repository root: ${cwd}`);
+    fs.rmdirSync(marker);
+    expect(await render()).toBe(standalone);
   });
 
   it("supports non-Git workspaces and bounds oversized instruction files", async () => {
@@ -72,6 +91,9 @@ describe("repository instructions", () => {
     expect(standalone?.files.map((file) => file.content)).toEqual([
       "standalone workspace rule",
     ]);
+    const rendered = repositoryInstructionsText(standalone);
+    expect(rendered).toContain("standalone workspace rule");
+    expect(rendered).not.toMatch(/repository root|no applicable AGENTS\.md/i);
 
     const root = tempRepository();
     fs.writeFileSync(path.join(root, "AGENTS.md"), "x".repeat(REPOSITORY_INSTRUCTION_MAX_FILE_BYTES + 100));
@@ -141,6 +163,7 @@ describe("repository instructions", () => {
     fs.writeFileSync(path.join(nested, ".git"), "gitdir: ../worktree-metadata");
     const innerRepo = await discoverRepositoryInstructions(nested, session);
     expect(innerRepo?.repositoryRoot).toBe(nested);
+    expect(repositoryInstructionsText(innerRepo)).toContain(`Repository root: ${nested}`);
     expect(innerRepo?.files.map(file => file.content)).toEqual(["inner rule"]);
     expect(await discoverRepositoryInstructions(undefined, session)).toBeUndefined();
     expect(repositoryInstructionsText(undefined)).toBe("");

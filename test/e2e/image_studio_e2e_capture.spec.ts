@@ -9,6 +9,37 @@ import { bayerDng } from '../../eval/model-eval/regression/raw-fixture';
 const modulePath = path.resolve(__dirname, '../../src/main/features/image_studio.ts');
 const scores = { intent_alignment: 90, composition: 90, craft: 90, text_legibility: 90, defect_freedom: 90, specificity: 90 };
 
+test('exports a small offline raster edit at its reviewed pixel size', async ({ sdkOrkas: orkas }) => {
+  const canvas = { width: 9, height: 13 };
+  const project = path.dirname(orkas.createWorkspaceFile('stamp/image-manifest.json', JSON.stringify({
+    schema_version: 1, route: 'edit', canvas, raster_source: 'candidate.png', generation_budget: { max_calls: 0 },
+    brief: { purpose: 'Rotate a stamp', audience: 'Owner', required_copy: [], must_include: [], must_avoid: [] },
+    art_direction: { subject_world: 'Stamp', one_job: 'Rotate', visual_tradition: 'Pixel art', composition: 'Original',
+      signature_device: 'Stamp', typography: 'None', color_light_material: 'Original colors' },
+    references: [{ id: 'stamp', path: 'original.png', role: 'edit_source', strength: 1, required: true,
+      preserve: ['color'], may_change: ['orientation'], region_ids: [] }],
+    reference_intent: { mode: 'edit', basis: 'user', instructions: ['Rotate clockwise'], minimum_score: 80 },
+  })));
+  const original = await sharp({ create: { width: 13, height: 9, channels: 4, background: '#58c044' } }).png().toBuffer();
+  const candidate = await sharp(original).rotate(90).png().toBuffer();
+  writeFileSync(path.join(project, 'original.png'), original);
+  writeFileSync(path.join(project, 'candidate.png'), candidate);
+  const output = path.join(project, 'final.png');
+  await orkas.electronApp!.evaluate(async (_, args) => {
+    const studio = (process as any).mainModule.require(args.modulePath);
+    const { stateAbsPath } = args;
+    const inspection = await studio.recordRasterEvidence({ projectDirAbs: args.project, stateAbsPath });
+    if (!inspection.ok) throw new Error(JSON.stringify(inspection.blockers));
+    await studio.submitImageStudioDesignReview({ stateAbsPath, evidenceAbsPath: inspection.evidence_path,
+      verdict: 'passed', scope: 'Check source colors', findings: [], qualityScores: { ...args.scores, reference_fidelity: 90 } });
+    await studio.exportImageStudioProject({ stateAbsPath, outputAbsPath: args.output, format: 'png' });
+  }, { modulePath, project, output, stateAbsPath: path.join(project, 'state.json'), scores });
+  const delivered = await sharp(output).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  expect(delivered.info).toMatchObject({ ...canvas, channels: 4 });
+  expect(delivered.data.equals(await sharp(candidate).ensureAlpha().raw().toBuffer())).toBe(true);
+  expect(readFileSync(path.join(project, 'original.png'))).toEqual(original);
+});
+
 test('reproduces at source size and preserves every pixel outside the approved title region', async ({ sdkOrkas: orkas }) => {
   const canvas = { width: 1200, height: 1500 };
   const title = { left: 120, top: 500, width: 940, height: 240 };
@@ -61,6 +92,91 @@ test('reproduces at source size and preserves every pixel outside the approved t
   expect(expected.equals(before.data)).toBe(false);
   expect(after.data.equals(expected)).toBe(true);
   expect(readFileSync(path.join(project, 'original.png'))).toEqual(original);
+});
+
+for (const { canvas, overlay } of [
+  { canvas: { width: 68, height: 40 }, overlay: { left: 19, top: 11, width: 10, height: 8 } },
+  { canvas: { width: 1, height: 130 }, overlay: { left: 0, top: 29, width: 1, height: 3 } },
+]) {
+  test(`exports a ${canvas.width}×${canvas.height} local composite at the exact source size`, async ({ sdkOrkas: orkas }) => {
+    const project = path.dirname(orkas.createWorkspaceFile('small-composite/image-manifest.json', JSON.stringify({
+      schema_version: 1, route: 'compose', canvas, raster_source: 'candidate.png',
+      brief: { purpose: 'Position a marker', audience: 'Image owner', required_copy: [], must_include: [], must_avoid: [] },
+      art_direction: { subject_world: 'Existing graphic', one_job: 'Add the marker', visual_tradition: 'Pixel art',
+        composition: 'Source canvas with a positioned marker', signature_device: 'Color marker', typography: 'No text',
+        color_light_material: 'Retain the supplied colors' },
+      generation_budget: { max_calls: 0 },
+    })));
+    const originalColor = [34, 83, 121, 255];
+    const markerColor = [202, 92, 48, 255];
+    const original = await sharp({ create: { ...canvas, channels: 4, background: '#225379' } }).png().toBuffer();
+    const marker = await sharp({ create: {
+      width: overlay.width, height: overlay.height, channels: 4, background: '#ca5c30',
+    } }).png().toBuffer();
+    writeFileSync(path.join(project, 'original.png'), original);
+    writeFileSync(path.join(project, 'marker.png'), marker);
+    orkas.createWorkspaceFile('small-composite/request.json', JSON.stringify({
+      op: 'process', input_path: 'original.png', output_path: 'candidate.png',
+      composite_layers: [{ path: 'marker.png', left: overlay.left, top: overlay.top }],
+    }));
+    const output = path.join(project, 'final.png');
+    const result = await orkas.electronApp!.evaluate(async (_, args) => {
+      const require = (process as any).mainModule.require.bind((process as any).mainModule);
+      const studio = require(args.modulePath);
+      const path = require('node:path');
+      await require(args.assetScript)({ args: ['--project', args.project, '--request', 'request.json'] });
+      const stateAbsPath = path.join(args.project, 'native-state.json');
+      const inspection = await studio.recordRasterEvidence({ projectDirAbs: args.project, stateAbsPath });
+      if (!inspection.ok) return { blockers: inspection.blockers };
+      await studio.submitImageStudioDesignReview({ stateAbsPath, evidenceAbsPath: inspection.evidence_path,
+        verdict: 'passed', scope: 'Controlled review of the marker at its requested position', findings: [], qualityScores: args.scores });
+      const exported = await studio.exportImageStudioProject({ stateAbsPath, outputAbsPath: args.output, format: 'png' });
+      return { width: exported.image.width, height: exported.image.height };
+    }, { modulePath, project, output, scores,
+      assetScript: path.resolve(__dirname, '../../resources/builtin/marketplace/agents/814b61b027f0/skills/image-compose/scripts/image_asset.js') });
+    expect(result).toEqual(canvas);
+    const delivered = await sharp(output).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    expect(delivered.info).toMatchObject({ ...canvas, channels: 4 });
+    const expected = Buffer.alloc(canvas.width * canvas.height * 4, Buffer.from(originalColor));
+    for (let y = overlay.top; y < overlay.top + overlay.height; y++) {
+      const offset = (y * canvas.width + overlay.left) * 4;
+      expected.fill(Buffer.from(markerColor), offset, offset + overlay.width * 4);
+    }
+    expect(delivered.data.equals(expected)).toBe(true);
+    expect(readFileSync(path.join(project, 'original.png'))).toEqual(original);
+  });
+}
+
+test('preserves the reviewed straight alpha colors in a raster PNG export', async ({ sdkOrkas: orkas }) => {
+  const canvas = { width: 137, height: 145 };
+  const project = path.dirname(orkas.createWorkspaceFile('stamp/image-manifest.json', JSON.stringify({
+    schema_version: 1, route: 'edit', canvas, raster_source: 'candidate.png', generation_budget: { max_calls: 0 },
+    brief: { purpose: 'Rotate a stamp', audience: 'Owner', required_copy: [], must_include: [], must_avoid: [] },
+    art_direction: { subject_world: 'Stamp', one_job: 'Rotate', visual_tradition: 'Pixel art', composition: 'Original',
+      signature_device: 'Stamp', typography: 'None', color_light_material: 'Original colors' },
+    references: [{ id: 'stamp', path: 'original.png', role: 'edit_source', strength: 1, required: true,
+      preserve: ['color'], may_change: ['orientation'], region_ids: [] }],
+    reference_intent: { mode: 'edit', basis: 'user', instructions: ['Rotate clockwise'], minimum_score: 80 },
+  })));
+  const original = await sharp({ create: { width: canvas.height, height: canvas.width,
+    channels: 4, background: '#58c0447f' } }).png().toBuffer();
+  const candidate = await sharp(original).rotate(90).withExif({ IFD0: { Artist: 'Fixture author' } }).png().toBuffer();
+  writeFileSync(path.join(project, 'original.png'), original);
+  writeFileSync(path.join(project, 'candidate.png'), candidate);
+  const output = path.join(project, 'final.png');
+  await orkas.electronApp!.evaluate(async (_, args) => {
+    const studio = (process as any).mainModule.require(args.modulePath);
+    const { stateAbsPath } = args;
+    const inspection = await studio.recordRasterEvidence({ projectDirAbs: args.project, stateAbsPath });
+    if (!inspection.ok) throw new Error(JSON.stringify(inspection.blockers));
+    await studio.submitImageStudioDesignReview({ stateAbsPath, evidenceAbsPath: inspection.evidence_path,
+      verdict: 'passed', scope: 'Check source colors', findings: [], qualityScores: { ...args.scores, reference_fidelity: 90 } });
+    await studio.exportImageStudioProject({ stateAbsPath, outputAbsPath: args.output, format: 'png' });
+  }, { modulePath, project, output, stateAbsPath: path.join(project, 'state.json'), scores });
+  expect((await sharp(candidate).metadata()).exif).toBeDefined();
+  expect((await sharp(output).metadata()).exif).toBeUndefined();
+  const delivered = await sharp(output).ensureAlpha().raw().toBuffer();
+  expect(delivered.equals(await sharp(candidate).ensureAlpha().raw().toBuffer())).toBe(true);
 });
 
 test('exports the verified pixels when evidence is replaced during validation and rechecks the next request', async ({ sdkOrkas: orkas }) => {

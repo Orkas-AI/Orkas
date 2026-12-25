@@ -92,7 +92,7 @@ describe('composer document preserves the authored text', () => {
 function draftComposer(inputId = 'project-chat-input', stored = new Map<string, string>()) {
   const lifecycle = new EventTarget();
   const context = vm.createContext({ currentUserId: 'first',
-    inputId, window: lifecycle,
+    inputId, window: lifecycle, currentCid: '', _quotesByCid: new Map(),
     Event: class { constructor(public type: string) {} },
     _findChatComposerTokens: () => [],
     _DRAFT_KEY: (id: string) => `draft_${id}`,
@@ -106,6 +106,12 @@ function draftComposer(inputId = 'project-chat-input', stored = new Map<string, 
   vm.runInContext(readFileSync(path.join(__dirname, '../../src/renderer/vendor/prosemirror/prosemirror.min.js'), 'utf8'), context);
   vm.runInContext(readFileSync(path.join(__dirname, '../../src/renderer/modules/composer-input.js'), 'utf8'), context);
   vm.runInContext(composerDraftSource, context);
+  const chat = readFileSync(path.join(__dirname, '../../src/renderer/modules/conversation.js'), 'utf8');
+  vm.runInContext([
+    chat.match(/^const DRAFT_CID = .*$/m)![0],
+    chat.match(/^function _getQuotes.*$/m)![0],
+    chat.match(/^function _referenceNewTaskDraftCid[^]*?^}/m)![0],
+  ].join('\n'), context);
   const api = vm.runInContext(`(() => {
     const input = { id: inputId, dataset: {}, matches: () => true, dispatchEvent() {} };
     globalThis.document = { getElementById: id => id === inputId ? input : null };
@@ -120,6 +126,11 @@ function draftComposer(inputId = 'project-chat-input', stored = new Map<string, 
     return {
       restoreHome: () => composerRestoreNewChatDraft(currentUserId),
       bind: owner => composerBindOwner(input, owner),
+      quote: (cid, msgId) => {
+        _quotesByCid.set(cid, [{ sourceCid: 'source', msgId }]);
+        _persistQuoteDraft(cid);
+      },
+      quotes: cid => _getQuotes(cid).map(q => q.msgId),
       text: () => composerText(input),
       edit: text => { api.view.state = api.view.state.apply(api.view.state.tr
         .replaceWith(0, api.view.state.doc.content.size, _composerDocument(text, input.id).content));
@@ -151,6 +162,23 @@ it('keeps typing during startup and saves it over the earlier home draft', () =>
   const reopened = draftComposer('new-chat-input', stored);
   reopened.restoreHome();
   expect(reopened.text()).toBe('Typed while starting');
+});
+
+it.each(['home', 'project'])('keeps %s reference-only drafts private to the author after restart', surface => {
+  const home = surface === 'home';
+  const cid = home ? 'main_chat' : 'projchat-A';
+  const stored = new Map<string, string>();
+  const open = () => draftComposer(home ? 'new-chat-input' : 'project-chat-input', stored);
+  const first = open();
+  if (home) first.restoreHome(); else first.bind('A');
+  first.quote(cid, 'private');
+  first.close();
+  const reopened = open();
+  for (const account of ['second', 'first', 'second']) {
+    reopened.account(account);
+    if (home) reopened.restoreHome(); else reopened.bind('A');
+    expect(reopened.quotes(cid)).toEqual(account === 'first' ? ['private'] : []);
+  }
 });
 
 describe('project composer draft isolation', () => {

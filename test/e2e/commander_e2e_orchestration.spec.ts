@@ -125,7 +125,8 @@ test.describe('Commander orchestration', () => {
       timeout: 20_000,
     });
     await expect(agentBubble.locator('[data-role="final"]')).toContainText(agentReply);
-    await expect(page.locator('#chat-recipient-name')).toHaveText('Commander');
+    // With no remaining Commander work, follow-ups go to the Agent that delivered.
+    await expect(page.locator('#chat-recipient-name')).toHaveText('ContentWriter');
     await expect(page.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
     await expect(commanderBubbles).toHaveCount(1);
     await expect.poll(() => modelOrkas.modelRequests.length).toBe(2);
@@ -143,6 +144,7 @@ test.describe('Commander orchestration', () => {
     );
     await expect(restoredAgentBubble).toHaveCount(1);
     await expect(restoredAgentBubble).toContainText(agentReply);
+    await expect(page.locator('#chat-recipient-name')).toHaveText('ContentWriter');
     const restoredCommanderBubble = page.locator(
       '#chat-history .chat-message.assistant[data-from-actor="commander"]',
     );
@@ -551,7 +553,8 @@ test.describe('Commander orchestration', () => {
     page = await modelOrkas.relaunch();
     await page.locator(`#conversation-list .conv-item[data-cid="${conversationId}"]`).click();
     await expect(draftReply()).toHaveCount(1);
-    await expect(failedReply()).toContainText(/temporarily unavailable|try again/i);
+    await expect(failedReply()).toHaveAttribute('data-failure-code', 'provider_retries_exhausted');
+    await expect(failedReply()).toContainText('HTTP 500');
     await expect(page.locator('#chat-history .chat-message.assistant[data-from-actor="commander"]', {
       hasText: narration,
     })).toHaveCount(1);

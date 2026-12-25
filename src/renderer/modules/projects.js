@@ -864,19 +864,12 @@ async function _confirmDeleteProject(pid, source = 'sidebar') {
   const activeConversationWasDeleted = !!currentCid
     && Array.isArray(conversations)
     && conversations.some((c) => c && c.conversation_id === currentCid && c.project_id === pid);
-  // Look up project-scoped auto tasks BEFORE confirm so the body can warn
-  // the user they'll be cascade-deleted too. Best-effort: a transient IPC
-  // failure falls through to the no-auto-tasks message; the backend's
-  // cascade in `projects.deleteProject` still cleans them up either way.
-  let autoCount = 0;
+  // A partial list cannot establish either a count or an empty project.
+  let autoCount = null;
   try {
     const r = await window.orkas.invoke('autoTasks.list', { projectId: pid });
-    if (r && Array.isArray(r.tasks)) autoCount = r.tasks.length;
-  } catch (_) { /* ignore — fall through with autoCount = 0 */ }
-  // Build the confirm dialog. When N > 0 we surface the destructive scope on
-  // the danger button itself so the user has to read N before clicking;
-  // when N = 0 it's just a simple confirm. Auto-task suffix appended
-  // whenever the project owns at least one task.
+    if (r && r.ok !== false && !r.partial && Array.isArray(r.tasks)) autoCount = r.tasks.length;
+  } catch (_) { /* Keep the cascade warning without a count. */ }
   let message;
   let dangerLabel;
   if (count > 0) {
@@ -886,7 +879,9 @@ async function _confirmDeleteProject(pid, source = 'sidebar') {
     message = t('project.delete_confirm_body_empty', { name });
     dangerLabel = t('project.delete_danger_label_empty');
   }
-  if (autoCount > 0) {
+  if (autoCount === null) {
+    message += ' ' + t('project.delete_confirm_auto_unknown');
+  } else if (autoCount > 0) {
     message += ' ' + t('project.delete_confirm_auto_suffix', { n: autoCount });
   }
   const ok = await uiConfirmDanger({

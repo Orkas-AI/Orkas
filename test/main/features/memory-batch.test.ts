@@ -53,6 +53,23 @@ function snapshotTree(dir: string): Record<string, string> {
 }
 
 describe('atomic memory batches', () => {
+  it.each(['user', { project: 'batch-project' }, { agent: 'batch-agent' }] as const)(
+    'rejects conflicting selectors before any batch change in %j', async scope => {
+      const f = await fixture(scope);
+      const first = 'Use the east gate.';
+      const second = 'Include the room number.';
+      for (const text of [first, second]) expect(f.mem.addEntry(f.uid, scope, text).ok).toBe(true);
+      const id = f.read().items!.find(row => row.text === first)!.id;
+      const original = snapshotTree(path.join(root, f.uid));
+      for (const edit of [{ action: 'remove' }, { action: 'replace', content: 'Wrong destination.' }]) {
+        const result = f.apply([{ action: 'add', content: 'New preference.' }, { ...edit, id, old_text: second }]);
+        expect(result).toMatchObject({ ok: false, error: expect.stringMatching(/id.*old_text/) });
+        expect(snapshotTree(path.join(root, f.uid))).toEqual(original);
+      }
+      expect(f.apply([{ action: 'remove', id }])).toMatchObject({ ok: true, entries: [second] });
+    },
+  );
+
   it.each([{ agent: 'batch-agent' }])(
     'merges and adds at a full entry/character boundary in %j with one activation', async scope => {
       const f = await fixture(scope);

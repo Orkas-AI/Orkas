@@ -15,6 +15,19 @@ function commanderEvent(overrides: Partial<TurnFinishedEvent> = {}): TurnFinishe
 }
 
 describe('group_chat plan executor terminal delivery', () => {
+  it.each(['', 'Example:\n\n<span style="color:var(--danger)">Sample warning</span>\n\nKeep the conclusion.'])(
+    'keeps the public failure separate from the reply %j', async replyText => {
+      const outcome = await onTurnFinished('u1', 'c1', commanderEvent({
+        actor: { id: 'agent', kind: 'agent' }, finalText: replyText,
+        errText: 'Service unavailable & please try again.', failureKind: 'dependency',
+      }));
+      expect(outcome).toMatchObject({ kind: 'persist', publicFailure: {
+        replyText, message: 'Service unavailable & please try again.',
+      } });
+      expect(outcome).toHaveProperty('text', `${replyText ? `${replyText}\n\n` : ''}<span style="color:var(--danger)">Service unavailable &amp; please try again.</span>`);
+    },
+  );
+
   it.each(['commander', 'agent'] as const)('preserves a %s user-input boundary without inventing a reply', async (kind) => {
     const event = commanderEvent({ actor: { id: kind, kind }, errText: null, waitingForInput: true });
     await expect(onTurnFinished('u1', 'c1', event)).resolves.toEqual({ kind: 'persist', text: '' });

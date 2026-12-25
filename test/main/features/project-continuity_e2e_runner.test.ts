@@ -110,10 +110,11 @@ describe('project continuity › real runner assembly', () => {
     const goal = commander.indexOf('## Project goal (user-set)');
     expect(rules).toBeGreaterThanOrEqual(0);
     expect(goal).toBeGreaterThan(rules);
-    expect(commander.slice(goal)).toMatch(/^## Project goal \(user-set\)\n\nGoal: 三个月内把店铺月销 做到 10 万\n/);
-    expect(commander).toContain('Success criteria: 1) 月销连续两个月不低于 10 万; 2) 退货率不高于 5%\nStatus: active\n\n'
-      + "- Plan, prioritize and report the project's work against this goal.\n"
-      + '- Mark the goal achieved with `project_setup` `set_goal` when the user has confirmed every success criterion, including by approving all results they require, or explicitly agrees to mark it achieved. With no criteria, confirmation of the whole goal is sufficient. Your own assessment alone is not enough. The goal is not part of the project rules.');
+    const goalSection = commander.slice(goal).split(/\n#{1,2} /, 1)[0];
+    expect(goalSection).toMatch(/^## Project goal \(user-set\)\n\nGoal: 三个月内把店铺月销 做到 10 万\n/);
+    expect(goalSection).toContain('Success criteria: 1) 月销连续两个月不低于 10 万; 2) 退货率不高于 5%\nStatus: active\n\n'
+      + "- Plan, prioritize and report the project's work against this goal.\n");
+    expect(goalSection).toContain('- Mark the goal achieved with `project_setup` `set_goal` when the user has confirmed every success criterion, including by approving all results they require, or explicitly agrees to mark it achieved. With no criteria, confirmation of the whole goal is sufficient. Your own assessment alone is not enough. The goal is not part of the project rules.');
     // The goal is stable configuration, never this turn's volatile tail; the
     // offer to close it rides the tail of the turn Commander delivers.
     const commanderTurn = (await build(here)).turnEphemeral;

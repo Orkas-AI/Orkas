@@ -774,6 +774,31 @@ export function buildWebAssistActionScript(input: {
       || ((!request.ref.identity || request.strictLabel) && expected.label && current.label !== expected.label)) {
     return { ok: false, code: 'stale_element', error: 'The page changed; observe it again.' };
   }
+  const fieldValidation = (includeConstraints = false) => {
+    if (!['input', 'textarea', 'select'].includes(current.tag) || sensitiveControl(element) || !element.willValidate) return {};
+    const validity = element.validity;
+    if (typeof validity?.valid !== 'boolean') return {};
+    // Reading ValidityState does not dispatch the invalid event or show a validation bubble.
+    const reasons = ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort',
+      'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'].filter(reason => validity[reason]);
+    const pageText = (value, limit) => {
+      const text = String(value ?? '').slice(0, limit + 1).replace(/\[(?=\/?(?:e\d|frame\b))/gu, '\uFF3B');
+      return text.length > limit ? text.slice(0, limit - 1) + '…' : text;
+    };
+    const constraints = {};
+    if ((includeConstraints || validity.valueMissing) && element.required) constraints.required = true;
+    for (const [attribute, reason] of [['min', 'rangeUnderflow'], ['max', 'rangeOverflow'], ['step', 'stepMismatch'],
+      ['minlength', 'tooShort'], ['maxlength', 'tooLong'], ['pattern', 'patternMismatch']]) {
+      if (!includeConstraints && !validity[reason]) continue;
+      const value = pageText(element.getAttribute(attribute), attribute === 'pattern' ? 160 : 64);
+      if (value) constraints[attribute] = value;
+    }
+    const message = validity.valid ? '' : pageText(element.validationMessage, 240);
+    return { field_validation: { valid: validity.valid,
+      ...(reasons.length ? { reasons } : {}),
+      ...(Object.keys(constraints).length ? { constraints } : {}),
+      ...(message ? { message } : {}) }, untrusted_content: true };
+  };
   const optionDisabled = option => option.disabled
     || (option.parentElement?.tagName === 'OPTGROUP' && option.parentElement.disabled);
   if (request.action === 'options') {
@@ -797,6 +822,7 @@ export function buildWebAssistActionScript(input: {
     return { ok: true, value: text, value_offset: offset, value_total: value.length,
       value_next_offset: end < value.length ? end : null, value_truncated: end < value.length,
       ...(current.tag === 'select' ? { selected_options: Array.from(element.selectedOptions || []).slice(0, 30).map(option => normalize(option.label || option.text, 160)) } : {}),
+      ...(offset === 0 ? fieldValidation(true) : {}),
       untrusted_content: true };
   }
   if (request.action === 'scroll') {
@@ -897,10 +923,11 @@ export function buildWebAssistActionScript(input: {
     element.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
     return Promise.resolve().then(() => {
       const actual = element.isContentEditable ? element.innerText : element.value;
+      const validation = element.isConnected ? fieldValidation() : {};
       if (!element.isConnected || actual !== text) {
-        return { ok: false, code: 'fill_rejected', error: 'The page did not retain the requested text; observe it again.' };
+        return { ok: false, code: 'fill_rejected', error: 'The page did not retain the requested text; observe it again.', ...validation };
       }
-      return { ok: true, outcome: 'acted', action: request.action };
+      return { ok: true, outcome: 'acted', action: request.action, ...validation };
     });
   }
   if (request.action === 'select') {
@@ -921,8 +948,9 @@ export function buildWebAssistActionScript(input: {
     element.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
     return Promise.resolve().then(() => {
       const actual = Array.from(element.options || []).filter(option => option.selected);
-      if (!element.isConnected || actual.length !== selected.length || selected.some(option => !actual.includes(option))) return { ok: false, code: 'selection_rejected', error: 'The page did not retain the requested selection.' };
-      return { ok: true, outcome: 'acted', action: request.action };
+      const validation = element.isConnected ? fieldValidation() : {};
+      if (!element.isConnected || actual.length !== selected.length || selected.some(option => !actual.includes(option))) return { ok: false, code: 'selection_rejected', error: 'The page did not retain the requested selection.', ...validation };
+      return { ok: true, outcome: 'acted', action: request.action, ...validation };
     });
   }
   if (request.action === 'check' || request.action === 'uncheck') {

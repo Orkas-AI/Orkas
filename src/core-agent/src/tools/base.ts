@@ -105,6 +105,8 @@ export type CommandExecutionObservation = {
 };
 
 export type ToolObservations = {
+  /** Host-only pre-execution validation failure. Used for advice only, never a stop. */
+  inputRejection?: { code: string; target: string };
   /** Opaque browser snapshot comparison for the reminder only. */
   browserObservation?: { target: string; fingerprint: string } | 'reset';
   /** Complete durable-state mutation receipt from its owning executor. Scope
@@ -125,6 +127,8 @@ export type ToolObservations = {
     failures: Array<{ index: number; code: string }>;
   };
   fileReads?: FileReadObservation[];
+  /** Run-local source identities for preview reuse advice only. */
+  imageReads?: { path: string; hash: string }[];
   /** Host-only admission evidence for a read receipt blocked by round capacity. */
   readResultCapacity?: { minimumTokens: number; availableTokens: number };
   /** Host-only outcome of one bounded read_files batch. Partial item failure
