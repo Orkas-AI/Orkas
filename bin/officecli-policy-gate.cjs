@@ -196,7 +196,7 @@ function verifyOfficeCliRuntimePolicy(pcRoot) {
 
   requirePattern(
     renderer,
-    /\[['"]view['"]\s*,\s*file\s*,\s*['"]html['"]\s*,\s*['"]-o['"]\s*,\s*htmlPath\s*,\s*['"]--page['"]\s*,\s*page\]/,
+    /runOfficeCli\(\s*\[['"]view['"]\s*,\s*file\s*,\s*['"]html['"]\s*,\s*['"]-o['"]\s*,\s*htmlPath\s*,\s*\.\.\.\(deps\.regionLayout\s*\|\|\s*countOnly\s*\?\s*\[\]\s*:\s*\[['"]--page['"]\s*,\s*page\]\)\]/,
     'embedded renderer must obtain HTML from OfficeCLI with the reviewed argv contract',
   );
   requirePattern(renderer, /import\(['"]electron['"]\)/, 'Office previews must use the embedded Electron runtime');
