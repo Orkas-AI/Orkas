@@ -1,0 +1,1 @@
+Read bare filenames and relative paths unchanged in the working directory without listing or searching first. For a missing relative input, search the selected workspace for only that input. For requests to enumerate or check duplicates, or without a specific path, list or search the selected workspace itself.

@@ -452,6 +452,36 @@ it.each(['missing', 'shadowed'])('compresses a large reference with bundled FFmp
     expect(referenceAssets.generatedMediaUrlForPath(localPath)).toBe('');
   });
 
+it.skipIf(process.platform === 'win32')('compresses under the OS temp dir and cleans up', async () => {
+  const fetchMock = vi.fn();
+  vi.stubGlobal('fetch', fetchMock);
+  const record = path.join(tmpDir, 'ffmpeg-outputs.txt');
+  const fakeFfmpeg = path.join(tmpDir, 'fake-ffmpeg');
+  const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+  await fs.writeFile(fakeFfmpeg, [
+    '#!/bin/sh',
+    'for last; do :; done',
+    `printf '%s\\n' "$last" >> ${quote(record)}`,
+    "printf 'small' > \"$last\"",
+    '',
+  ].join('\n'), { mode: 0o755 });
+  vi.stubEnv('FFMPEG_PATH', fakeFfmpeg);
+  const large = Buffer.alloc(8 * 1024 * 1024 + 1);
+  large.write('ftyp', 4, 'ascii');
+  const pcClip = path.join(tmpDir, 'pc.mp4');
+  await fs.writeFile(pcClip, large);
+  const refs = await import('../../../src/main/features/generation_reference_assets');
+  await expect(refs.prepareReferenceUrls({ kind: 'video', paths: [pcClip], maxItems: 1 }))
+    .rejects.toThrow('E_REFERENCE_PUBLIC_URL_REQUIRED');
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect((await fs.readFile(pcClip)).equals(large)).toBe(true);
+
+  const outputs = (await fs.readFile(record, 'utf8')).trim().split('\n');
+  expect(outputs).toHaveLength(1);
+  expect(path.dirname(path.dirname(outputs[0]))).toBe(path.join(os.tmpdir()));
+  await expect(fs.access(path.dirname(outputs[0]))).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
 it('reuses a generated URL only for the account that registered it', async () => {
     const localPath = await writeTinyMp4();
     const fetchMock = vi.fn();

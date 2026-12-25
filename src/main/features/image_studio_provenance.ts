@@ -55,7 +55,9 @@ export async function isImageStudioGeneration(input: {
       if (!receipt.resize && (before.width !== after.width || before.height !== after.height)) return false;
       const expected = await encodeImage(sourceBytes, {
         format: receipt.format,
-        encodeOptions: { quality: receipt.quality },
+        // The same quality value can describe an old palette PNG or a new default PNG.
+        // Replay the observed encoding and still require a byte-for-byte match.
+        encodeOptions: receipt.format === 'png' && !after.isPalette ? {} : { quality: receipt.quality },
         ...(receipt.resize ? { resize: { width: after.width, height: after.height, fit: 'fill' as const } } : {}),
       });
       return imageStudioBytesHash(expected.data) === digest;

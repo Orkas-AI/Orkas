@@ -7,6 +7,8 @@
  * "DELETE" in `echo`, documentation, or a search pattern is not an action.
  */
 
+import { isIPv4 } from 'node:net';
+import { tokenize } from '../../../core-agent/src/sandbox/shell-words';
 import { pythonSqliteResources, type SqliteResource } from './python-sqlite-resources';
 import { safeExternalHttpUrl } from '../../util/window-security';
 
@@ -24,16 +26,19 @@ export interface ExternalMutationFinding {
   kind: ExternalMutationKind;
   action: string;
   target?: string;
-  /** Set only for a recognized Git invocation in the current local shell. */
+  /** Only ordinary Git pushes in the current local shell can skip Trusted approval. */
   localGitPush?: true;
+  /** Internal, with `localGitPush`: the top-level Git invocation and the remote
+   * it names, so the host can read that repository's push configuration. */
+  pushSite?: { args: readonly string[]; remote?: string };
   /** Internal provenance only; the host authorizes the resource and removes it
    * before serializing the existing permission payload. */
   resource?: SqliteResource;
   /** Internal locality evidence, read only by the `all_files_auto` filter and
    * removed with `resource` before serialization. `sqlite_script`: a database
    * write in Python source whose only database module is `sqlite3`. `launch`:
-   * opens a local program or file, not a URL, protocol link or script host. */
-  local?: 'sqlite_script' | 'launch';
+   * opens a local program or file. 'web_batch' opens only literal web URLs. */
+  local?: 'sqlite_script' | 'launch' | 'web_batch';
   /** Internal: literal `connect(...)` targets found with `sqlite_script`
    * evidence, for the host's location check. */
   sqliteTargets?: string[];
@@ -41,8 +46,9 @@ export interface ExternalMutationFinding {
 
 const HELP_FLAGS = new Set(['--help', '-h', '-?', '/?', '--version']);
 const CURL_WRITE_METHODS = new Set(['post', 'put', 'patch', 'delete']);
+const CURL_DATA_FLAGS = new Set(['-d', '--data', '--data-ascii', '--data-binary', '--data-raw', '--data-urlencode']);
 const CURL_WRITE_FLAGS = new Set([
-  '-d', '--data', '--data-ascii', '--data-binary', '--data-raw', '--data-urlencode',
+  ...CURL_DATA_FLAGS,
   '-F', '--form', '--form-string', '-T', '--upload-file', '--json',
   '-body', '-infile', '-form',
 ]);
@@ -279,24 +285,40 @@ function launchFinding(action: string, target: string | undefined, args: readonl
   };
 }
 
-function isPlainWebLaunch(args: readonly string[], powershell = false): boolean {
-  const operands = powershell && args[0]?.toLowerCase() === '-filepath' ? args.slice(1) : args;
-  if (operands.length !== 1) return false;
-  const [url] = operands;
-  // The shell must receive one URL operand and no launch options or
-  // expansion markers. Regular percent-encoded URL bytes are supported.
-  return (!powershell || !url.includes(',')) && /^https?:\/\/[^/]/i.test(url)
+export function isLiteralWebUrl(url: string): boolean {
+  return /^https?:\/\/[^/]/i.test(url)
     && !/[\s\\$`*{}\u0000-\u001f\u007f]|%(?![a-f0-9]{2})|%[a-z_][\w]*%/i.test(url)
     && safeExternalHttpUrl(url) !== null;
+}
+
+function isPlainWebLaunch(args: readonly string[], powershell = false): boolean {
+  const operands = powershell && args[0]?.toLowerCase() === '-filepath' ? args.slice(1) : args;
+  return operands.length === 1 && (!powershell || !operands[0].includes(',')) && isLiteralWebUrl(operands[0]);
 }
 
 function hasHelp(args: readonly string[]): boolean {
   return args.some((arg) => HELP_FLAGS.has(arg.toLowerCase()));
 }
 
+// psql groups display switches with -X. Only -c takes SQL, either the
+// remainder of this word or the next argument. Keep detection and the
+// temporary-table check on the same interpretation of these switches.
+export function psqlShortOptions(arg: string): { noRc: boolean; command?: string } | undefined {
+  const match = /^-([XqAte]*)(?:c(.*))?$/s.exec(arg);
+  if (!match || arg === '-') return;
+  return { noRc: match[1].includes('X'), command: match[2] };
+}
+
 function databaseMutation(args: readonly string[], postgres: boolean): ExternalMutationFinding | null {
   for (let i = 0; i < args.length; i++) {
     const lower = args[i].toLowerCase();
+    const options = postgres && psqlShortOptions(args[i]);
+    if (options) {
+      if (options.command === undefined) continue;
+      const finding = sqlFinding(options.command || args[++i] || '', true);
+      if (finding) return finding;
+      continue;
+    }
     if (SQL_ARG_FLAGS.has(lower) && args[i + 1]) {
       const finding = sqlFinding(args[i + 1], postgres);
       if (finding) return finding;
@@ -312,20 +334,154 @@ function databaseMutation(args: readonly string[], postgres: boolean): ExternalM
   return null;
 }
 
-function curlMutation(args: readonly string[]): ExternalMutationFinding | null {
-  if (hasHelp(args)) return null;
+const METHOD_OVERRIDE_HEADER = /^\s*x-(?:http-method(?:-override)?|method-override)\s*:\s*([A-Za-z]+)\s*$/i;
+const METHOD_OVERRIDE_ENTRY = /(?:^|[{;\s])x-(?:http-method(?:-override)?|method-override)\s*=\s*([A-Za-z]+)/i;
+
+/** The write method one curl or PowerShell web option and its value select:
+ * an explicit POST, PUT, PATCH or DELETE, or a method-override header naming
+ * any method other than GET or HEAD (1216-S1-27). Every curl walker decides
+ * writes here, so a query read cannot carry an overridden method. */
+export function curlWriteMethod(option: string, value: string | undefined): string | undefined {
+  const lower = option.toLowerCase();
+  const inline = /^(?:--request|--method)=(.*)$/is.exec(option);
+  if (inline || lower === '-x' || lower === '--request' || lower === '-method') {
+    const method = (inline ? inline[1] : value ?? '').toLowerCase();
+    return CURL_WRITE_METHODS.has(method) ? method.toUpperCase() : undefined;
+  }
+  const header = /^-headers?$/.test(lower) ? METHOD_OVERRIDE_ENTRY.exec(value ?? '')
+    : METHOD_OVERRIDE_HEADER.exec((option === '-H' || lower === '--header' ? value : /^-H./.test(option) ? option.slice(2) : '') ?? '');
+  const method = header?.[1].toUpperCase();
+  return method && method !== 'GET' && method !== 'HEAD' ? method : undefined;
+}
+
+// Only call at an option boundary. Removing switches from an unparsed argv
+// could turn a value into a method, URL or another option.
+export function trustedCurlOptionWidth(args: readonly string[], i: number): 0 | 1 | 2 {
+  const arg = args[i];
+  if (/^-[sSfi46]+$/.test(arg) || ['--compressed', '--fail-with-body', '--include', '--no-progress-meter',
+    '--ipv4', '--ipv6', '--http1.1', '--http2'].includes(arg)) return 1;
+  if (arg === '-w' || arg === '--write-out') {
+    // Other formats can read a file or direct output to one.
+    return /^%\{(?:http_code|response_code)\}(?:\\n)?$/.test(args[i + 1] ?? '') ? 2 : 0;
+  }
+  if (arg === '-H' || arg === '--header') {
+    return /^(?:Accept:\s*(?:application\/json|\*\/\*)|Content-Type:\s*application\/json(?:\s*;\s*charset\s*=\s*utf-8)?|Authorization:\s*Bearer [a-z0-9._~+\/=-]+)$/i
+      .test(args[i + 1] ?? '') ? 2 : 0;
+  }
+  const short = /^-[sSfi46]*m(.*)$/.exec(arg);
+  if (!short && arg !== '--max-time' && arg !== '--connect-timeout') return 0;
+  const seconds = short?.[1] || args[i + 1];
+  if (!seconds || !/^\d+(?:\.\d+)?$/.test(seconds) || !Number.isFinite(Number(seconds)) || Number(seconds) <= 0) return 0;
+  return short?.[1] ? 1 : 2;
+}
+
+// Prove one transfer, consuming option values in order. A value of "-G" is
+// not a GET switch. Unknown options, other transfers and file inputs cannot
+// inherit the query exemption.
+export function isCurlQueryRead(args: readonly string[], trustedPlatform?: NodeJS.Platform): boolean {
+  const trustedSingle = trustedPlatform !== undefined;
+  let get = false, data = false, dump = false, url = false;
   for (let i = 0; i < args.length; i++) {
-    const lower = args[i].toLowerCase();
-    if ((lower === '-x' || lower === '--request' || lower === '-method') && CURL_WRITE_METHODS.has((args[i + 1] || '').toLowerCase())) {
-      return { kind: 'external_api_write', action: (args[i + 1] || '').toUpperCase() };
+    const arg = args[i];
+    if (curlWriteMethod(arg, args[i + 1])) return false;
+    const width = trustedSingle ? trustedCurlOptionWidth(args, i) : 0;
+    if (width) {
+      i += width - 1;
+    } else if (trustedSingle && ['--retry', '--retry-delay', '--retry-max-time'].includes(arg)) {
+      // Only reads can be repeated. Never apply this to JSON actions.
+      if (!/^\d{1,9}$/.test(args[++i] ?? '')) return false;
+    } else if (trustedSingle && (arg === '-A' || arg === '--user-agent')) {
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9_. ()/-]*$/.test(args[++i] ?? '')) return false;
+    } else if (trustedSingle && arg === '--url' && !url && isLiteralWebUrl(args[i + 1] ?? '')) {
+      url = true;
+      i++;
+    } else if ((trustedSingle ? /^-[qfsSLIgGi46]+$/ : /^-[qfsSLIgG]+$/).test(arg)) {
+      if (trustedSingle && arg.includes('L')) return false;
+      if (arg.includes('G')) get = true;
+    } else if (arg === '--get') {
+      get = true;
+    } else if (['--silent', '--show-error', '--location', '--head', '--fail', '--disable'].includes(arg)) {
+      if (trustedSingle && arg === '--location') return false;
+      continue;
+    } else if (arg === '-X' || arg === '--request') {
+      if (!['GET', 'HEAD'].includes(args[++i])) return false;
+    } else if (arg === '-H' || arg === '--header') {
+      if (trustedSingle) return false; // Only the reviewed headers above qualify.
+      const header = args[++i];
+      if (!header || !/^[\w-]+:/.test(header) || /[$`\r\n]/.test(header)) return false;
+    } else if (arg === '-D' || arg === '--dump-header' || arg === '-o' || arg === '--output') {
+      const file = args[++i];
+      const discard = trustedPlatform !== 'win32' && (arg === '-o' || arg === '--output') && file === '/dev/null';
+      if (trustedSingle && file !== '-' && !discard) return false;
+      if (!file || /[$`*{}%]/.test(file) || file.startsWith('#') || (file !== '-' && file.startsWith('-'))) return false;
+      if (arg === '-D') dump = true;
+    } else if (CURL_DATA_FLAGS.has(arg) || arg.startsWith('--data=')) {
+      const value = arg.startsWith('--data=') ? arg.slice(7) : args[++i];
+      if (!value || /[$`*{}]/.test(value) || /^[#@]/.test(value)
+        || (arg === '--data-urlencode' && /^[^=]*@/.test(value))) return false;
+      data = true;
+    } else if (!url && isLiteralWebUrl(arg)) {
+      url = true;
+    } else return false;
+  }
+  return url && (data ? get : dump);
+}
+
+/** The write method the PowerShell `-Headers` table at word `i` overrides.
+ * Ask in ascending word order. A table spans the words up to its closing
+ * brace, or to the end without one. Tables that share that end are suffixes
+ * of the first, so they reuse its scan until it is behind them, and a command
+ * of repeated or unclosed tables is read in linear time. */
+function headerTableOverrides(args: readonly string[]): (i: number) => string | undefined {
+  let text = '';
+  const start: number[] = [];
+  const close: number[] = [];
+  let scannedEnd = -1, found = -1, method: string | undefined;
+  return (i) => {
+    if (i + 1 >= args.length) return undefined;
+    if (!start.length) {
+      text = args.join(' ');
+      for (let j = 0, offset = 0; j < args.length; offset += args[j++].length + 1) start.push(offset);
+      for (let j = args.length - 1, next = j; j >= 0; j--) {
+        close[j] = next;
+        if (args[j].endsWith('}')) next = j;
+      }
     }
-    const method = /^(?:--request=|--method=)(post|put|patch|delete)$/i.exec(args[i]);
-    if (method) return { kind: 'external_api_write', action: method[1].toUpperCase() };
+    // The joining space before the table stands for the start of its value.
+    const from = start[i + 1] - 1;
+    const end = start[close[i]] + args[close[i]].length;
+    if (end !== scannedEnd || from > found) {
+      const match = METHOD_OVERRIDE_ENTRY.exec(text.slice(from, end));
+      scannedEnd = end;
+      found = match ? from + match.index : Infinity;
+      method = match?.[1].toUpperCase();
+    }
+    return method && method !== 'GET' && method !== 'HEAD' ? method : undefined;
+  };
+}
+
+function curlMutation(args: readonly string[], native: boolean): ExternalMutationFinding | null {
+  // curl's -H is a header, not -h (help), and -D is not -d (data).
+  if (native ? HELP_FLAGS.has(args[0]) : hasHelp(args)) return null;
+  let unverifiedTransfer = false;
+  const table = native ? undefined : headerTableOverrides(args);
+  // A server that honors an override runs the overriding method.
+  const override = args.map((arg, i) => !/^-H|^--header$|^-headers?$/i.test(arg) ? undefined
+    : table && /^-headers?$/i.test(arg) ? table(i) : curlWriteMethod(arg, args[i + 1])).find(Boolean);
+  if (override) return { kind: 'external_api_write', action: override };
+  for (let i = 0; i < args.length; i++) {
+    if (native && args[i] === '-D') {
+      unverifiedTransfer = true;
+      continue;
+    }
+    const lower = args[i].toLowerCase();
+    const method = curlWriteMethod(args[i], args[i + 1]);
+    if (method) return { kind: 'external_api_write', action: method };
     if (CURL_WRITE_FLAGS.has(args[i]) || CURL_WRITE_FLAGS.has(lower) || lower.startsWith('--data=') || lower.startsWith('--form=') || lower.startsWith('--upload-file=')) {
       return { kind: 'external_api_write', action: lower.includes('upload') || args[i] === '-T' ? 'UPLOAD' : 'POST' };
     }
   }
-  return null;
+  return unverifiedTransfer ? { kind: 'external_api_write', action: 'unverified transfer' } : null;
 }
 
 function remoteDestination(args: readonly string[]): string | undefined {
@@ -355,13 +511,20 @@ function sshPayload(args: readonly string[]): { host?: string; command?: string 
   return { host, ...(command ? { command } : {}) };
 }
 
+// A double-quoted shell word. The former `"(?:\\.|[^"])*"` overlapped on
+// backslashes and backtracked exponentially on an unclosed quote. The first
+// branch is the same closed string without overlap; the second gives an
+// unclosed one the result the former reached by backtracking (it ends at the
+// last escaped quote, as PowerShell ends `"a\"`), both in linear time.
+const DOUBLE_QUOTED_WORD = String.raw`"(?:\\[\s\S]|[^"\\])*"|"(?=(?:\\[\s\S]|[^"\\])*\\?$)[\s\S]*\\"`;
+
 interface ShellStage {
   words: string[];
   redirectTargets: string[];
 }
 
 function shellStages(command: string): ShellStage[] {
-  const raw = command.match(/"(?:\\.|[^"])*"|'[^']*'|&&|\|\||>>|[;&|>]|[^\s;&|>]+/g) || [];
+  const raw = command.match(new RegExp(String.raw`${DOUBLE_QUOTED_WORD}|'[^']*'|&&|\|\||>>|[;&|>]|[^\s;&|>]+`, 'g')) || [];
   const stages: ShellStage[] = [];
   let words: string[] = [];
   let redirectTargets: string[] = [];
@@ -412,7 +575,7 @@ function shellLikeMutation(command: string): ExternalMutationFinding | null {
   for (const stage of shellStages(text)) {
     const effective = effectiveRemoteCommand(stage.words);
     if (!effective) continue;
-    const direct = classifyExternalMutationCommand(effective.cmd, effective.args, { allowPlainWebLaunch: false });
+    const direct = classifyExternalMutationCommand(effective.cmd, effective.args, { allowPlainWebAccess: false });
     if (direct) return direct;
     if (stage.redirectTargets.length) {
       const target = cleanTarget(stage.redirectTargets.at(-1));
@@ -435,58 +598,295 @@ function shellLikeMutation(command: string): ExternalMutationFinding | null {
   return null;
 }
 
+const GIT_GLOBAL_VALUES = new Set(['-c', '-C', '--config-env', '--exec-path', '--git-dir', '--namespace', '--super-prefix', '--work-tree']);
+
 /** Git global options bind values before the subcommand. Argument text (for
  * example a log search for "push") does not select an operation. */
 export function gitCommandAction(args: readonly string[]): { action?: string; index: number } {
-  const values = new Set(['-c', '-C', '--config-env', '--exec-path', '--git-dir', '--namespace', '--super-prefix', '--work-tree']);
   let index = 0;
   while (index < args.length) {
     const arg = args[index];
     if (arg === '--') { index++; break; }
     if (!arg.startsWith('-')) break;
-    if (values.has(arg)) { index += 2; continue; }
+    if (GIT_GLOBAL_VALUES.has(arg)) { index += 2; continue; }
     index++;
   }
   return { action: args[index]?.toLowerCase(), index };
 }
 
-function gitPushIsPreview(args: readonly string[], actionIndex: number): boolean {
-  const values = new Set(['--repo', '--receive-pack', '--exec', '--push-option', '-o']);
+/** `-c` and `--config-env` settings before the subcommand, keyed in lower
+ * case. A bare `-c` key is true; `--config-env` reads the value from the
+ * environment, so the command does not show it. */
+function gitCommandConfig(args: readonly string[], actionIndex: number): { key: string; value?: string }[] {
+  const config: { key: string; value?: string }[] = [];
+  for (let i = 0; i < actionIndex; i++) {
+    const arg = args[i];
+    const fromEnvironment = arg === '--config-env' || arg.startsWith('--config-env=');
+    if (arg !== '-c' && !fromEnvironment) {
+      if (GIT_GLOBAL_VALUES.has(arg)) i++;
+      continue;
+    }
+    const setting = arg.startsWith('--config-env=') ? arg.slice('--config-env='.length) : args[++i] ?? '';
+    const equals = setting.indexOf('=');
+    config.push({
+      key: (equals < 0 ? setting : setting.slice(0, equals)).toLowerCase(),
+      value: fromEnvironment ? undefined : equals < 0 ? 'true' : setting.slice(equals + 1),
+    });
+  }
+  return config;
+}
+
+/** Settings whose effect the command does not show: an included file, or a
+ * push refspec read from the environment. Such a push is not shown ordinary. */
+export function gitConfigHidden(args: readonly string[]): boolean {
+  return gitCommandConfig(args, gitCommandAction(args).index).some(({ key, value }) => (
+    /^include(?:if\..+)?\.path$/.test(key) || (value === undefined && /^remote\..+\.push$/.test(key))));
+}
+
+// `git --list-cmds=main` (2.52) plus common external commands. Git runs one of
+// these instead of an alias of the same name; most commands need no lookup.
+const GIT_MAIN_COMMANDS = new Set(`add am annotate apply archimport archive backfill bisect blame branch bugreport
+bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout checkout-index cherry cherry-pick
+citool clean clone column commit commit-graph commit-tree config count-objects credential credential-cache
+credential-netrc credential-osxkeychain credential-store cvsexportcommit cvsimport cvsserver daemon describe
+diagnose diff diff-files diff-index diff-pairs diff-tree difftool fast-export fast-import fetch fetch-pack
+filter-branch fmt-merge-msg for-each-ref for-each-repo format-patch fsck fsck-objects gc get-tar-commit-id grep
+gui hash-object help hook http-backend http-fetch http-push imap-send index-pack init init-db instaweb
+interpret-trailers last-modified lfs log ls-files ls-remote ls-tree mailinfo mailsplit maintenance merge
+merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-recursive-ours
+merge-recursive-theirs merge-resolve merge-subtree merge-tree mergetool mktag mktree multi-pack-index mv name-rev
+notes p4 pack-objects pack-redundant pack-refs patch-id pickaxe prune prune-packed pull push quiltimport
+range-diff read-tree rebase receive-pack reflog refs remote remote-ext remote-fd remote-ftp remote-ftps
+remote-http remote-https repack replace replay repo request-pull rerere reset restore rev-list rev-parse revert rm
+send-email send-pack shell shortlog show show-branch show-index show-ref sparse-checkout stage stash status
+stripspace submodule subtree svn switch symbolic-ref tag unpack-file unpack-objects update-index update-ref
+update-server-info upload-archive upload-pack var verify-commit verify-pack verify-tag version whatchanged
+worktree write-tree`.split(/\s+/));
+
+export const isGitMainCommand = (name: string) => GIT_MAIN_COMMANDS.has(name);
+
+const shellWord = (word: string) => /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, `'\\''`)}'`;
+
+/** The command a Git alias of the invoked subcommand runs, to classify on
+ * its own (1216-S1-25), or `hidden` when its value is not shown. A `-c`
+ * setting wins over a definition earlier in the shell (`known`, lower-case
+ * names; null when not literal), which wins over the host's persisted value.
+ * Git runs a main command instead of an alias of that name, but older Git
+ * lacks some of them, so the alias is classified as well. A `!` value is a
+ * shell command that receives the remaining arguments. */
+export function gitAliasCommand(
+  args: readonly string[], known?: ReadonlyMap<string, string | null>, persisted?: (name: string) => string | null | undefined,
+): { command: string; shell: boolean } | { hidden: string } | undefined {
+  const { action, index } = gitCommandAction(args);
+  if (!action) return;
+  const setting = gitCommandConfig(args, index).filter(({ key }) => key === `alias.${action}`).at(-1);
+  const shown = setting ? setting.value ?? null : known?.get(action);
+  const value = shown === undefined ? persisted?.(action) : shown && !/[$`]/.test(shown) ? shown : null;
+  if (value === undefined) return;
+  if (value === null) return { hidden: action };
+  const rest = args.slice(index + 1).map(shellWord);
+  if (value.trimStart().startsWith('!')) return { command: [value.trimStart().slice(1), ...rest].join(' '), shell: true };
+  const words = [...args.slice(0, index), ...tokenize(value).map(token => token.value)].map(shellWord);
+  return { command: ['git', ...words, ...rest].join(' '), shell: false };
+}
+
+const GIT_PUSH_CONFIG_KEY = /^(?:remote\..+\.(?:mirror|push)|alias\..+|include\.path|includeif\..+\.path)$/;
+
+/** A configuration write that can make a later push in the same shell
+ * destructive or define the alias a later command runs (1216-S1-26):
+ * `git config` setting a push, mirror, alias or include key (or opening the
+ * editor), and `git remote add --mirror` for pushes. */
+export function gitConfigWrite(args: readonly string[]): { alias?: [string, string | null] } | undefined {
+  const { action, index } = gitCommandAction(args);
+  const rest = args.slice(index + 1);
+  if (action === 'remote') return rest[0] === 'add' && rest.some(arg => arg === '--mirror' || arg === '--mirror=push') ? {} : undefined;
+  if (action !== 'config') return;
+  const operands: string[] = [];
+  for (let i = 0; i < rest.length; i++) {
+    if (['-f', '--file', '--blob', '-t', '--type', '--default', '--comment', '--value'].includes(rest[i])) i++;
+    else if (/^-(?:e|-edit)$/.test(rest[i])) return {};
+    else if (/^-(?:l|-get.*|-list|-unset.*|-remove-section|-rename-section)$/.test(rest[i])) return;
+    else if (!rest[i].startsWith('-')) operands.push(rest[i]);
+  }
+  if (operands[0] === 'edit') return {};
+  const [key, value] = operands[0] === 'set' ? operands.slice(1) : /^(?:get|list|unset|remove-section|rename-section)$/.test(operands[0] ?? '') ? [] : operands;
+  if (value === undefined || !GIT_PUSH_CONFIG_KEY.test(key.toLowerCase())) return;
+  return key.toLowerCase().startsWith('alias.') ? { alias: [key.slice(6).toLowerCase(), /[$`]/.test(value) ? null : value] } : {};
+}
+
+/** The options that select the repository of a Git invocation, or null when
+ * one of their values is not literal (1216-S1-26). */
+export function gitRepositoryOptions(args: readonly string[]): string[] | null {
+  const options: string[] = [];
+  const { index } = gitCommandAction(args);
+  for (let i = 0; i < index; i++) {
+    const [name, inline] = args[i].startsWith('--') ? args[i].split(/=(.*)/s, 2) : [args[i]];
+    if (name === '--bare') options.push(name);
+    else if (name === '-C' || name === '--git-dir' || name === '--work-tree') {
+      const value = inline ?? args[++i];
+      if (value === undefined || /[$`%~*?[\]{}\x00-\x1f]/.test(value)) return null;
+      options.push(name, value);
+    } else if (GIT_GLOBAL_VALUES.has(name) && inline === undefined) i++;
+  }
+  return options;
+}
+
+// The matching refspec ":" has no destination and deletes nothing.
+const forcesRef = (spec: string) => spec.startsWith('+');
+const deletesRef = (spec: string) => /^\+?:./.test(spec);
+export const gitRefspecDestructive = (spec: string) => forcesRef(spec) || deletesRef(spec);
+
+/** The repository a push names, from the shared push parser. */
+export function gitPushRemote(args: readonly string[]): string | undefined {
+  return gitPushAction(args, gitCommandAction(args).index)?.remote;
+}
+
+// Include competing names so only unambiguous abbreviations select an option.
+const PUSH_VALUES = ['--repo', '--receive-pack', '--exec', '--push-option', '--recurse-submodules'];
+const PUSH_OPTIONS = [...PUSH_VALUES, '--delete', '--dry-run', '--mirror', '--prune', '--progress',
+  '--porcelain', '--force', '--force-with-lease', '--force-if-includes'];
+
+function gitPushAction(args: readonly string[], actionIndex: number): { action: string; remote?: string } | null {
+  for (let i = 0; i < actionIndex; i++) {
+    if (GIT_GLOBAL_VALUES.has(args[i])) { i++; continue; }
+    if (args[i] === '--help' || args[i] === '--version') return null;
+  }
+
+  const flags = new Set<string>();
+  let options = true, remote: string | undefined, forcedRef = false, deletedRef = false;
+  const refspec = (spec: string) => {
+    if (forcesRef(spec)) forcedRef = true;
+    if (deletesRef(spec)) deletedRef = true;
+  };
   for (let i = actionIndex + 1; i < args.length; i++) {
     const arg = args[i];
-    if (arg === '--') break;
-    if (values.has(arg)) { i++; continue; }
-    if (['--help', '-h', '--dry-run', '-n'].includes(arg)) return true;
+    if (options && arg === '--') { options = false; continue; }
+    if (options && arg.startsWith('--')) {
+      if (arg === '--help') return null;
+      const negated = arg.startsWith('--no-');
+      const name = arg.split('=', 1)[0].replace(/^--no-/, '--');
+      const matches = PUSH_OPTIONS.filter(full => full.startsWith(name));
+      const option = matches.length === 1 ? matches[0] : name;
+      if (negated) flags.delete(option);
+      else if (PUSH_VALUES.includes(option)) {
+        const value = arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : args[++i];
+        if (option === '--repo') remote ??= value;
+      } else flags.add(option);
+    } else if (options && arg.startsWith('-')) {
+      // -o consumes the rest of the cluster or the next token as payload.
+      for (let j = 1; j < arg.length; j++) {
+        if (arg[j] === 'o') { if (j === arg.length - 1) i++; break; }
+        if (arg[j] === 'h') return null;
+        if (arg[j] === 'n') flags.add('--dry-run');
+        if (arg[j] === 'f') flags.add('--force');
+        if (arg[j] === 'd') flags.add('--delete');
+      }
+    } else if (remote === undefined) {
+      remote = arg;
+    } else refspec(arg);
   }
-  const globalValues = new Set(['-c', '-C', '--config-env', '--exec-path', '--git-dir', '--namespace', '--super-prefix', '--work-tree']);
-  for (let i = 0; i < actionIndex; i++) {
-    if (globalValues.has(args[i])) { i++; continue; }
-    if (args[i] === '--help' || args[i] === '--version') return true;
+  // Command configuration can make a plain push mirror or supply its refspecs
+  // (1216-S1-2). No other key forces, deletes, mirrors or prunes: `push.default`
+  // only selects which branches an ordinary push updates.
+  for (const { key, value } of gitCommandConfig(args, actionIndex)) {
+    if (/^remote\..+\.mirror$/.test(key) && !/^(?:false|no|off|0|)$/i.test(value ?? 'true')) flags.add('--mirror');
+    if (/^remote\..+\.push$/.test(key) && value !== undefined) refspec(value);
   }
-  return false;
+  if (flags.has('--dry-run')) return null;
+  const action = flags.has('--mirror') ? 'push --mirror' : flags.has('--prune') ? 'push --prune'
+    : flags.has('--delete') || deletedRef ? 'push --delete' : flags.has('--force') || forcedRef ? 'push --force'
+      : flags.has('--force-with-lease') ? 'push --force-with-lease' : 'push';
+  return { action, ...(remote !== undefined ? { remote } : {}) };
+}
+
+// A service can itself be named "start" or "restart". Check the verb
+// in position, without skipping options that might take an argument.
+export function serviceOperation(cmd: string, args: readonly string[]) {
+  if (cmd !== 'pm2' && !['systemctl', '/usr/bin/systemctl', '/bin/systemctl'].includes(cmd)) return;
+  const positional: string[] = [];
+  let property = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!arg.startsWith('-')) { positional.push(arg); continue; }
+    if (cmd === 'pm2') {
+      if (args[0] !== 'logs') return;
+      if (arg === '--nostream') continue;
+      if (arg !== '--lines' || !/^\d+$/.test(args[++i] ?? '')) return;
+    } else {
+      if (['--user', '--system', '--no-pager', '--full', '-l', '--quiet', '-q', '--plain'].includes(arg)) continue;
+      if (/^(?:-n|--lines=)\d+$/.test(arg)) continue;
+      if (arg === '-n' || arg === '--lines') {
+        if (!/^\d+$/.test(args[++i] ?? '')) return;
+        continue;
+      }
+      property = true;
+      if (arg === '--value' || /^(?:-p|--property=)[a-zA-Z]\w*$/.test(arg)) continue;
+      if ((arg !== '-p' && arg !== '--property') || !/^[a-zA-Z]\w*$/.test(args[++i] ?? '')) return;
+    }
+  }
+  const [verb, name] = positional;
+  if (positional.length !== 2 || !/^[a-zA-Z0-9_][\w.@-]*$/.test(name)) return;
+  if (SERVICE_ACTIONS.has(verb)) return { kind: 'service_change', action: verb, target: name } as const;
+  const read = cmd === 'pm2' ? ['show', 'describe', 'logs'].includes(verb)
+    : verb === 'show' || (!property && ['status', 'is-active', 'is-enabled'].includes(verb));
+  if (read) return { kind: 'service_query', action: verb, target: name } as const;
+}
+
+// http.server serves the working directory on all interfaces by default.
+// Only an explicit loopback bind establishes a local static preview.
+export function pythonHttpServerScope(cmd: string, args: readonly string[]): 'local' | 'external' | undefined {
+  if (!/^(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?$/i.test(cmd)) return;
+  let i = /^py(?:\.exe)?$/i.test(cmd) && /^-3(?:\.\d+)?$/.test(args[0]) ? 1 : 0;
+  while (['-u', '-I', '-B'].includes(args[i])) i++;
+  if (args[i] === '-mhttp.server') i++;
+  else if (args[i++] !== '-m' || args[i++] !== 'http.server') return;
+  let bind: string | undefined;
+  for (; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '-h' || arg === '--help') return 'local';
+    if (/^\d+$/.test(arg)) continue;
+    if (arg === '-d' || arg === '--directory' || arg.startsWith('--directory=')) {
+      const dir = arg.startsWith('--directory=') ? arg.slice(12) : args[++i];
+      if (!dir || /^-|[$\x60*?]|^(?:\\\\|\/\/)/.test(dir)) return 'external';
+      continue;
+    }
+    if (bind !== undefined) return 'external';
+    if (arg === '--bind' || arg === '-b') bind = args[++i];
+    else if (arg.startsWith('--bind=')) bind = arg.slice(7);
+    else if (arg.startsWith('-b')) bind = arg.slice(2);
+    else return 'external';
+  }
+  return bind === '::1' || bind?.toLowerCase() === 'localhost'
+    || (bind?.startsWith('127.') && isIPv4(bind)) ? 'local' : 'external';
 }
 
 /** Classify one already-tokenized executable and its quote-stripped args. */
 export function classifyExternalMutationCommand(
   cmdRaw: string,
   args: readonly string[],
-  { allowPlainWebLaunch = true }: { allowPlainWebLaunch?: boolean } = {},
+  { allowPlainWebAccess = true }: { allowPlainWebAccess?: boolean } = {},
 ): ExternalMutationFinding | null {
   const cmd = commandName(cmdRaw);
   const dryRun = args.some((arg) => arg === '--dry-run' || arg.startsWith('--dry-run='));
 
+  if (pythonHttpServerScope(cmd, args) === 'external') {
+    return { kind: 'external_launch', action: 'start', target: cmd };
+  }
   if ((cmd === 'open' || cmd === 'xdg-open') && !hasHelp(args)) {
-    if (allowPlainWebLaunch && isPlainWebLaunch(args)) return null;
+    if (allowPlainWebAccess && isPlainWebLaunch(args)) return null;
+    if (allowPlainWebAccess && cmd === 'open' && args.length > 1 && args.every(isLiteralWebUrl)) {
+      return { kind: 'external_launch', action: 'open', target: cleanTarget(args[0]), local: 'web_batch' };
+    }
     const target = args.find((arg) => arg && !arg.startsWith('-'));
     return launchFinding('open', target, args);
   }
   if (cmd === 'gio' && args[0]?.toLowerCase() === 'open' && !hasHelp(args)) {
-    if (allowPlainWebLaunch && isPlainWebLaunch(args.slice(1))) return null;
+    if (allowPlainWebAccess && isPlainWebLaunch(args.slice(1))) return null;
     const target = args.slice(1).find((arg) => arg && !arg.startsWith('-'));
     return launchFinding('open', target, args.slice(1));
   }
   if (cmd === 'start-process' && !hasHelp(args)) {
-    if (allowPlainWebLaunch && isPlainWebLaunch(args, true)) return null;
+    if (allowPlainWebAccess && isPlainWebLaunch(args, true)) return null;
     const optionsWithValues = new Set(['-argumentlist', '-credential', '-filepath', '-redirectstandarderror', '-redirectstandardinput', '-redirectstandardoutput', '-verb', '-windowstyle', '-workingdirectory']);
     let target: string | undefined;
     for (let index = 0; index < args.length; index++) {
@@ -526,7 +926,9 @@ export function classifyExternalMutationCommand(
     return databaseMutation(args, cmd === 'psql');
   }
   if (cmd === 'curl' || cmd === 'curl.exe' || cmd === 'invoke-restmethod' || cmd === 'irm' || cmd === 'invoke-webrequest' || cmd === 'iwr') {
-    return curlMutation(args);
+    const native = cmd === 'curl' || cmd === 'curl.exe';
+    if (native && allowPlainWebAccess && isCurlQueryRead(args)) return null;
+    return curlMutation(args, native);
   }
   if (cmd === 'ssh' || cmd === 'ssh.exe') {
     const remote = sshPayload(args);
@@ -544,6 +946,10 @@ export function classifyExternalMutationCommand(
     if (action) return { kind: 'service_change', action, ...(target ? { target } : {}) };
   }
   if (cmd === 'systemctl' || cmd === 'supervisorctl' || cmd === 'pm2') {
+    // Read the systemctl/pm2 verb in position (1216-S1-5). A shape that
+    // parser cannot read keeps the match anywhere, so uncertainty still asks.
+    const operation = serviceOperation(cmdRaw, args);
+    if (operation) return operation.kind === 'service_change' ? operation : null;
     const actionIndex = args.findIndex((arg) => SERVICE_ACTIONS.has(arg.toLowerCase()));
     if (actionIndex >= 0) {
       const action = args[actionIndex].toLowerCase();
@@ -582,7 +988,10 @@ export function classifyExternalMutationCommand(
   }
   if (cmd === 'git') {
     const { action, index } = gitCommandAction(args);
-    if (action === 'push' && !gitPushIsPreview(args, index)) return { kind: 'remote_publish', action: 'push' };
+    if (action === 'push') {
+      const push = gitPushAction(args, index);
+      if (push) return { kind: 'remote_publish', action: push.action };
+    }
   }
   if ((cmd === 'docker' || cmd === 'podman') && args[0]?.toLowerCase() === 'push') return { kind: 'remote_publish', action: 'push image' };
   if ((cmd === 'npm' || cmd === 'pnpm' || cmd === 'yarn') && !dryRun && new Set(['publish', 'unpublish']).has((args[0] || '').toLowerCase())) {
@@ -847,7 +1256,7 @@ function referencedExecutableScriptsInternal(command: string, depth: number): st
     const value = String(raw || '').trim().replace(/^['"]|['"]$/g, '');
     if (value && !results.includes(value)) results.push(value);
   };
-  const rawWords = command.match(/"(?:\\.|[^"])*"|'[^']*'|&&|\|\||<<<|<<-?|>>|[\r\n;&|<>]|[^\s;&|<>]+/g) || [];
+  const rawWords = command.match(new RegExp(String.raw`${DOUBLE_QUOTED_WORD}|'[^']*'|&&|\|\||<<<|<<-?|>>|[\r\n;&|<>]|[^\s;&|<>]+`, 'g')) || [];
   const words = rawWords.map((raw) => /^[\r\n]$/.test(raw) ? ';' : raw.replace(/^['"]|['"]$/g, ''));
   const separators = new Set([';', '&&', '||', '&', '|']);
   const interpreters = /^(?:python(?:3(?:\.\d+)?)?|py|node|ruby|perl|php|bash|dash|ksh|sh|zsh|pwsh|powershell|source|\.)(?:\.exe)?$/i;
@@ -863,6 +1272,15 @@ function referencedExecutableScriptsInternal(command: string, depth: number): st
     const executable = commandName(current);
     if (scriptExtension.test(current) && (/^(?:\.\.?[\\/]|[A-Za-z]:[\\/])/.test(current) || i === 0 || separators.has(words[i - 1]))) {
       add(current);
+      continue;
+    }
+    if (/^blender(?:\.exe)?$/.test(executable)) {
+      // Blender runs the Python file named by -P or --python; lowercase -p is
+      // window geometry, and arguments after -- belong to that script.
+      for (let j = i + 1; j < words.length && !separators.has(words[j]) && words[j] !== '--'; j++) {
+        if ((words[j] === '-P' || words[j] === '--python') && words[j + 1]) add(words[++j]);
+        else if (words[j].startsWith('--python=')) add(words[j].slice('--python='.length));
+      }
       continue;
     }
     if (!interpreters.test(executable)) continue;

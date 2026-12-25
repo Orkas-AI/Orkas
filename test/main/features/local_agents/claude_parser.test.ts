@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { isInspectionToolName } from '../../../../src/main/features/local_agents/backends/base';
 import { buildClaudeArgs, claudeMcpPermissionCall, mapClaudeEvent, extractClaudeUsage } from '../../../../src/main/features/local_agents/backends/claude';
 
 describe('local_agents/backends/claude › mapClaudeEvent', () => {
@@ -186,6 +187,51 @@ describe('local_agents/backends/claude › mapClaudeEvent', () => {
     expect(r?.event).toEqual({ type: 'thinking', text: 'pondering' });
   });
 
+  it('reports text as working commentary as soon as the same message starts a tool call', () => {
+    const state = { sawTextStreamEvent: false };
+    const stream = (event: Record<string, unknown>) => ({ type: 'stream_event', event });
+    const text = (value: string) => stream({ type: 'content_block_delta', delta: { type: 'text_delta', text: value } });
+    const tool = { type: 'tool_use', id: 't1', name: 'Bash', input: {} };
+    const events = (records: any[]) => records.flatMap(record => {
+      const parsed = mapClaudeEvent(record, undefined, state);
+      return parsed?.events || (parsed?.event ? [parsed.event] : []);
+    }).map(event => event.type === 'text-delta' ? `text:${event.itemId}`
+      : event.type === 'message-commentary' ? `commentary:${event.itemId}` : event.type);
+
+    // The CLI writes a full record per block, so the text record lands before
+    // the tool block opens and the tool record after its input has streamed.
+    expect(events([
+      stream({ type: 'message_start', message: { id: 'm1' } }), text('Checking the log.'),
+      { type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'Checking the log.' }] } },
+      stream({ type: 'content_block_start', content_block: tool }),
+    ])).toEqual(['text:m1', 'commentary:m1']);
+    // One notice per message, however many calls it makes.
+    expect(events([
+      { type: 'assistant', message: { id: 'm1', content: [tool] } },
+      stream({ type: 'content_block_start', content_block: { ...tool, id: 't2' } }),
+      { type: 'assistant', message: { id: 'm1', content: [{ ...tool, id: 't2' }] } },
+    ])).toEqual(['tool-event', 'tool-event']);
+    // A later message without text must not reclassify the earlier one.
+    expect(events([
+      stream({ type: 'message_start', message: { id: 'm2' } }), text('The answer.'),
+      stream({ type: 'message_start', message: { id: 'm3' } }),
+      stream({ type: 'content_block_start', content_block: { ...tool, id: 't3' } }),
+      { type: 'assistant', message: { id: 'm3', content: [{ ...tool, id: 't3' }] } },
+    ])).toEqual(['text:m2', 'tool-event']);
+    // Thinking, server-side tools and subagent calls say nothing about the reply.
+    expect(events([
+      stream({ type: 'message_start', message: { id: 'm4' } }), text('Final answer.'),
+      stream({ type: 'content_block_start', content_block: { type: 'thinking' } }),
+      stream({ type: 'content_block_start', content_block: { type: 'server_tool_use', id: 's1', name: 'web_search' } }),
+      { ...stream({ type: 'content_block_start', content_block: tool }), parent_tool_use_id: 'agent-1' },
+      { type: 'assistant', parent_tool_use_id: 'agent-1', message: { id: 'child', content: [{ type: 'text', text: 'Child' }, tool] } },
+    ])).toEqual(['text:m4', 'status', 'tool-event']);
+    // Older CLIs without partial messages carry both blocks in full records.
+    expect(events([
+      { type: 'assistant', message: { id: 'm5', content: [{ type: 'text', text: 'Reading.' }, { ...tool, id: 't5' }] } },
+    ])).toEqual(['text:m5', 'commentary:m5', 'tool-event']);
+  });
+
   it('drops stream_event content_block_start tool_use (input arrives empty there; assistant block re-emits with full input)', () => {
     // claude streams tool input via input_json_delta after content_block_start;
     // emitting at start produced a duplicate `■ tool · 开始 · {}` row visually.
@@ -256,6 +302,18 @@ describe('local_agents/backends/claude › mapClaudeEvent', () => {
     expect((r?.event as any).output).toBe('line1\nline2');
   });
 
+  it('keeps a failed tool receipt visible without publishing its diagnostic image', () => {
+    const result = mapClaudeEvent({ type: 'user', message: { content: [{
+      type: 'tool_result', tool_use_id: 'edit', is_error: true, content: [
+        { type: 'text', text: 'Edit rejected' },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } },
+      ],
+    }] } }, undefined);
+    expect(result?.events ?? [result?.event]).toEqual([
+      expect.objectContaining({ phase: 'result', callId: 'edit', isError: true, output: 'Edit rejected' }),
+    ]);
+  });
+
   it('preserves tool text and emits base64/URL image blocks as media output', () => {
     const r = mapClaudeEvent({
       type: 'user',
@@ -303,6 +361,44 @@ describe('local_agents/backends/claude › mapClaudeEvent', () => {
       { type: 'tool-event', tool: 'tool_result', callId: 'read-1', phase: 'result', output: 'read ok' },
     ]);
     expect(state.toolNamesByCallId.has('read-1')).toBe(false);
+  });
+
+  it('does NOT publish screenshots the Orkas browser returned for inspection', () => {
+    const state = { sawTextStreamEvent: false, toolNamesByCallId: new Map<string, string>() };
+    mapClaudeEvent({
+      type: 'assistant',
+      message: { content: [{
+        type: 'tool_use', id: 'shot-1', name: 'mcp__orkas__inner_browser', input: { operation: 'screenshot' },
+      }] },
+    }, 'sess', state);
+    const r = mapClaudeEvent({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'shot-1', content: [
+        { type: 'text', text: '{"ok":true}' },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } },
+      ] }] },
+    }, 'sess', state);
+    const emitted = r?.events ?? (r?.event ? [r.event] : []);
+    expect(emitted).toEqual([
+      { type: 'tool-event', tool: 'tool_result', callId: 'shot-1', phase: 'result', output: '{"ok":true}' },
+    ]);
+  });
+
+  it.each([
+    ['mcp__orkas__inner_browser', true],
+    ['orkas_inner_browser', true],
+    ['inner_browser (orkas MCP Server)', true],
+    ['Read', true],
+    ['mcp__image__generate', false],
+    ['mcp__orkas__orkas_run_skill', false],
+    ['inner_browser_poster', false],
+    [' INNER_BROWSER ', true],
+    ['mcp__studio__inner_browser', false],
+    ['inner_browser (studio MCP Server)', false],
+    ['inner_browser-poster', false],
+    [undefined, false],
+  ])('classifies %s as an inspection tool: %s', (name, expected) => {
+    expect(isInspectionToolName(name)).toBe(expected);
   });
 
   it('still publishes images from a non-read tool', () => {

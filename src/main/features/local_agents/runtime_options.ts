@@ -14,7 +14,6 @@ import { createLogger } from '../../logger.js';
 import { logErrorSummary } from '../../util/log-redact.js';
 import { killProcessTree, LineSplitter, spawnCli, stripAnsi } from './backends/base.js';
 import { CLAUDE_BARE_MIN_VERSION, cliVersionAtLeast } from './version.js';
-import { codexNativeModelMinimum, compatibleCodexModels, compatibleCodexDefault } from './compatibility.js';
 import { hermesProfileArgs, parseHermesProfiles, type HermesProfileList } from './hermes-profile.js';
 import { openclawProfileArgs } from './backends/openclaw-bridge.js';
 import {
@@ -44,12 +43,6 @@ const CLAUDE_MODEL_LIST_ARGS = [
   '--output-format', 'stream-json',
   '--verbose',
   '--bare',
-];
-/** Builds that answer no model list still document these `--model` aliases. */
-const CLAUDE_FALLBACK_MODELS: LocalCliModelOption[] = [
-  { id: 'sonnet', label: 'Sonnet', is_alias: true },
-  { id: 'opus', label: 'Opus', is_alias: true },
-  { id: 'haiku', label: 'Haiku', is_alias: true },
 ];
 const CLAUDE_FALLBACK_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
@@ -466,18 +459,16 @@ export function parseHermesDefaultModel(raw: string): string | null {
   return null;
 }
 
-/** Ask Claude Code for the models it can run, over the stream-json control
- * protocol. Builds without that control request exit or stay silent, which the
- * caller reads as "keep the documented aliases". */
-async function claudeModelList(entry: LocalCliEntry, cwd: string): Promise<unknown> {
+/** Ask Claude Code for its model catalog over the stream-json control protocol. */
+async function claudeModelList(entry: LocalCliEntry, cwd: string): Promise<{ models: unknown[] } | null> {
   if (!entry.path) return null;
-  return new Promise<unknown>((resolve) => {
+  return new Promise((resolve) => {
     const child = spawnCli(entry.path!, CLAUDE_MODEL_LIST_ARGS, cwd);
     const splitter = new LineSplitter();
     let settled = false;
     let stdoutBytes = 0;
     let timer: NodeJS.Timeout | undefined;
-    const finish = (value: unknown, closed = false) => {
+    const finish = (value: { models: unknown[] } | null, closed = false) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
@@ -496,7 +487,8 @@ async function claudeModelList(entry: LocalCliEntry, cwd: string): Promise<unkno
         if (message?.type !== 'control_response') return;
         const response = message.response;
         if (response?.request_id !== CLAUDE_MODEL_LIST_REQUEST_ID) return;
-        finish(response?.subtype === 'success' ? response.response : null);
+        const models = response.response?.models;
+        finish(response.subtype === 'success' && Array.isArray(models) ? { models } : null);
       });
     });
     child.on('error', () => finish(null));
@@ -517,9 +509,12 @@ async function claudeModelList(entry: LocalCliEntry, cwd: string): Promise<unkno
   });
 }
 
-async function codexModelList(entry: LocalCliEntry, cwd: string, customArgs: readonly string[]): Promise<unknown> {
+async function codexModelList(entry: LocalCliEntry, cwd: string, customArgs: readonly string[]): Promise<{
+  models: unknown;
+  config: unknown;
+} | null> {
   if (!entry.path) return null;
-  return new Promise<unknown>((resolve) => {
+  return new Promise((resolve) => {
     const child = spawnCli(entry.path!, ['app-server', '--listen', 'stdio://', ...customArgs], cwd);
     const splitter = new LineSplitter();
     let settled = false;
@@ -527,12 +522,9 @@ async function codexModelList(entry: LocalCliEntry, cwd: string, customArgs: rea
     let timer: NodeJS.Timeout | undefined;
     let models: unknown;
     let config: unknown;
-    let account: unknown;
     let modelsSettled = false;
     let configSettled = false;
-    let accountRequested = false;
-    let accountSettled = false;
-    const finish = (value: unknown, closed = false) => {
+    const finish = (value: { models: unknown; config: unknown } | null, closed = false) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
@@ -568,22 +560,8 @@ async function codexModelList(entry: LocalCliEntry, cwd: string, customArgs: rea
         } else if (message?.id === 3) {
           config = message.error ? null : message.result;
           configSettled = true;
-        } else if (message?.id === 4) {
-          account = message.error ? null : message.result;
-          accountSettled = true;
         }
-        if (modelsSettled && configSettled) {
-          const effective = (config as any)?.config;
-          const rows = Array.isArray((models as any)?.data) ? (models as any).data : [];
-          const version = entry.fullVersion || entry.version || undefined;
-          const needsAccount = (!effective?.model_provider || effective.model_provider === 'openai')
-            && [effective?.model, ...rows.map((row: any) => row?.model || row?.id)]
-              .some(model => codexNativeModelMinimum(model, version));
-          if (needsAccount && !accountRequested) {
-            accountRequested = true;
-            send({ jsonrpc: '2.0', id: 4, method: 'account/read', params: { refreshToken: false } });
-          } else if (!accountRequested || accountSettled) finish({ models, config, account });
-        }
+        if (modelsSettled && configSettled) finish({ models, config });
       });
     });
     child.on('error', () => finish(null));
@@ -596,7 +574,7 @@ async function codexModelList(entry: LocalCliEntry, cwd: string, customArgs: rea
         capabilities: { experimentalApi: true },
       },
     });
-    timer = setTimeout(() => finish(modelsSettled ? { models, config, account } : null), DISCOVERY_TIMEOUT_MS);
+    timer = setTimeout(() => finish(modelsSettled ? { models, config } : null), DISCOVERY_TIMEOUT_MS);
     if (typeof timer.unref === 'function') timer.unref();
   });
 }
@@ -641,11 +619,10 @@ async function discover(entry: LocalCliEntry, cwd: string, force: boolean, custo
     // user hooks/plugins just to populate a settings picker.
     const canProbe = flags.includes('--bare')
       && cliVersionAtLeast(entry.fullVersion || entry.version, CLAUDE_BARE_MIN_VERSION);
-    const advertised = mapClaudeModelList(canProbe ? await claudeModelList(entry, cwd) : null);
-    out.status = help.ok ? 'ready' : 'partial';
-    out.models = advertised.models.length
-      ? advertised.models
-      : uniqueModels(CLAUDE_FALLBACK_MODELS);
+    const catalog = canProbe ? await claudeModelList(entry, cwd) : null;
+    const advertised = mapClaudeModelList(catalog);
+    out.status = catalog ? 'ready' : 'partial';
+    out.models = advertised.models;
     out.default_model_resolved = advertised.default_model_resolved;
     out.thinking_kind = 'effort';
     out.thinking_levels = advertised.thinking_levels.length
@@ -658,18 +635,7 @@ async function discover(entry: LocalCliEntry, cwd: string, force: boolean, custo
     return out;
   }
   if (entry.type === 'codex') {
-    const probe = await codexModelList(entry, cwd, customArgs) as { models?: any; config?: any; account?: any } | null;
-    if (probe?.account?.account?.type === 'chatgpt') {
-      const version = entry.fullVersion || entry.version || undefined;
-      const rows = Array.isArray(probe.models?.data) ? probe.models.data : [];
-      probe.models = { ...probe.models, data: compatibleCodexModels(rows, version) };
-      if (codexNativeModelMinimum(probe.config?.config?.model, version)) {
-        const fallback = compatibleCodexDefault(rows, version);
-        probe.config = { ...probe.config, config: { ...probe.config.config,
-          model: fallback?.model || fallback?.id || null,
-          model_reasoning_effort: fallback?.defaultReasoningEffort || null } };
-      }
-    }
+    const probe = await codexModelList(entry, cwd, customArgs);
     const mapped = mapCodexModelList(probe?.models, probe?.config ?? null);
     Object.assign(out, mapped);
     out.status = mapped.models.length && probe?.config ? 'ready' : 'partial';

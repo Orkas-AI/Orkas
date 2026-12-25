@@ -15,6 +15,7 @@
  * ignored (equivalent to no-op).
  */
 
+import { cancelReflection } from './reflection-coordination';
 import { app } from 'electron';
 
 import { userPreferencesFile } from '../paths';
@@ -116,6 +117,7 @@ export function writePreferences(partial: Partial<UserPreferences>, userId = get
     next._field_updated_at = clocks;
   }
   writeJsonSync(userPreferencesFile(userId), next);
+  if (next.metacognition_enabled === false) cancelReflection(userId);
   return next;
 }
 

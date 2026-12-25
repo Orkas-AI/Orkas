@@ -186,6 +186,39 @@ describe('library.writeText', () => {
     expect(res.scope).toBe('global');
     expect(fs.readFileSync(path.join(userContextsDir(TEST_UID), 'messages', 'global.md'), 'utf8')).toBe('global message');
   });
+
+  it('keeps simultaneous archives distinct from the occupied path in either Library', async () => {
+    const { _libraryWriteTextForTest } = await import('../../../src/main/ipc/index');
+    const { projectFilesDir, userContextsDir } = await import('../../../src/main/paths');
+    const { createProject } = await import('../../../src/main/features/projects');
+    const project = await createProject(TEST_UID, 'Concurrent archives');
+    if (!project.ok) throw new Error('project precondition failed');
+    const projectId = project.project.project_id;
+    const destinations = [
+      { root: userContextsDir(TEST_UID), targetScope: { type: 'global' } },
+      { root: projectFilesDir(TEST_UID, projectId), targetScope: { type: 'project', projectId } },
+    ];
+    for (const { root, targetScope } of destinations) {
+      const targetPath = 'notes/update.md';
+      const first = { targetScope, targetPath, content: 'Original archive' };
+      expect(await _libraryWriteTextForTest(first, ctx())).toMatchObject({ ok: true, path: targetPath });
+      const conflict = await _libraryWriteTextForTest({ ...first, content: 'Other archive' }, ctx());
+      expect(conflict).toMatchObject({ ok: false, collision: { editRevision: expect.any(String) } });
+      const results = await Promise.all(['Amber report', 'Blue report'].map(content => (
+        _libraryWriteTextForTest({ ...first, content, archiveAction: 'keep_both' }, ctx())
+      )));
+      expect(results.every(result => result.ok)).toBe(true);
+      expect(results.map(result => result.path).sort()).toEqual(['notes/update-2.md', 'notes/update-3.md']);
+      expect(fs.readFileSync(path.join(root, targetPath), 'utf8')).toBe(first.content);
+      expect(results.map(result => fs.readFileSync(path.join(root, result.path), 'utf8')).sort())
+        .toEqual(['Amber report', 'Blue report']);
+      expect(await _libraryWriteTextForTest({ ...first, targetPath: 'other-account.md', expectedUserId: 'different-user' }, ctx()))
+        .toMatchObject({ ok: false, error: 'account_changed' });
+      expect(fs.existsSync(path.join(root, 'other-account.md'))).toBe(false);
+    }
+    const indexer = await import('../../../src/main/features/project_library_indexer');
+    await indexer.drain(TEST_UID);
+  });
 });
 
 describe('library.importProduced', () => {

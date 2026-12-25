@@ -27,7 +27,7 @@ const options = z.object({
   projectScoped: z.boolean().optional(), autoplay: z.boolean().optional(),
   readOnly: z.boolean().optional(),
   fileRevision: z.string().max(128).optional(),
-  startTime: z.number().finite().optional(), duration: z.number().finite().optional(), ended: z.boolean().optional(),
+  startTime: z.number().finite().optional(), endTime: z.number().finite().optional(), duration: z.number().finite().optional(), ended: z.boolean().optional(),
 }).strict();
 const imageItem = z.object({
   key: z.string().max(2 * 1024 * 1024 + 8192), src: z.string().max(2 * 1024 * 1024), alt: text,
@@ -94,7 +94,10 @@ function canRefocusPreview(current: PreviewSource, next: PreviewSource): boolean
   if ((next.kind === 'file' || next.kind === 'video') && 'options' in current) {
     return JSON.stringify(current.options.regionReference) === JSON.stringify(next.options.regionReference)
       && current.options.fileRevision === next.options.fileRevision
-      && current.options.readOnly === next.options.readOnly;
+      && current.options.readOnly === next.options.readOnly
+      // Every shot of a film is a part of the same file.
+      && current.options.endTime === next.options.endTime
+      && (next.options.endTime === undefined || current.options.startTime === next.options.startTime);
   }
   return true;
 }
@@ -107,8 +110,9 @@ function owned(uid: string, sender: WebContents): Record {
 
 export function isPreviewContents(sender: WebContents): boolean { return records.has(sender.id); }
 
-/** An HTML file previewed from a task can move to that task's browser. */
+/** Only task-owned HTML previews have a destination in the task browser. */
 export function canOpenInBrowser(source: PreviewSource): boolean {
+  if (source.kind === 'artifact') return !!source.cid && !!source.artifactId;
   return source.kind === 'file' && /\.html?$/i.test(source.path) && !!source.options.cid;
 }
 
@@ -378,8 +382,7 @@ export async function requestPreviewOwner(uid: string, sender: WebContents, payl
   }
   if (kind === 'gallery' && (r.source.kind !== 'image' || !r.source.gallery)) throw new Error('Gallery is unavailable.');
   if (kind === 'artifact-submit' && r.source.kind !== 'artifact') throw new Error('Application is unavailable.');
-  // The task browser belongs to a task: only an HTML file opened from one.
-  if (kind === 'open-browser' && !canOpenInBrowser(r.source)) throw new Error('Browser is unavailable.');
+  if (kind === 'open-browser' && !canOpenInBrowser(pinnedSource)) throw new Error('Browser is unavailable.');
   const before = payload.before == null ? null : z.number().int().nonnegative().parse(payload.before);
   const submission = kind === 'artifact-submit' ? z.string().max(1024 * 1024).parse(payload.text) : undefined;
   if (pending.size >= 32) throw new Error('Preview is busy. Try again.');

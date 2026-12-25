@@ -5,6 +5,7 @@ import os from "node:os";
 import { createExecutionPlanTool, defineTool, toToolDefinition, getBuiltinTools } from "../src/tools/index.js";
 import { Session, EXECUTION_PLAN_MAX_STEPS, EXECUTION_PLAN_MAX_STEP_CHARS } from "../src/agent/session.js";
 import { DEFAULT_BASH_TIMEOUT_MS, normalizeBashTimeoutMs } from "../src/tools/builtin.js";
+import { SandboxExecutor } from "../src/sandbox/executor.js";
 import { compactGitHubReadme } from "../src/tools/github-repository-fetch.js";
 import { MAX_WEB_FETCH_RESPONSE_BYTES } from "../src/tools/web-fetch.js";
 import type { AgentTool, ToolContext } from "../src/tools/index.js";
@@ -339,6 +340,43 @@ describe("Tools", () => {
     });
   });
 
+  it("rejects a missing or non-text write before creating parents and permits empty text", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "core-write-input-"));
+    try {
+      const write = getBuiltinTools().find(t => t.name === "write_file")!;
+      const ctx = { workingDir: tmp, state: {} };
+      const badPath = await write.execute({ path: ["sub/note.txt"], content: "data" }, ctx);
+      expect(badPath.isError).toBe(true);
+      expect(badPath.content).toMatch(/E_BAD_INPUT.*path.*string/);
+      const name = "sub/note.txt";
+      for (const content of [undefined, null, 1, ["secret"]]) {
+        const result = await write.execute({ path: name, content }, ctx);
+        expect(result.isError).toBe(true);
+        expect(result.content).toMatch(/E_BAD_INPUT.*content.*string/);
+        expect(await fs.readdir(tmp)).toEqual([]);
+      }
+      const empty = await write.execute({ path: name, content: "" }, ctx);
+      expect(empty.isError).toBeFalsy();
+      expect(await fs.readFile(path.join(tmp, name), "utf8")).toBe("");
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a missing command before allocating a managed session or executor", async () => {
+    const bash = getBuiltinTools().find(t => t.name === "bash")!;
+    const execute = vi.spyOn(SandboxExecutor.prototype, "execute");
+    const ctx = { state: { commandSessionEnabled: true, processSessionOwner: "test" } };
+    try {
+      const result = await bash.execute({ action: "read", session_id: "opaque", wait_for: "exit" }, ctx);
+      expect(result.isError).toBe(true);
+      expect(result.content).toMatch(/E_BAD_INPUT.*command.*process_session/);
+      expect(execute).not.toHaveBeenCalled();
+    } finally {
+      execute.mockRestore();
+    }
+  });
+
   describe("write_file tool", () => {
     it("creates parent directories and writes UTF-8 content", async () => {
       const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "core-write-file-test-"));
@@ -406,6 +444,26 @@ describe("Tools", () => {
   });
 
   describe("web_fetch tool", () => {
+    it("rejects encoded URL values without fetching or reflecting them", async () => {
+      const { createWebFetchTool } = await import("../src/tools/web-fetch.js");
+      const read = vi.fn(async () => ({ content: "ok" }));
+      const tool = createWebFetchTool(read);
+      const ctx = { state: {} } as ToolContext;
+      const url = "https://example.invalid/fixture";
+      for (const value of [JSON.stringify(url), JSON.stringify(JSON.stringify(url))]) {
+        const result = await tool.execute({ url: value }, ctx);
+        expect(result.isError).toBe(true);
+        expect(JSON.parse(result.content)).toMatchObject({
+          code: "E_BAD_INPUT", issues: [{ field: "url", reason: "invalid_value" }],
+        });
+        expect(result.content).not.toContain("example.invalid");
+        expect(result.content).toContain("without surrounding quotes");
+      }
+      expect(read).not.toHaveBeenCalled();
+      expect((await tool.execute({ url }, ctx)).content).toContain("ok");
+      expect(read).toHaveBeenCalledTimes(1);
+    });
+
     it("preserves decision-relevant README sections beyond a long prefix", () => {
       const readme = [
         "# Example",

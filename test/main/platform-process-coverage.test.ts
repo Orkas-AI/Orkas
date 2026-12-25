@@ -108,6 +108,10 @@ const PROCESS_OWNER_SUITE: Record<string, ProcessOwner> = {
     suite: 'test/main/features/local_agents/codex_computer_use.test.ts',
     evidence: 'notifyCodexComputerUseTurnEnded',
   },
+  'src/main/features/local_agents/installation-paths.ts': {
+    suite: 'test/main/features/local_agents/registry.test.ts',
+    evidence: 'installationPaths',
+  },
   'src/main/features/local_agents/upgrade.ts': {
     suite: 'test/main/features/local_agents/upgrade.test.ts',
     evidence: 'runUpgradeCommand',
@@ -141,6 +145,14 @@ const PROCESS_OWNER_SUITE: Record<string, ProcessOwner> = {
     suite: 'test/main/windows-install-data-root.test.ts',
     evidence: 'install-data-root.',
   },
+  'src/main/features/github_star.ts': {
+    suite: 'test/main/features/github_star.test.ts',
+    evidence: 'pins one request to github.com and suppresses duplicate clicks',
+  },
+  'src/main/features/video_blender.ts': {
+    suite: 'test/main/features/video_blender.test.ts',
+    evidence: 'runProcess',
+  },
   'src/main/features/video_studio.ts': {
     suite: 'test/main/features/video_studio_native_qa.test.ts',
     evidence: 'runVideoProcessForTest',
@@ -160,6 +172,10 @@ const PROCESS_OWNER_SUITE: Record<string, ProcessOwner> = {
   'src/main/model/core-agent/repository-search.ts': {
     suite: 'test/main/model/core-agent/file-tools.test.ts',
     evidence: 'include_ignored',
+  },
+  'src/main/util/pdf-worker.js': {
+    suite: 'test/main/util/pdf-worker.test.ts',
+    evidence: 'createPdfClient',
   },
   'src/main/util/extract-xls.ts': {
     suite: 'test/main/util/extract-xls.test.ts',
@@ -204,8 +220,12 @@ function processOwnerFiles(root: string, excluded: string[]): string[] {
 describe('platform process test ownership', () => {
   it.each(['darwin', 'win32', 'linux'] as const)('runs existing MCP, migration and graceful exit contracts in the actual %s native selection', platform => {
     const source = fs.readFileSync(path.resolve('scripts/run-platform-native-tests.mjs'), 'utf8');
-    const selected = nativeSuiteSelection(source, platform);
+    const selected = nativeSuiteSelection(source, platform).filter(entry => entry.endsWith('.test.ts'));
+    expect(new Set(selected).size).toBe(selected.length);
     for (const suite of [
+      'test/main/features/github_star.test.ts',
+      'test/main/features/video_blender.test.ts',
+      'test/main/util/pdf-worker.test.ts',
       'test/main/features/connectors/mcp-client.test.ts',
       'test/main/util/shutdown.test.ts',
       'test/main/util/migrate-source-data-root.test.ts',

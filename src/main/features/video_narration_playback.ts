@@ -4,7 +4,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
-import * as os from 'node:os';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
 import { createLogger } from '../logger';
@@ -295,11 +295,29 @@ export type LinePlayback = {
   windows: Uint8Array;
 };
 
+/** Dialogue in a mix can hide the final fingerprint block (2026-12-19 recap).
+ *  Check the waveform at this playback's exact sample offset only. An isolated
+ *  fragment or a later repeat must not clear a cut. */
+function verifyVoiceTail(output: Pcm, source: Pcm, speech: Uint8Array, offsetSec: number, lastHeard: number, lastSpeech: number) {
+  const size = Math.round(WINDOW_SECONDS * FP_RATE);
+  const offset = Math.round(offsetSec * FP_RATE);
+  let spoken = 0, matched = 0, run = 0, end = lastHeard;
+  for (let w = lastHeard + 1; w <= lastSpeech; w++) {
+    if (!speech[w]) { run = 0; continue; }
+    spoken++;
+    if (correlation(output.samples, source.samples, w * size - offset, size, offset) > 0.5) {
+      matched++;
+      if (++run >= 5) end = w;
+    } else run = 0;
+  }
+  return spoken && matched / spoken >= PLAYED_SHARE ? end : lastHeard;
+}
+
 /**
  * The places one line plays in the delivered sound. A playback is one constant offset: a line
  * placed twice is two playbacks, never one union that would hide the repeat.
  */
-export function linePlaybacks(output: Pcm, source: Pcm): LinePlayback[] {
+export function linePlaybacks(output: Pcm, source: Pcm, checkTail = false): LinePlayback[] {
   const alignment = alignPcm(output, source);
   if (spokenShare(alignment.heard, alignment.sourceSpeech) <= DRAFT_SHARE || !alignment.segments.length) return [];
   const groups: AlignedSegment[][] = [];
@@ -319,6 +337,9 @@ export function linePlaybacks(output: Pcm, source: Pcm): LinePlayback[] {
     }
     let lastHeard = -1;
     for (let window = heard.length - 1; window >= 0; window -= 1) if (heard[window]) { lastHeard = window; break; }
+    if (checkTail && lastHeard >= 0 && (lastSpeech - lastHeard) * WINDOW_SECONDS >= CUT_MIN_SEC) {
+      lastHeard = verifyVoiceTail(output, source, alignment.sourceSpeech, group[group.length - 1].offset, lastHeard, lastSpeech);
+    }
     const windows = new Uint8Array(outWindows);
     for (const segment of group) {
       // Correlation omits quiet consonants and edges; a little either side covers them.
@@ -397,7 +418,7 @@ export function narrationPlaybackFindings(lines: Array<{ text: string; playbacks
 }
 
 async function decodeMono(ffmpeg: string, file: string, maxSec: number, signal?: AbortSignal, startSec?: number): Promise<Pcm | null> {
-  const pcmAbs = path.join(os.tmpdir(), `orkas-narration-playback-${randomUUID()}.f32`);
+  const pcmAbs = path.join(tmpdir(), `orkas-narration-playback-${randomUUID()}.f32`);
   try {
     const range = startSec === undefined ? ['-t', String(maxSec + 1), '-i', file]
       : ['-ss', String(startSec), '-i', file, '-t', String(maxSec)];
@@ -508,7 +529,7 @@ export async function narrationPlaybackIssues(input: {
     await new Promise<void>((resolve) => setImmediate(resolve));
     lines.push({
       text: texts.get(path.normalize(voice.path)) ?? path.basename(voice.path),
-      playbacks: linePlaybacks(output, source),
+      playbacks: linePlaybacks(output, source, true),
     });
   }
   return narrationPlaybackFindings(lines);

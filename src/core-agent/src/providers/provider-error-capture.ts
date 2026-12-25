@@ -1,6 +1,52 @@
 import { providerErrorFacts, providerRetryAfterMs } from '../shared/provider-error-facts.js';
 import { responsesRejectedInput, type ResponsesRejectedInput } from './responses-status-diagnostics.js';
 
+// Keep stream evidence distinct: ordinary HTTP message rules do not apply to SSE.
+export type ContextRejectionEvidence = string | { keepTokens: number; windowTokens: number }
+  | { initialPromptExceedsWindow: true };
+
+// Retain only the counts or the explicit comparison, never the stream text.
+function initialKeepRejection(error: object, frame: Record<string, unknown>): ContextRejectionEvidence | undefined {
+  const record = error as Record<string, unknown>;
+  if (typeof record.message !== 'string' || record.cause || record.error) return;
+  for (const key of ['status', 'statusCode', 'http_status', 'httpStatus', 'code', 'type']) {
+    const field = record[key];
+    if (field == null || field === 400 || field === 413 || field === '400' || field === '413') continue;
+    // The adapter checks all retained string codes against its rejection list.
+    if ((key === 'code' || key === 'type') && typeof field === 'string' && field.length <= 128) continue;
+    return;
+  }
+  const message = record.message.trim();
+  if (/^The number of tokens to keep from the initial prompt is greater than the context length(?:\. Try to load the model with a larger context length, or provide a shorter input)?\.?$/i.test(message)) {
+    // A nested error cannot override a conflicting envelope or a requested wait.
+    for (const wrapper of [frame, frame.response]) {
+      if (!wrapper || wrapper === error || typeof wrapper !== 'object') continue;
+      const outer = wrapper as Record<string, unknown>;
+      if (outer.code != null || outer.cause || providerRetryAfterMs(outer) !== undefined
+        || (outer.type != null && outer.type !== 'error' && outer.type !== 'response.failed')
+        || (outer.status != null && outer.status !== 'failed') || outer.statusCode != null
+        || outer.http_status != null || outer.httpStatus != null) return;
+    }
+    return { initialPromptExceedsWindow: true };
+  }
+  const match = /^Trying to keep the first (\d{1,15}) tokens when the context overflows\. However, the model is loaded with context length of only (\d{1,15}) tokens(?:, which is not enough)?\.(?: Try to load the model with a larger context length, or provide a shorter input\.)?$/i.exec(message);
+  if (match) return { keepTokens: Number(match[1]), windowTokens: Number(match[2]) };
+}
+
+/** Display evidence only. Never use the service claim to resize or retry a request. */
+function serviceWindow(value: unknown): { serviceContextWindow: number; serviceContextCode: string } | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+  const error = (value as { error?: unknown }).error;
+  if (!error || typeof error !== 'object' || Array.isArray(error)) return;
+  const record = error as Record<string, unknown>;
+  const code = [record.code, record.type].find(code => code === 'exceed_context_size_error'
+    || code === 'context_length_exceeded' || code === 'CONTEXT_OVERFLOW');
+  if (typeof code !== 'string') return;
+  const window = record.n_ctx;
+  return typeof window === 'number' && Number.isSafeInteger(window) && window > 0
+    ? { serviceContextWindow: window, serviceContextCode: code } : undefined;
+}
+
 function rejectionHasOutput(value: unknown): boolean {
   if (!value || typeof value !== 'object') return false;
   const record = value as Record<string, unknown>;
@@ -12,19 +58,23 @@ function rejectionHasOutput(value: unknown): boolean {
   });
 }
 
+export type StreamObservation = 'no_data' | 'incomplete' | 'oversized' | 'data' | 'invalid_json' | 'error_frame' | 'done' | 'read_error';
+
 /** pi-ai flattens SDK errors into display strings. Retain request-local facts
  * before that boundary. Never retain bodies in diagnostics or shared state. */
 export function createProviderErrorCapture(streamProtocol?: 'openai-responses' | 'openai-completions' | 'openai-codex-responses', onStreamError?: (error: object) => void) {
+  let streamState: StreamObservation | undefined;
   let original: unknown;
   let readFailureCaptured = false;
   let responseFacts: Error | undefined;
-  let contextRejectionMessage: string | undefined;
+  let contextRejectionMessage: ContextRejectionEvidence | undefined;
   let rejectedInput: ResponsesRejectedInput | undefined;
   let owner: object;
   return {
     get rejectedInputIndex(): number | undefined { return rejectedInput?.index; },
+    get streamState() { return streamState; },
     get rejectedInput(): ResponsesRejectedInput | undefined { return rejectedInput; },
-    contextRejectionMessage(cause: Error | undefined): string | undefined {
+    contextRejectionMessage(cause: Error | undefined): ContextRejectionEvidence | undefined {
       return cause === responseFacts ? contextRejectionMessage : undefined;
     },
     rethrow(error: unknown): never {
@@ -34,6 +84,7 @@ export function createProviderErrorCapture(streamProtocol?: 'openai-responses' |
     wrapFetch(next: typeof globalThis.fetch): typeof globalThis.fetch {
       return async (input, init) => {
         const requestOwner = owner = {};
+        streamState = undefined;
         original = undefined;
         readFailureCaptured = false;
         responseFacts = undefined;
@@ -54,7 +105,10 @@ export function createProviderErrorCapture(streamProtocol?: 'openai-responses' |
           } else if (streamProtocol && response.body && (streamProtocol === 'openai-codex-responses'
             || response.headers.get('content-type')?.toLowerCase().includes('text/event-stream'))) {
             const retainReadFailure = (error: unknown) => {
-              if (owner === requestOwner && !responseFacts) { original = error; readFailureCaptured = true; }
+              if (owner !== requestOwner || responseFacts) return;
+              streamState = 'read_error';
+              original = error;
+              readFailureCaptured = true;
             };
             // Codex already observes native protocol errors through the SDK
             // hook. Preserve only original read failures here, even when the
@@ -62,18 +116,25 @@ export function createProviderErrorCapture(streamProtocol?: 'openai-responses' |
             if (streamProtocol === 'openai-codex-responses') {
               return observeResponseBody(response, undefined, retainReadFailure);
             }
-            return observeStreamErrors(response, streamProtocol, error => {
+            return observeStreamErrors(response, streamProtocol, (error, first, frame) => {
               if (owner !== requestOwner) return;
               try { onStreamError?.(error); } catch { /* Diagnostics cannot replace delivery. */ }
               const facts = providerErrorFacts(error, false);
+              const retryAfterMs = providerRetryAfterMs(error) ?? providerRetryAfterMs({ headers: response.headers });
+              if (first && response.status === 200 && retryAfterMs === undefined) {
+                contextRejectionMessage = initialKeepRejection(error, frame);
+              }
               if (facts.status === undefined && !facts.codes.length) return;
               let cause: object = {};
               for (const code of facts.codes.reverse()) cause = { code, cause };
-              responseFacts = Object.assign(new Error('Provider stream error'), { status: facts.status, cause, retryAfterMs: providerRetryAfterMs(error) ?? providerRetryAfterMs({ headers: response.headers }), providerRequestRejected: true });
-            }, error => {
-              // Fetch has already resolved here; retain body-read causes before
-              // SDK flattening without replacing an earlier protocol rejection.
-              retainReadFailure(error);
+              responseFacts = Object.assign(new Error('Provider stream error'), {
+                status: facts.status, cause, retryAfterMs, providerRequestRejected: true, providerStreamRejection: true,
+              });
+            }, retainReadFailure, state => {
+              // A single transport chunk can include a broken frame and a
+              // later DONE. Do not let read-ahead hide the parse failure.
+              if (owner !== requestOwner || streamState === 'invalid_json' || streamState === 'done') return;
+              streamState = state;
             });
           }
           return response;
@@ -96,7 +157,8 @@ export function createProviderErrorCapture(streamProtocol?: 'openai-responses' |
       if (facts.status === undefined && !facts.codes.length) return undefined;
       let cause: Error | undefined;
       for (const code of facts.codes.reverse()) cause = Object.assign(new Error('Provider error'), { code, cause });
-      return Object.assign(new Error('Provider error'), { status: facts.status, cause, providerRequestRejected: true });
+      return Object.assign(new Error('Provider error'), { status: facts.status, cause, providerRequestRejected: true,
+        ...(facts.serviceContextWindow !== undefined ? { serviceContextWindow: facts.serviceContextWindow, serviceContextCode: facts.serviceContextCode } : {}) });
     },
   };
 }
@@ -104,7 +166,8 @@ export function createProviderErrorCapture(streamProtocol?: 'openai-responses' |
 /** Bounded inspection of rejected HTTP JSON. */
 async function readErrorBody(response: Response, signal?: AbortSignal | null, observeInput?: (input: ResponsesRejectedInput) => void): Promise<{ facts: object; message?: string } | undefined> {
   const limit = 16 * 1024;
-  if (signal?.aborted || !response.headers.get('content-type')?.toLowerCase().includes('application/json')
+  const mime = response.headers.get('content-type')?.split(';', 1)[0].trim() ?? '';
+  if (signal?.aborted || !/^application\/(?:[a-z0-9!#$&^_.+-]+\+)?json$/i.test(mime)
     || Number(response.headers.get('content-length')) > limit) return;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try { reader = response.clone().body?.getReader(); } catch { return; }
@@ -136,8 +199,10 @@ async function readErrorBody(response: Response, signal?: AbortSignal | null, ob
     if (rejected) observeInput?.(rejected);
     const { codes } = providerErrorFacts(body, false);
     if (rejectionHasOutput(body)) codes.push('PROVIDER_OUTPUT_UNCERTAIN');
+    const window = serviceWindow(body);
     let detail: object = { retryAfterMs: providerRetryAfterMs(body) };
     for (const code of codes.reverse()) detail = { code, cause: detail };
+    if (window) Object.assign(detail, window);
     // Keep the explicit message separate from codes, telemetry, and SDK-formatted text.
     const message = error && typeof error === 'object'
       ? (error as { message?: unknown }).message : envelope?.message;
@@ -153,12 +218,16 @@ async function readErrorBody(response: Response, signal?: AbortSignal | null, ob
 /** Observe protocol error envelopes before the SDK flattens them. One reader,
  * unchanged bytes/backpressure, no tee or prefetch. The SDK still owns parsing
  * model output and terminal/cancellation behavior. Oversized frames are unknown. */
-function observeStreamErrors(response: Response, protocol: 'openai-responses' | 'openai-completions', observe: (error: object) => void, observeReadFailure: (error: unknown) => void): Response {
+function observeStreamErrors(response: Response, protocol: 'openai-responses' | 'openai-completions',
+  observe: (error: object, first: boolean, frame: Record<string, unknown>) => void,
+  observeReadFailure: (error: unknown) => void, noteState: (state: StreamObservation) => void): Response {
   const limit = 16 * 1024;
   const frame = new Uint8Array(limit);
   const decoder = new TextDecoder();
   let size = 0, lineHasData = false, dropped = false, afterCR = false, terminal = false;
+  let seenData = false;
   const dispatch = () => {
+    if (dropped) { seenData = true; noteState('oversized'); }
     if (dropped || terminal) return;
     let event = '';
     const data: string[] = [];
@@ -166,9 +235,18 @@ function observeStreamErrors(response: Response, protocol: 'openai-responses' | 
       if (line.startsWith('data:')) data.push(line.slice(line[5] === ' ' ? 6 : 5));
       else if (line.startsWith('event:')) event = line.slice(line[6] === ' ' ? 7 : 6);
     }
-    if (!data.length || (event && event !== 'error' && event !== 'response.failed')) return;
+    if (!data.length) return;
+    // A previous frame may have carried output, even if we could not decode it.
+    const first = !seenData;
+    seenData = true;
+    if (first) noteState('data');
+    if (event && event !== 'error' && event !== 'response.failed') return;
+    const payload = data.join('\n');
+    if (payload === '[DONE]') { noteState('done'); return; }
+    let value: unknown;
+    try { value = JSON.parse(payload); }
+    catch { noteState('invalid_json'); return; }
     try {
-      const value: unknown = JSON.parse(data.join('\n'));
       if (!value || typeof value !== 'object' || Array.isArray(value)) return;
       const record = value as Record<string, unknown>;
       let error: unknown;
@@ -178,8 +256,9 @@ function observeStreamErrors(response: Response, protocol: 'openai-responses' | 
       } else if (protocol === 'openai-completions') error = record.error;
       if (error && typeof error === 'object' && !Array.isArray(error)) {
         terminal = true;
+        noteState('error_frame');
         observe(rejectionHasOutput(record)
-          ? { code: 'PROVIDER_OUTPUT_UNCERTAIN', error } : error);
+          ? { code: 'PROVIDER_OUTPUT_UNCERTAIN', error } : error, first, record);
       }
     } catch { /* Invalid or incomplete protocol envelopes provide no facts. */ }
   };
@@ -203,19 +282,24 @@ function observeStreamErrors(response: Response, protocol: 'openai-responses' | 
       }
     }
   };
-  return observeResponseBody(response, inspect, observeReadFailure);
+  return observeResponseBody(response, inspect, observeReadFailure, () => {
+    if (terminal) return;
+    if (dropped) noteState('oversized');
+    else if (size) noteState('incomplete');
+    else if (!seenData) noteState('no_data');
+  });
 }
 
 /** One demand-driven reader. Keep the original exception in memory for the
  * caller's typed error chain; diagnostics still emit only closed machine fields. */
 function observeResponseBody(response: Response, inspect: ((bytes: Uint8Array) => void) | undefined,
-  observeReadFailure: (error: unknown) => void): Response {
+  observeReadFailure: (error: unknown) => void, onEnd?: () => void): Response {
   const reader = response.body!.getReader();
   const body = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
         const part = await reader.read().catch(error => { observeReadFailure(error); throw error; });
-        if (part.done) { controller.close(); reader.releaseLock(); return; }
+        if (part.done) { onEnd?.(); controller.close(); reader.releaseLock(); return; }
         inspect?.(part.value);
         controller.enqueue(part.value);
       } catch (error) { controller.error(error); reader.releaseLock(); }
@@ -228,7 +312,7 @@ function observeResponseBody(response: Response, inspect: ((bytes: Uint8Array) =
 }
 
 /** Decode one complete SDK protocol envelope, never JSON inside its message. */
-function serializedSdkFacts(message?: string): { status?: number; codes: string[] } {
+function serializedSdkFacts(message?: string): { status?: number; codes: string[]; serviceContextWindow?: number; serviceContextCode?: string } {
   if (!message || message.length > 65_536) return { codes: [] };
   const text = message.trim();
   const prefix = /^(?:HTTP\s+)?([45]\d\d)(?::\s*|\s+)(\{[\s\S]*\})$/.exec(text)
@@ -237,6 +321,8 @@ function serializedSdkFacts(message?: string): { status?: number; codes: string[
     const body: unknown = JSON.parse(prefix ? prefix[2] : text);
     const facts = providerErrorFacts(body, false);
     if (rejectionHasOutput(body)) facts.codes.push('PROVIDER_OUTPUT_UNCERTAIN');
-    return { ...facts, status: prefix ? Number(prefix[1]) : facts.status };
+    const window = serviceWindow(body);
+    return { ...facts, status: prefix ? Number(prefix[1]) : facts.status,
+      ...window };
   } catch { return { codes: [] }; }
 }

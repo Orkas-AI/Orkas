@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { estimateBudgetTokens } from '../../../../src/main/util/token-estimate';
 import { buildLanguageDirective, LOCALES } from '../../../../src/main/i18n';
+import { SOURCE_REUSE_GUIDANCE } from '../../../../src/main/prompts/chat_prompt_composer';
 
 import {
   CLI_HISTORY_MAX_TURNS,
@@ -164,6 +165,7 @@ describe('local_agents/context › semantic CLI context', () => {
     const markers = [
       'You are "Orkas Codex".',
       INTENT_RULES,
+      SOURCE_REUSE_GUIDANCE,
       '## Workflow',
       'CODING_PROTOCOL_MARKER',
       'PROJECT_CONTEXT_MARKER',
@@ -173,6 +175,7 @@ describe('local_agents/context › semantic CLI context', () => {
     expect(positions.every((position) => position >= 0)).toBe(true);
     expect(positions).toEqual([...positions].sort((left, right) => left - right));
     expect(durable).not.toContain('## Input choice and confirmation');
+    expect(durable.split(SOURCE_REUSE_GUIDANCE)).toHaveLength(2);
     expect(durable).not.toContain(':::dashboard');
   });
 

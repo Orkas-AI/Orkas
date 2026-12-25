@@ -1,4 +1,4 @@
-import { taskForPath, conversationFileInventory, invalidateTaskDeletions, type TaskOwnership } from './conversation_deletions';
+import { taskForPath, conversationFileInventory, invalidateTaskDeletions, isTaskTranscriptPath, type TaskOwnership } from './conversation_deletions';
 /**
  * Conversations (per-user) — CRUD + message reads.
  *
@@ -84,10 +84,10 @@ import {
 import {
   readConversationHistoryWindow,
   readConversationHistoryWindowAtMessage,
-  purgeConversationHistoryCache,
   readConversationHistoryPage,
   readConversationProcessPage,
 } from './conversation_history_cache';
+import { purgeMissingConversationHistoryCache } from './conversation-history-maintenance';
 
 const log = createLogger('chats');
 // A boot-time stale-state sweep may run twice: once before the first window
@@ -488,15 +488,34 @@ function _cleanConversation(c: Conversation): Conversation {
   return rest;
 }
 
+const CONVERSATION_EXTENSIONS = Symbol('conversationExtensions');
+type ConversationWithExtensions = Conversation & {
+  [CONVERSATION_EXTENSIONS]?: Record<string, unknown>;
+};
+
+function _storedConversation(c: ConversationWithExtensions) {
+  const { [CONVERSATION_EXTENSIONS]: extensions, ...fields } = c;
+  return { ...extensions, ...fields };
+}
+
 function _cleanConversationMeta(c: Conversation): Conversation {
   const out = _cleanConversation(c);
   delete out._sync_rev;
   delete out._sync_device_id;
-  return out;
+  return _storedConversation(out);
 }
 
+// Fields this version reads through the checks below, or derives and never stores.
+const KNOWN_CONVERSATION_FIELDS: ReadonlySet<string> = new Set([
+  'conversation_id', 'title', 'kind', 'agent_id', 'skill_id', 'session_id', 'created_at', 'updated_at',
+  'project_id', 'origin_auto_task_id', 'assistance', 'pinned_at', 'pin_state_updated_at', 'title_manually_set',
+  'restored_at', 'deleted_at', '_sync_deleted_files', 'agent_ids', 'commander_in_chat',
+  'participant_summary_updated_at', RECORD_SYNC_REV_FIELD, RECORD_SYNC_DEVICE_FIELD,
+  'processing', 'processing_since', 'last_active_at', 'task_links', '__proto__', 'constructor', 'prototype',
+]);
+
 function _normaliseConversation(raw: any, fallbackCid = ''): Conversation | null {
-  if (!raw || typeof raw !== 'object') return null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const cid = typeof raw.conversation_id === 'string' && safeId(raw.conversation_id)
     ? raw.conversation_id
     : (safeId(fallbackCid) ? fallbackCid : '');
@@ -505,7 +524,7 @@ function _normaliseConversation(raw: any, fallbackCid = ''): Conversation | null
     ? raw.created_at
     : (typeof raw.updated_at === 'string' && raw.updated_at ? raw.updated_at : nowIso());
   const updatedAt = typeof raw.updated_at === 'string' && raw.updated_at ? raw.updated_at : createdAt;
-  const out: Conversation = {
+  const out: ConversationWithExtensions = {
     conversation_id: cid,
     title: normaliseConversationTitle(raw.title),
     kind: typeof raw.kind === 'string' && raw.kind ? raw.kind : 'normal',
@@ -515,6 +534,12 @@ function _normaliseConversation(raw: any, fallbackCid = ''): Conversation | null
     created_at: createdAt,
     updated_at: updatedAt,
   };
+  // Preserve fields from local files written by a newer version. Keep them
+  // outside the public JSON shape until writing metadata back to disk.
+  // Hosted metadata has no local ownership or persistence contract here.
+  const extensions = Object.fromEntries(Object.entries(raw)
+    .filter(([key]) => !KNOWN_CONVERSATION_FIELDS.has(key) && !/^(?:web|shared|cloud)_/.test(key)));
+  if (Object.keys(extensions).length) out[CONVERSATION_EXTENSIONS] = extensions;
   if (typeof raw.project_id === 'string' && raw.project_id) out.project_id = raw.project_id;
   if (typeof raw.origin_auto_task_id === 'string' && raw.origin_auto_task_id) out.origin_auto_task_id = raw.origin_auto_task_id;
   const assistance = normalizeConversationAssistance(raw.assistance);
@@ -605,7 +630,10 @@ function _mergeWithWinningConversationFields(
   winner: Conversation,
   clearMissingWinnerFields = false,
 ): Conversation {
-  const out = { ...loser, ...winner };
+  const out: ConversationWithExtensions = { ...loser, ...winner };
+  const earlier = (loser as ConversationWithExtensions)[CONVERSATION_EXTENSIONS];
+  const later = (winner as ConversationWithExtensions)[CONVERSATION_EXTENSIONS];
+  if (earlier || later) out[CONVERSATION_EXTENSIONS] = { ...earlier, ...later };
   if (clearMissingWinnerFields) {
     for (const field of CLEARABLE_CONVERSATION_FIELDS) {
       if (!hasOwn(winner, field)) delete (out as any)[field];
@@ -615,7 +643,10 @@ function _mergeWithWinningConversationFields(
 }
 
 function _mergeWithWinningMetaFields(indexRow: Conversation, metaRow: Conversation): Conversation {
-  const out = { ...indexRow, ...metaRow };
+  const out: ConversationWithExtensions = { ...indexRow, ...metaRow };
+  const earlier = (indexRow as ConversationWithExtensions)[CONVERSATION_EXTENSIONS];
+  const later = (metaRow as ConversationWithExtensions)[CONVERSATION_EXTENSIONS];
+  if (earlier || later) out[CONVERSATION_EXTENSIONS] = { ...earlier, ...later };
   const metaPinClock = tsMs(metaRow.pin_state_updated_at);
   const indexPinClock = tsMs(indexRow.pin_state_updated_at);
   if (metaPinClock && metaPinClock >= indexPinClock && !hasOwn(metaRow, 'pinned_at')) {
@@ -1433,7 +1464,7 @@ async function _listConversationsUncached(
     const stale = lastActiveMs > 0 && (now - lastActiveMs) > STALE_MS;
     const [stateRes, membersRes, commRes] = await Promise.allSettled([
       stale ? Promise.resolve(null) : readState(userId, c.conversation_id, c.project_id ?? null),
-      summaryFresh ? Promise.resolve(null) : readMembers(userId, c.conversation_id, c.project_id ?? null),
+      summaryFresh ? Promise.resolve(null) : readMembers(userId, c.conversation_id, c.project_id ?? null, { strict: true }),
       // Substring scan of `<cid>.jsonl` for any `from:"commander"` line.
       // Cheaper than per-line JSON.parse and good enough — `commander` is
       // an actor id, never legitimately a free-form value of any other
@@ -1442,11 +1473,13 @@ async function _listConversationsUncached(
       // which is the conservative outcome: show commander when in doubt).
       summaryFresh ? Promise.resolve(null) : (async () => {
         const file = conversationMessageReadFile(userId, c.conversation_id, c.project_id ?? null);
-        if (!fs.existsSync(file)) return false;
         try {
           const text = await fsp.readFile(file, 'utf8');
           return /"from"\s*:\s*"commander"/.test(text);
-        } catch { return false; }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+          throw err;
+        }
       })(),
     ]);
     if (stale) {
@@ -1477,7 +1510,9 @@ async function _listConversationsUncached(
     } else if (!summaryFresh && c.agent_id) {
       agentIds = [c.agent_id];
     }
-    if (!summaryFresh) {
+    // A partial scan is usable for this list, but must not hide participants
+    // permanently by marking the incomplete summary as current.
+    if (!summaryFresh && membersRes.status === 'fulfilled' && commRes.status === 'fulfilled') {
       c.agent_ids = _normaliseAgentIds(agentIds);
       c.commander_in_chat = commanderInChat;
       c.participant_summary_updated_at = c.updated_at;
@@ -1905,7 +1940,7 @@ class ConversationIndexStore {
     if (appConversationRoot(this.userId, next.conversation_id)) {
       delete next.project_id;
       next.kind = 'app_task';
-      await writeJson(conversationLayout(this.userId, next.conversation_id).metaFile, next);
+      await writeJson(conversationLayout(this.userId, next.conversation_id).metaFile, _storedConversation(next));
       return;
     }
     const oldRoot = target.rootKey;
@@ -1995,7 +2030,7 @@ class ConversationIndexStore {
     const results = await Promise.allSettled(Array.from(rootKeys, async (rootKey) => {
       const rows = await this.readRoot(rootKey);
       const cleaned = pruneExpiredDeletedRecords(rows.map(_cleanConversation)) as Conversation[];
-      await writeJson(conversationIndexFile(this.userId, rootKey || null), cleaned);
+      await writeJson(conversationIndexFile(this.userId, rootKey || null), cleaned.map(_storedConversation));
     }));
     // A rejected sibling must not keep writing after rollback has begun.
     const failed = results.find((result) => result.status === 'rejected');
@@ -2041,7 +2076,7 @@ async function _writeConversationIndexes(
     await Promise.all(Array.from(roots, async (root) => {
       await writeJson(
         conversationIndexFile(userId, root || undefined),
-        root ? (projectRows.get(root) || []) : globalRows,
+        (root ? (projectRows.get(root) || []) : globalRows).map(_storedConversation),
       );
     }));
   } finally {
@@ -2492,7 +2527,7 @@ export async function moveConversationToProject(
     setConversationRelocationBlocked(userId, cid, true);
     let moved: RelocatedPaths[];
     try {
-      moved = relocateConversationIntoProject(userId, cid, projectId, { ..._cleanConversation(target.conversation) });
+      moved = relocateConversationIntoProject(userId, cid, projectId, _storedConversation(_cleanConversation(target.conversation)));
     } catch (err) {
       try { recoverConversationRelocation(userId, cid); }
       catch (recoveryErr) {
@@ -2519,7 +2554,7 @@ export async function moveConversationToProject(
 
     invalidateConversationProjectCache(userId, cid);
     setConversationRelocationBlocked(userId, cid, false);
-    await purgeConversationHistoryCache(userId, oldMessageFile);
+    void purgeMissingConversationHistoryCache(userId, oldMessageFile);
     invalidateLineCount(oldMessageFile);
     // A move rewrites both chat roots and can add the first conversation to a
     // brand-new project, which is exactly the source-layout change the chat
@@ -2565,7 +2600,7 @@ export async function moveConversationOutOfProject(
     setConversationRelocationBlocked(userId, cid, true);
     let moved: RelocatedPaths[];
     try {
-      moved = relocateConversationOutOfProject(userId, cid, projectId, { ..._cleanConversation(target.conversation) });
+      moved = relocateConversationOutOfProject(userId, cid, projectId, _storedConversation(_cleanConversation(target.conversation)));
     } catch (err) {
       try { recoverConversationRelocation(userId, cid); }
       catch (recoveryErr) {
@@ -2590,7 +2625,7 @@ export async function moveConversationOutOfProject(
 
     invalidateConversationProjectCache(userId, cid);
     setConversationRelocationBlocked(userId, cid, false);
-    await purgeConversationHistoryCache(userId, oldMessageFile);
+    void purgeMissingConversationHistoryCache(userId, oldMessageFile);
     invalidateLineCount(oldMessageFile);
     search.invalidateChatsIndex(userId);
     log.info(`conversation unfiled user=${maskId(userId)} cid=${maskId(cid)} pid=${maskId(projectId)} paths=${moved.length}`);
@@ -2638,7 +2673,6 @@ async function _purgeDeletedConversationFiles(userId: string, cid: string, owner
 
   // Purge main jsonl.
   const msgFile = conversationMessageFile(userId, cid, removed?.project_id ?? null);
-  await purgeConversationHistoryCache(userId, msgFile);
   try { await fsp.unlink(msgFile); } catch { /* ignore missing */ }
   invalidateLineCount(msgFile);
   await search.dropChatConversation(userId, cid);
@@ -2698,13 +2732,19 @@ async function _purgeDeletedConversationFiles(userId: string, cid: string, owner
   // Feature purgers clear caches/locks but older implementations were best
   // effort and resolved only the current write location. Verify the physical
   // inventory strictly before claiming durable deletion, including old copies.
+  const transcriptPaths = new Set([msgFile]);
   try {
-    for (const rel of physicalRoots) await fsp.rm(resolveCloudRelPath(userCloudRoot(userId), rel), { recursive: true, force: true });
+    for (const rel of physicalRoots) {
+      const file = resolveCloudRelPath(userCloudRoot(userId), rel);
+      await fsp.rm(file, { recursive: true, force: true });
+      if (isTaskTranscriptPath(rel)) transcriptPaths.add(file);
+    }
     await fsp.rm(conversationThinkingFile(userId, cid), { force: true });
   } catch (error) {
     log.warn('conversation physical deletion incomplete', { ...logErrorSummary(error) });
     throw new Error('delete_failed');
   }
+  for (const file of transcriptPaths) void purgeMissingConversationHistoryCache(userId, file);
   removeCodingDirectory(userId, cid);
   purgeConversationWorkspaceBinding(userId, cid);
   log.info(`deleted user=${userId} cid=${cid}`);
@@ -3310,7 +3350,10 @@ export async function sweepStaleProcessing(activeUserId?: string): Promise<{ swe
       const raw = JSON.parse(await fsp.readFile(file, 'utf8')) as StateFile;
       stateLoaded = true;
       if (raw?.status !== 'running') {
-        if (journalTracked) await untrackRunningConversation(uid, cid);
+        if (journalTracked && bus.isQuiescent(uid, cid)) {
+          await (await import('./group_chat/task_board')).publishInterruptedTasks(uid, cid);
+          if (bus.isQuiescent(uid, cid)) await untrackRunningConversation(uid, cid);
+        }
         return;
       }
       raw.in_flight = Array.isArray(raw.in_flight) ? raw.in_flight.filter(actor => typeof actor === 'string') : [];
@@ -3328,6 +3371,7 @@ export async function sweepStaleProcessing(activeUserId?: string): Promise<{ swe
         return;
       }
       if (journalTracked) tail.recovery.pendingFor = staleRecoveryIdentity(raw);
+      if (journalTracked) await (await import('./group_chat/task_board')).publishInterruptedTasks(uid, cid);
       const interruptedActors = await _unsettledStaleActors(uid, cid, raw);
       if (!journalTracked && interruptedActors.length) {
         // A missing/corrupt local journal provides no ownership proof. This

@@ -37,6 +37,7 @@ import {
 } from '../../features/connectors/tools-adapter';
 import { validateCustomTransport, validateDisplayName, CustomTransportError } from '../../features/connectors/custom-transport';
 import { requestInstallConfirm } from '../../features/connectors/install_confirm';
+import { withApprovalProgress } from './approval-timing';
 import { requestActionConfirm, connectorAccountKey, type AppUsageScope } from '../../features/connectors/action_confirm';
 import { connectorActionRisk, isConnectorActionBlocked } from '../../features/connectors/action_policy';
 import { observeTaskDraftResult } from '../../features/connectors/task-created-drafts';
@@ -242,7 +243,8 @@ function createListConnectorToolsTool(opts: ConnectorMetaToolsOpts): AgentTool {
       const requestedTool = params.tool_name || '';
       const visible = await resolveVisibleConnectors(opts.userId);
       _recordVisibleConnectorDisplayNames(opts, visible);
-      if (params.query) {
+      const match = cid ? visible.find(v => v.instance.id === cid) : undefined;
+      if (params.query || (match && match.tools.length === 0)) {
         try {
           const result = discover(visible, params);
           const content = JSON.stringify(result, null, 2);
@@ -268,7 +270,6 @@ function createListConnectorToolsTool(opts: ConnectorMetaToolsOpts): AgentTool {
           : 'No connectors are currently visible to this Agent. Ask the user to select or enable one.';
         return { content };
       }
-      const match = visible.find((v) => v.instance.id === cid);
       if (!match) {
         // resolveVisibleConnectors already filters to `status.kind === 'connected'`, so a miss
         // here means either the id is wrong OR the connector went disconnected between block
@@ -278,15 +279,6 @@ function createListConnectorToolsTool(opts: ConnectorMetaToolsOpts): AgentTool {
           'E_CONNECTOR_NOT_VISIBLE',
           `connector "${cid}" is not currently available. Call \`list_connector_tools\` without connector_id to refresh valid ids; if it was available a moment ago, ask the user to refresh it in the Connectors panel.`,
         );
-      }
-      if (!match.tools.length) {
-        if (Array.isArray(match.instance.enabled_subtools) && match.instance.enabled_subtools.length === 0) {
-          return { content: `All actions for connector "${cid}" are disabled. Check its action settings in the Connectors panel.` };
-        }
-        if (match.instance.tools_cache.length === 0) {
-          return { content: `Connector "${cid}" has no cached actions. Ask the user to refresh it from the Connectors panel.` };
-        }
-        return { content: `Connector "${cid}" currently has no available actions.` };
       }
       if (requestedTool) {
         const tool = match.tools.find((t) => t.name === requestedTool);
@@ -316,7 +308,7 @@ function createCallConnectorToolTool(opts: ConnectorMetaToolsOpts): AgentTool {
   return {
     name: 'call_connector_tool',
     description:
-      'Invoke a connector action using the schema returned by list_connector_tools. ' + discoveryContract.callSuitability + ' A successful tool call confirms transport only; claim an external side effect completed only when the returned response explicitly confirms it.',
+      'Invoke a connector action using the schema returned by list_connector_tools. ' + discoveryContract.callSuitability + ' Invoke custom connector actions directly, outside run_program. A successful tool call confirms transport only; claim an external side effect completed only when the returned response explicitly confirms it.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -408,8 +400,9 @@ function createCallConnectorToolTool(opts: ConnectorMetaToolsOpts): AgentTool {
         const draftScope = !opts.appUsage && !match.instance.composio_grant && opts.cid
           ? { uid: opts.userId, cid: opts.cid, connectorId: cid, accountKey: connectorAccountKey(match.instance) } : undefined;
         const actionRisk = connectorActionRisk(match.instance, toolMatch, normalizedArgs, draftScope);
-        if (actionRisk.risk === 'H' || actionRisk.risk === 'D') {
-          const approved = await requestActionConfirm({
+        const risk = actionRisk.risk;
+        if (risk === 'H' || risk === 'D') {
+          const approved = await withApprovalProgress(ctx, 'Waiting for user approval for the connector action', onWaiting => requestActionConfirm({
             userId: opts.userId,
             cid: opts.cid,
             appUsage: opts.appUsage,
@@ -422,16 +415,12 @@ function createCallConnectorToolTool(opts: ConnectorMetaToolsOpts): AgentTool {
             accountLabel: match.instance.composio_grant?.account_label
               || match.instance.oauth_grant?.account_label,
             toolName,
-            risk: actionRisk.risk,
+            risk,
             sensitiveOperation: actionRisk.sensitive_operation,
             args: normalizedArgs,
             signal: ctx.signal,
-            onWaiting: elapsedMs => ctx.emitProgress?.({
-              phase: 'permission',
-              message: 'Waiting for user approval for the connector action',
-              data: { heartbeat: true, userAction: true, elapsedMs, timeoutMs: elapsedMs + 60_000 },
-            }),
-          });
+            onWaiting,
+          }));
           if (!approved) {
             return errResult(
               ctx.signal?.aborted ? 'E_TOOL_CALL_CANCELLED' : 'E_CONNECTOR_CONFIRMATION_DENIED',

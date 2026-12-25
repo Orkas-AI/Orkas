@@ -108,7 +108,8 @@ describe('contexts › path safety', () => {
     const originalWrite = fs.writeFileSync;
     const write = vi.spyOn(mutableFs, 'writeFileSync').mockImplementation(((file: fs.PathOrFileDescriptor, data: any, options: any) => {
       const written = typeof file === 'string' ? path.join(fs.realpathSync(path.dirname(file)), path.basename(file)) : String(file);
-      if (written === target || written.startsWith(target + '.')) {
+      const staged = typeof file === 'number' && String(data) === 'New complete procedure';
+      if (staged || written === target || written.startsWith(target + '.')) {
         originalWrite(file, String(data).slice(0, 7), options);
         throw Object.assign(new Error('controlled short write'), { code: 'ENOSPC' });
       }

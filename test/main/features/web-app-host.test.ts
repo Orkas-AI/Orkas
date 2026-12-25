@@ -149,6 +149,12 @@ describe('Web host reuses owning services', () => {
     connector.instances[0].enabled_subtools = ['read_0'];
     expect(JSON.parse((await invoke({ query: 'overdue invoices' })).content)).toMatchObject({ tools: [], search: { searched_tools: 1 }, guidance: expect.any(String) });
     expect(await invoke({ connector_id: 'custom-search', tool_name: target.name })).toMatchObject({ isError: true });
+    connector.instances[0].enabled_subtools = [];
+    const disabled = await invoke({ connector_id: 'custom-search', query: 'overdue invoices' });
+    expect(disabled.isError).not.toBe(true);
+    expect(JSON.parse(disabled.content)).toMatchObject({ action_catalog: 'disabled', tools: [] });
+    expect(connector.call).not.toHaveBeenCalled();
+    expect(connector.approve).not.toHaveBeenCalled();
     expect(await invoke({ query: ' ' })).toMatchObject({ isError: true });
   });
 

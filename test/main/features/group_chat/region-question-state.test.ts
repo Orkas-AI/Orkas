@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   createDraft, saveRegion, deleteRegion, sealDraft, acceptBatch, rejectBatch,
   markAcceptanceUnknown, claimItem, settleItem, retryItem, recoverBatch, cancelBatch,
-  readBatch, canLocateRegion, RegionStateError, cancelQueuedItem,
+  readBatch, batchForStorage, continueItem, canLocateRegion, RegionStateError, cancelQueuedItem,
   type Region, type RegionSource,
 } from '../../../../src/main/features/group_chat/region-question-state';
 
@@ -35,9 +35,25 @@ describe('region-question state contract (not bus/document integration)', () => 
     expect(stopped.items[0].status).toBe('cancelled');
     expect(stopped.items[0].attempts).toBe(1);
     expect(readBatch(JSON.parse(JSON.stringify(stopped)))).toEqual(stopped);
-    expect(() => retryItem(stopped, 'region-a')).toThrow(code('item_not_failed'));
+    expect(() => retryItem(stopped, 'region-a', 'attempt-a')).toThrow(code('item_not_failed'));
     const legacy = { ...stopped, items: [{ ...stopped.items[0], status: 'failed' as const }] };
-    expect(() => retryItem(legacy, 'region-a')).toThrow(code('item_not_failed'));
+    expect(() => retryItem(legacy, 'region-a', 'attempt-a')).toThrow(code('item_not_failed'));
+  });
+  it('keeps a repaired wait nonretryable on downgrade and rejects an old reply once the same task continues', () => {
+    const failed = settleItem(start(), 'region-a', 'attempt-a',
+      { status: 'failed', errorCode: 'execution_failed', replyMessageId: 'legacy-ask' });
+    const original = { taskId: 'task-a', turnId: 'attempt-a' };
+    const waiting = settleItem(failed, 'region-a', 'attempt-a', { status: 'waiting_input', replyMessageId: 'legacy-ask' }, original, true);
+    const record = JSON.parse(JSON.stringify(batchForStorage(waiting)));
+    expect(record.items[0].status).toBe('cancelled');
+    expect(readBatch(record)).toEqual(waiting);
+    expect(readBatch({ ...record, cancelled: true }).items[0].status).toBe('cancelled');
+
+    const continued = continueItem(readBatch(record), 'region-a', 'attempt-a', original, 'turn-b');
+    expect(() => settleItem(continued, 'region-a', 'attempt-a', { status: 'completed', replyMessageId: 'old-result' }))
+      .toThrow(code('stale_attempt'));
+    expect(settleItem(continued, 'region-a', 'attempt-a', { status: 'completed', replyMessageId: 'new-result' },
+      { taskId: 'task-a', turnId: 'turn-b' }).items[0]).toMatchObject({ status: 'completed', attempts: 1, replyMessageId: 'new-result' });
   });
   it('cancels only the selected queued item without cancelling siblings or enabling replay', () => {
     const d = saveRegion(draft(), 1, region('region-b'));
@@ -48,7 +64,7 @@ describe('region-question state contract (not bus/document integration)', () => 
     expect(cancelled.cancelled).not.toBe(true);
     expect(cancelQueuedItem(cancelled, 'region-b')).toEqual(cancelled);
     expect(() => claimItem(cancelled, 'region-b', 'attempt-b')).toThrow(code('item_not_queued'));
-    expect(() => retryItem(cancelled, 'region-b')).toThrow(code('item_not_failed'));
+    expect(() => retryItem(cancelled, 'region-b', 'attempt-b')).toThrow(code('item_not_failed'));
     expect(running.items[1].status).toBe('queued');
   });
   it('edits and deletes by stable identity without mutating inputs or renumbering siblings', () => {
@@ -134,7 +150,7 @@ describe('region-question state contract (not bus/document integration)', () => 
       .toThrow(code('stale_attempt'));
     const done = settleItem(b, 'region-a', 'attempt-a', { status: 'completed', replyMessageId: 'reply-a' });
     expect(done.items[0]).toMatchObject({ status: 'completed', attempts: 1, replyMessageId: 'reply-a' });
-    expect(() => retryItem(done, 'region-a')).toThrow(code('item_not_failed'));
+    expect(() => retryItem(done, 'region-a', 'attempt-a')).toThrow(code('item_not_failed'));
     expect(() => settleItem(done, 'region-a', 'attempt-a', { status: 'failed', errorCode: 'provider_error' }))
       .toThrow(code('stale_attempt'));
   });
@@ -143,7 +159,7 @@ describe('region-question state contract (not bus/document integration)', () => 
     let b = acceptBatch(sealDraft(d, 2, 'batch-a').batch, 'message-a');
     b = settleItem(claimItem(b, 'region-a', 'attempt-a'), 'region-a', 'attempt-a', { status: 'completed', replyMessageId: 'reply-a' });
     b = settleItem(claimItem(b, 'region-b', 'attempt-b'), 'region-b', 'attempt-b', { status: 'failed', errorCode: 'provider_error' });
-    const retried = retryItem(b, 'region-b');
+    const retried = retryItem(b, 'region-b', 'attempt-b');
     expect(retried.items[0]).toEqual(b.items[0]);
     expect(retried.items[1]).toMatchObject({ status: 'queued', attempts: 1 });
     expect(retried.acceptance).toEqual(b.acceptance);
@@ -156,7 +172,7 @@ describe('region-question state contract (not bus/document integration)', () => 
     const recovered = recoverBatch(start());
     expect(recovered.items[0].status).toBe('uncertain');
     expect(recovered.items[0].attemptId).toBe('attempt-a');
-    expect(() => retryItem(recovered, 'region-a')).toThrow(code('item_not_failed'));
+    expect(() => retryItem(recovered, 'region-a', 'attempt-a')).toThrow(code('item_not_failed'));
     expect(() => claimItem(recovered, 'region-a', 'attempt-b')).toThrow(code('item_not_queued'));
   });
   it('cancellation blocks queued work and retains running uncertainty; a later receipt can settle it', () => {
@@ -164,7 +180,7 @@ describe('region-question state contract (not bus/document integration)', () => 
     const b = claimItem(acceptBatch(sealDraft(d, 2, 'batch-a').batch, 'message-a'), 'region-a', 'attempt-a');
     const stopped = cancelBatch(b);
     expect(stopped.items.map(i => i.status)).toEqual(['uncertain', 'cancelled']);
-    expect(() => retryItem(stopped, 'region-b')).toThrow(code('batch_cancelled'));
+    expect(() => retryItem(stopped, 'region-b', 'attempt-b')).toThrow(code('batch_cancelled'));
     const settled = settleItem(stopped, 'region-a', 'attempt-a', { status: 'completed', replyMessageId: 'reply-a' });
     expect(settled.items.map(i => i.status)).toEqual(['completed', 'cancelled']);
   });

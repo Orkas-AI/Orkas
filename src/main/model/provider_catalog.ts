@@ -222,6 +222,31 @@ const PI_MODEL_TEMPLATE_ALIAS_LABEL: Readonly<Record<string, Readonly<Record<str
   },
 };
 
+// pi-ai 1.11 removed this direct Z.ai entry. Keep its last shipped request
+// metadata while the model is selectable, including the GLM-5.1 upgrade alias.
+const ZAI_GLM_52_COMPAT_MODEL: Model<'openai-completions'> = {
+  id: 'glm-5.2',
+  name: 'GLM-5.2',
+  api: 'openai-completions',
+  provider: 'zai',
+  baseUrl: 'https://api.z.ai/api/coding/paas/v4',
+  reasoning: true,
+  input: ['text'],
+  cost: { input: 1.4, output: 4.4, cacheRead: 0.26, cacheWrite: 0 },
+  contextWindow: 1_000_000,
+  maxTokens: 131_072,
+  thinkingLevelMap: { off: 'none', minimal: null, low: null, medium: null, high: 'high', xhigh: null, max: 'max' },
+  compat: {
+    supportsStore: false,
+    supportsReasoningEffort: true,
+    maxTokensField: 'max_tokens',
+    thinkingFormat: 'zai',
+    supportsStrictMode: true,
+    zaiToolStream: true,
+  },
+  type: 'chat',
+};
+
 const MODEL_UPGRADE_ALIAS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   anthropic: {
     'claude-opus-4-7': 'claude-opus-5',
@@ -520,15 +545,19 @@ export function resolveConfiguredPiModel(
   const configuredModels = curatedModelsFor(requestedProviderId);
   const configured = configuredModels.find((m) => m.id === requestedModelId);
   const exact = safeGetPiModel(catalog, catalogProviderId, requestedModelId);
-  if (exact) {
+  const preserved = !exact && configured && requestedProviderId === 'zai' && requestedModelId === ZAI_GLM_52_COMPAT_MODEL.id
+    ? cloneModelWithId(ZAI_GLM_52_COMPAT_MODEL, requestedModelId, configured.name)
+    : undefined;
+  const model = exact || preserved;
+  if (model) {
     return {
-      model: applyMinimaxFlashControls(applyConfiguredModelOverrides(exact, configured), requestedProviderId),
+      model: applyMinimaxFlashControls(applyConfiguredModelOverrides(model, configured), requestedProviderId),
       requestedProviderId,
       requestedModelId,
       catalogProviderId,
       templateModelId: requestedModelId,
-      isConfiguredFallback: false,
-      needsCustomModel: catalogProviderId !== requestedProviderId || hasConfiguredModelOverrides(configured),
+      isConfiguredFallback: !exact,
+      needsCustomModel: !exact || catalogProviderId !== requestedProviderId || hasConfiguredModelOverrides(configured),
     };
   }
 
@@ -552,9 +581,9 @@ export function resolveConfiguredPiModel(
   }
 
   // A manually entered OpenRouter slug may be newer than pi-ai's generated
-  // catalog. Clone only the relay protocol/base URL from Auto Router and keep
-  // the fallback text-only; exact SDK entries above retain their richer image
-  // and token metadata as soon as pi-ai knows the model.
+  // catalog. Auto Router's output ceiling does not describe an unknown slug.
+  // Preserve the existing text-only fallback and output limit; exact SDK
+  // entries above retain their own image and token metadata.
   if (!configured && requestedProviderId === 'openrouter' && isValidOpenRouterModelId(requestedModelId)) {
     const template = safeGetPiModel(catalog, catalogProviderId, 'openrouter/auto');
     if (template) {
@@ -562,6 +591,7 @@ export function resolveConfiguredPiModel(
         model: {
           ...cloneModelWithId(template, requestedModelId, requestedModelId),
           input: ['text'],
+          maxTokens: 4_096,
         },
         requestedProviderId,
         requestedModelId,

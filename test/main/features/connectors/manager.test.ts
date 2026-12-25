@@ -2146,29 +2146,40 @@ describe('features/connectors/manager authorization recovery', () => {
     });
   });
 
-  it('uses GitHub install first and clears reauthorize hints after a local disconnect', async () => {
+  // GitHub opens only the installation's settings page, with no way back to Orkas, when the App
+  // install URL is used for an App that is already installed. This device cannot know whether the
+  // App was installed by an unfinished first connect, before a local disconnect, or from another
+  // device or account, so every GitHub connect starts at user authorization; Server sends the
+  // browser on to the install page when the authorized user has no installation.
+  it('starts every GitHub connect at user authorization, including retries and reconnects', async () => {
     const startOAuth = vi.fn(async () => githubGrant());
     mocks.oauth.startOAuth = startOAuth;
+    const startedAtUserAuthorization = () => expect(startOAuth).toHaveBeenLastCalledWith(
+      TEST_UID,
+      expect.objectContaining({ id: 'github' }),
+      { reauthorize: true },
+    );
 
     const registry = await import('../../../../src/main/features/connectors/registry');
     const manager = await import('../../../../src/main/features/connectors/manager');
 
+    // A first connect whose browser callback never arrived leaves no local connection.
+    startOAuth.mockRejectedValueOnce(new Error('OAuth flow timed out'));
+    await expect(manager.connectViaOAuth(TEST_UID, 'github')).rejects.toThrow('OAuth flow timed out');
+    startedAtUserAuthorization();
+    expect(registry.load(TEST_UID).connections.github).toBeUndefined();
+
     await manager.connectViaOAuth(TEST_UID, 'github');
-    expect(startOAuth).toHaveBeenLastCalledWith(
-      TEST_UID,
-      expect.objectContaining({ id: 'github' }),
-      { reauthorize: false },
-    );
-    expect(registry.shouldReauthorize(TEST_UID, 'github')).toBe(true);
+    startedAtUserAuthorization();
+    expect(registry.load(TEST_UID).connections.github).toBeDefined();
+    // Older app versions on the account's other devices still read this synced hint to skip the
+    // install URL, so a successful connect keeps writing it.
+    expect(registry.load(TEST_UID).oauth_hints?.github).toEqual({ reauthorize: true });
 
     await manager.removeInstance(TEST_UID, 'github');
-    expect(registry.shouldReauthorize(TEST_UID, 'github')).toBe(false);
     await manager.connectViaOAuth(TEST_UID, 'github');
-    expect(startOAuth).toHaveBeenLastCalledWith(
-      TEST_UID,
-      expect.objectContaining({ id: 'github' }),
-      { reauthorize: false },
-    );
+    startedAtUserAuthorization();
+    expect(startOAuth).toHaveBeenCalledTimes(3);
   });
 
   it('returns from beginOAuthConnect before callback completion and pushes the eventual result', async () => {

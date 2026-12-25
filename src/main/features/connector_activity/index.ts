@@ -812,7 +812,10 @@ async function tickActivity(uid: string, onStart?: CheckStarted): Promise<CheckA
       const state = interruptActivityRun(before, now);
       return { state, value: state };
     });
-    if (!lastCardCompaction || lastCardCompaction.uid !== uid || now - lastCardCompaction.at >= CARD_COMPACTION_INTERVAL_MS) {
+    // Only a device with an enabled history can have obsolete activity cards.
+    const everEnabled = state.enabled || !!state.settingsVersions?.enabled || state.history.length > 0;
+    if (everEnabled && (!lastCardCompaction || lastCardCompaction.uid !== uid
+        || now - lastCardCompaction.at >= CARD_COMPACTION_INTERVAL_MS)) {
       lastCardCompaction = { uid, at: now };
       void compactLocalActivityCardFiles(uid, isCurrent, state.clearedAt)
         .catch(() => log.warn('obsolete activity card cleanup will retry'));

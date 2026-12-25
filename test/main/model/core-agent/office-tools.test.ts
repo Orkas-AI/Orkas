@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
-import * as fs from 'node:fs';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import AdmZip from 'adm-zip';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { markProgrammaticToolCallState } from '../../../../src/core-agent/src/tools/run-program';
 
 // The access setting reads files outside the workspace by; null cannot be read, which keeps
 // reads to the workspace, as for a user who chose that.
@@ -24,6 +26,7 @@ const h = vi.hoisted(() => ({
   runOfficeCli: vi.fn(),
   closeOfficeFile: vi.fn(),
   renderOfficePageToPng: vi.fn(),
+  countWordPreviewPages: vi.fn(),
 }));
 
 vi.mock('../../../../src/main/features/user_workspace', () => ({
@@ -51,6 +54,7 @@ vi.mock('../../../../src/main/features/office/office_engine', () => {
 });
 vi.mock('../../../../src/main/features/office/office_page_renderer', () => ({
   renderOfficePageToPng: (...args: unknown[]) => h.renderOfficePageToPng(...args),
+  countWordPreviewPages: (...args: unknown[]) => h.countWordPreviewPages(...args),
 }));
 vi.mock('../../../../src/main/logger', () => ({
   createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
@@ -71,7 +75,7 @@ import * as officeLocks from '../../../../src/main/util/locks';
 
 describe('Office built-in tools', () => {
   let tmpDir = '';
-  let onFileWritten: ReturnType<typeof vi.fn>;
+  let onFileWritten: ReturnType<typeof vi.fn<(absPath: string) => void>>;
   let produced: Set<string>;
 
   beforeEach(() => {
@@ -85,6 +89,7 @@ describe('Office built-in tools', () => {
     h.closeOfficeFile.mockReset();
     h.renderOfficePageToPng.mockReset();
     h.renderOfficePageToPng.mockResolvedValue(Buffer.from('png-bytes'));
+    h.countWordPreviewPages.mockReset();
     h.runOfficeCli.mockImplementation(async (args: string[]) => {
       if (args[0] === 'create' && args[1]) {
         fs.mkdirSync(path.dirname(args[1]), { recursive: true });
@@ -120,20 +125,18 @@ describe('Office built-in tools', () => {
 
   it('advertises the native DOCX header/footer creation boundary', () => {
     const definition = getTool('edit_office').inputSchema as any;
-    const type = definition.properties.operations.items.properties.type.description;
-    expect(type).toMatch(/header/);
-    expect(type).toMatch(/footer/);
-    expect(type).toContain('parent "/"');
-    expect(type).toContain('text/align');
+    const fields = definition.properties.operations.items.properties;
+    expect(fields.type.description).toMatch(/DOCX[^.]*header\/footer/);
+    expect(fields.parent.description).toMatch(/header\/footer: "\/"/);
+    expect(fields.props.description).toMatch(/header\/footer: text\/align/);
   });
 
   it('advertises the requester-confirmed footnote, chart range and title wording (2026-12-05)', () => {
     const edit = getTool('edit_office').inputSchema as any;
-    expect(edit.properties.operations.items.properties.type.description).toBe(
-      'DOCX p/table/picture/header/footer/footnote; header/footer use parent "/" and props text/align; '
-      + 'footnote uses the cited paragraph as parent (in a table, the cell\'s paragraph, e.g. /body/tbl[1]/tr[2]/tc[3]/p[1]) '
-      + 'and props text. XLSX cell/table/chart/picture; '
-      + 'PPTX shape/textbox/picture/chart/table/slide.');
+    const fields = edit.properties.operations.items.properties;
+    expect(fields.type.description).toMatch(/DOCX[^.]*\bfootnote\b/);
+    expect(fields.parent.description).toMatch(/footnote: cited paragraph.*\/body\/tbl\[1\]\/tr\[2\]\/tc\[3\]\/p\[1\]/i);
+    expect(fields.props.description).toMatch(/footnote: text/i);
     const chart = (getTool('create_xlsx').inputSchema as any).properties.sheets.items.properties.charts.items.properties;
     expect(chart.dataRange.description).toBe(
       'Value columns with their header row, e.g. "Trend!B1:C32"; headers name series. Keep the category column out; pass it as categories.');
@@ -164,6 +167,11 @@ describe('Office built-in tools', () => {
 
   function ctx(overrides: Record<string, unknown> = {}) {
     return { workingDir: h.workspace, state: {}, ...overrides } as any;
+  }
+
+  // A run_program child call, which still receives the JSON node tree.
+  function programCtx() {
+    return ctx({ state: markProgrammaticToolCallState({}) });
   }
 
   it('refuses malformed, out-of-scope and stale append probes before native execution', async () => {
@@ -308,6 +316,7 @@ describe('Office built-in tools', () => {
   ])('rejects a DOCX with malformed $field before creating or reserving it', async ({ content, field }) => {
     const input = { path: 'correctable.docx', preview: false };
     const result = await getTool('create_docx').execute({ ...input, ...content }, ctx());
+    if (field === 'paragraphs') expect(JSON.parse(result.content).message).toContain('array of objects with a text string');
     expect(result.isError).toBe(true);
     expect(JSON.parse(result.content)).toMatchObject({ code: 'E_BAD_INPUT',
       issues: expect.arrayContaining([expect.objectContaining({ field })]),
@@ -428,6 +437,7 @@ describe('Office built-in tools', () => {
     const published = onFileWritten.mock.calls[0][0];
     expect(published).not.toBe(final);
     expect(fs.readFileSync(published, 'utf8')).toBe('created-office-file');
+    expect(h.closeOfficeFile.mock.calls.some(([file]) => file === final)).toBe(false);
   });
 
   it.each(['docx', 'xlsx', 'pptx'])('preserves a late independent %s edit-copy destination', async extension => {
@@ -1081,6 +1091,8 @@ describe('Office built-in tools', () => {
     });
     expect(Object.keys(schema.properties)).toEqual(['path', 'retry_of', 'sheets', 'preview']);
     const sheetProps = schema.properties.sheets.items.properties;
+    expect(sheetProps.rows.description).toMatch(/one.*array.*per row/i);
+    expect(sheetProps.rows.items.items.properties.merge.description).toMatch(/"false".*anchor/i);
     const cellObjectSchema = sheetProps.rows.items.items;
     const cellProps = cellObjectSchema.properties;
     const chartProps = sheetProps.charts.items.properties;
@@ -1777,6 +1789,57 @@ describe('Office built-in tools', () => {
       .toBe(false);
   });
 
+  it('rejects conflicting or malformed read scopes before reading any part of a workbook', async () => {
+    const file = path.join(h.workspace, 'source.xlsx');
+    fs.writeFileSync(file, 'fixture');
+    const read = getTool('office_read');
+    const outline = await read.execute({ path: file, mode: 'outline', targets: ['/Q1/B3'] }, ctx());
+    expect(outline.isError).toBe(true);
+    expect(outline.content).toMatch(/outline.*targets.*text/i);
+    for (const input of [
+      { targets: [] }, { mode: 'unknown', targets: ['/Q1/B3'] },
+      { targets: ['/Q1/B3', '/Q1/XFE1'] }, { mode: 'text', targets: ['/Q1/cell[B3]'] },
+      { mode: 'text', targets: ['/Q1/B3', '--save=invalid'] },
+    ]) {
+      const result = await read.execute({ path: file, ...input }, ctx());
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain('E_BAD_INPUT');
+    }
+    expect(h.runOfficeCli).not.toHaveBeenCalled();
+  });
+
+  it('reports partial and failed text targets without substituting a full read', async () => {
+    const file = path.join(h.workspace, 'source.xlsx');
+    fs.writeFileSync(file, 'fixture');
+    const read = getTool('office_read');
+    h.runOfficeCli.mockImplementation(async (args: string[]) => args.includes('/Q1/B3')
+      ? { code: 0, stdout: 'B3=42', stderr: '' }
+      : { code: 1, stdout: '', stderr: 'sheet not found' });
+    const partial = await read.execute({ path: file, targets: ['/Q1/B3', '/Absent/B3'] }, ctx());
+    expect(partial.isError).not.toBe(true);
+    expect(partial.content.split('\n')).toEqual(['status: partial', '[/Q1/B3]', 'B3=42', '[/Absent/B3] error: sheet not found']);
+    const failed = await read.execute({ path: file, mode: 'text', targets: ['/Absent/B3'] }, ctx());
+    expect(failed.isError).toBe(true);
+    expect(failed.content.split('\n')).toEqual(['status: failed', '[/Absent/B3] error: sheet not found']);
+  });
+
+  it('shares the native text read budget across selected paths and closes on cancellation', async () => {
+    const file = path.join(h.workspace, 'source.xlsx');
+    fs.writeFileSync(file, 'fixture');
+    const read = getTool('office_read');
+    const input = { path: file, targets: ['/Q1/B3', '/Q1/B4'] };
+    h.runOfficeCli.mockResolvedValue({ code: 0, stdout: 'B3=春', stderr: '' });
+    await read.execute(input, ctx());
+    const [first, second] = h.runOfficeCli.mock.calls.map(([, options]) => options);
+    expect(first.maxOutputBytes).toBe(16 * 1024 * 1024);
+    expect(second.maxOutputBytes).toBe(first.maxOutputBytes - Buffer.byteLength('B3=春'));
+    expect(second.timeoutMs).toBeLessThanOrEqual(first.timeoutMs);
+    h.runOfficeCli.mockRejectedValueOnce(new OfficeCliError('E_OFFICE_ABORTED', 'cancelled'));
+    await expect(read.execute(input, ctx())).rejects.toMatchObject({ code: 'E_OFFICE_ABORTED' });
+    expect(h.runOfficeCli).toHaveBeenCalledTimes(3);
+    expect(h.closeOfficeFile).toHaveBeenCalledTimes(2);
+  });
+
   it('reads every supported mode with positional argv tokens and rejects option injection', async () => {
     const file = path.join(h.workspace, 'existing.docx');
     fs.writeFileSync(file, 'fixture');
@@ -1799,14 +1862,9 @@ describe('Office built-in tools', () => {
       unread_sections: ['/body', '/footnotes', '/endnotes'], sections: [{ target: '/body', content: 'ok', status: 'partial' },
         { target: '/footnotes', status: 'unavailable' }, { target: '/endnotes', status: 'unavailable' }] });
     expect(outline.content).toBe('ok');
-    expect(JSON.parse(get.content)).toEqual({
-      status: 'complete',
-      results: [{ target: '/body/p[1]', ok: true, data: 'ok' }],
-    });
-    expect(JSON.parse(query.content)).toEqual({
-      status: 'complete',
-      results: [{ target: 'p.title', ok: true, data: 'ok' }],
-    });
+    // Non-JSON engine output is passed through as the target's data.
+    expect(get.content).toBe('ok');
+    expect(query.content).toBe('ok');
     expect(queryWithoutTargets).toMatchObject({ isError: true });
     expect(queryWithoutTargets.content).toContain('requires at least one entry in `targets`');
     expect(injected).toMatchObject({ isError: true });
@@ -1979,6 +2037,77 @@ describe('Office built-in tools', () => {
     expect(onFileWritten).not.toHaveBeenCalled();
   });
 
+  it('keeps a complete worksheet inline with every address and value, and still stores larger results', async () => {
+    const file = path.join(h.workspace, 'records.xlsx');
+    fs.writeFileSync(file, 'fixture');
+    const rows = Array.from({ length: 50 }, (_, i) => ({
+      type: 'row', path: `/Q1/row[${i + 1}]`, childCount: 5, children: [...'ABCDE'].map(col => ({
+        path: `/Q1/${col}${i + 1}`, type: 'cell', text: `item ${col}-${i + 1}`, preview: col + (i + 1),
+        format: { type: 'String' }, children: [], childCount: 0,
+      })),
+    }));
+    const sheet = { type: 'sheet', path: '/Q1', preview: 'Q1', childCount: 50, children: rows };
+    const stdout = JSON.stringify({ success: true, data: { matches: 1, results: [sheet] } });
+    h.runOfficeCli.mockResolvedValue({ code: 0, stdout, stderr: '' });
+    const dir = path.join(tmpDir, 'result-store');
+    const read = (maxInlineTokens: number, context = ctx()) => wrapToolWithCap(getTool('office_read'), { maxInlineTokens, toolResultsDir: dir })
+      .execute({ path: file, mode: 'get', targets: ['/Q1'] }, context);
+    const inline = await read(10_000);
+    expect(inline.persistedOutput).toBeUndefined();
+    const lines = inline.content.split('\n');
+    expect(lines[0]).toBe('/Q1 sheet');
+    expect(lines.slice(1)).toEqual(rows.map((row, i) =>
+      `  /Q1/row[${i + 1}] row: ` + [...'ABCDE'].map(col => `${col}${i + 1}=item ${col}-${i + 1}`).join(' | ')));
+    const program = await read(10_000, programCtx());
+    expect(JSON.parse(program.content).results[0].data.results[0]).toEqual({ ...sheet, children: rows.map(row => ({
+      ...row, children: row.children.map(({ path, type, text }) => ({ path, type, text })),
+    })) });
+    expect(inline.content.length).toBeLessThan(program.content.length / 2);
+    const limited = await read(1000);
+    expect(limited.persistedOutput).toBeDefined();
+    expect(fs.readFileSync(limited.persistedOutput!.path, 'utf8')).toBe(inline.content);
+  });
+
+  it.each(['get', 'query'])('keeps typed values, formulas, meaningful previews and children in XLSX %s', async mode => {
+    const file = path.join(h.workspace, 'audit.xlsx');
+    fs.writeFileSync(file, 'fixture');
+    const plain = { type: 'cell', path: '/Q1/A1', text: '001', preview: 'A1', childCount: 0, children: [],
+      format: { type: 'String', ...(mode === 'query' ? { value: '001' } : {}) } };
+    const number = { ...plain, path: '/Q1/B1', preview: '1.00', text: '1',
+      format: { type: 'Number', value: '1', formula: 'SUM(A2:A3)', cachedValue: '1', computedValue: '1', evaluated: true } };
+    const styled = { ...plain, path: '/Q1/C1', preview: 'C1', format: { type: 'String', bold: true } };
+    const nested = { ...plain, path: '/Q1/D1', preview: 'D1', childCount: 1, children: [{ type: 'note', text: 'keep' }] };
+    const raw = { ...plain, path: '/Q1/E1', preview: 'E1', format: { type: 'String', value: 'raw' } };
+    const empty = { ...plain, path: '/Q1/F1', preview: 'F1', text: '', format: { type: 'Number', empty: true } };
+    const cells = [plain, number, styled, nested, raw, empty];
+    const results = mode === 'query' ? cells : [{ type: 'range', path: '/Q1/A1:F1', children: cells }];
+    h.runOfficeCli.mockResolvedValue({ code: 0, stderr: '', stdout: JSON.stringify({ success: true, data: { results } }) });
+    const read = async (path: string) => JSON.parse((await getTool('office_read').execute({
+      path, mode, targets: [mode === 'query' ? 'cell' : '/Q1/A1:F1'],
+    }, programCtx())).content).results[0].data.results;
+    const data = await read(file);
+    expect(mode === 'query' ? data : data[0].children).toEqual([
+      { type: 'cell', path: '/Q1/A1', text: '001' },
+      { type: 'cell', path: '/Q1/B1', text: '1', preview: '1.00', format: number.format },
+      { type: 'cell', path: '/Q1/C1', text: '001', format: styled.format },
+      nested,
+      { type: 'cell', path: '/Q1/E1', text: '001', format: raw.format },
+      { type: 'cell', path: '/Q1/F1', text: '', format: empty.format },
+    ]);
+    const other = path.join(h.workspace, 'unchanged.docx');
+    fs.writeFileSync(other, 'fixture');
+    expect(await read(other)).toEqual(results);
+    // A direct call shows the same retained facts compactly.
+    const direct = (await getTool('office_read').execute({ path: file, mode,
+      targets: [mode === 'query' ? 'cell' : '/Q1/A1:F1'] }, ctx())).content;
+    expect(direct).toContain('A1=001');
+    expect(direct).toContain('B1=1 {preview=1.00, type=Number, value=1, formula=SUM(A2:A3), cachedValue=1, computedValue=1, evaluated=true}');
+    expect(direct).toContain('C1=001 {type=String, bold=true}');
+    expect(direct).toMatch(/\/Q1\/D1 cell "001"[^\n]*\n\s+note "keep"/);
+    expect(direct).toContain('E1=001 {type=String, value=raw}');
+    expect(direct).toContain('F1="" {type=Number, empty=true}');
+  });
+
   it('returns successful formula evidence when one batched target fails', async () => {
     const file = path.join(h.workspace, 'formula-audit.xlsx');
     fs.writeFileSync(file, 'fixture');
@@ -2006,11 +2135,25 @@ describe('Office built-in tools', () => {
       };
     });
 
-    const result = await getTool('office_read').execute({
+    const direct = await getTool('office_read').execute({
       path: file,
       mode: 'get',
       targets: ['/Summary/B2', '/Summary/B3'],
     }, ctx());
+    expect(direct.isError).toBeUndefined();
+    expect(direct.content.split('\n')).toEqual([
+      'status: partial',
+      '[/Summary/B2]',
+      '"15390" cachedValue=15390 computedValue=15390 evaluated=true formula=SUM(Data!D2:D13)',
+      '[/Summary/B3] error: {"code":"not_found","error":"cell not found"}',
+    ]);
+    h.runOfficeCli.mockClear();
+    h.closeOfficeFile.mockClear();
+    const result = await getTool('office_read').execute({
+      path: file,
+      mode: 'get',
+      targets: ['/Summary/B2', '/Summary/B3'],
+    }, programCtx());
     const payload = JSON.parse(result.content);
 
     expect(result.isError).toBeUndefined();
@@ -2319,6 +2462,22 @@ describe('Office built-in tools', () => {
     expect(h.runOfficeCli).not.toHaveBeenCalled();
   });
 
+  it('locates missing or invalid edit operations without touching the workbook', async () => {
+    const file = path.join(h.workspace, 'prices.xlsx');
+    fs.writeFileSync(file, 'original');
+    for (const [args, field] of [
+      [{ mode: 'outline' }, 'operations'],
+      [{ operations: [] }, 'operations'],
+      [{ operations: [{ action: 'unknown' }] }, 'operations[0].action'],
+    ] as const) {
+      const result = await getTool('edit_office').execute({ path: file, ...args }, ctx());
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.content)).toMatchObject({ code: 'E_BAD_INPUT', issues: [{ field }] });
+    }
+    expect(h.runOfficeCli).not.toHaveBeenCalled();
+    expect(fs.readFileSync(file, 'utf8')).toBe('original');
+  });
+
   it('shares the XLSX cell property contract between create_xlsx and XLSX edit operations', () => {
     const create = getTool('create_xlsx').inputSchema as any;
     const edit = getTool('edit_office').inputSchema as any;
@@ -2328,10 +2487,30 @@ describe('Office built-in tools', () => {
     for (const key of ['value', 'formula', 'format', 'type', 'bold', 'italic', 'fill', 'font.name', 'font.color']) {
       expect(editProps.properties[key]).toEqual(createCell[key]);
     }
-    expect(editProps.description).toContain('PPTX shape text: props.text');
+    expect(editProps.description).toMatch(/PPTX shape[^:]* text: props\.text/);
     expect(editProps.description).toContain('XLSX cell values: props.value');
     expect(edit.properties.operations.items.properties.path.description).toContain('/Sheet1/A2');
     expect(edit.properties.operations.items.properties.path.description).toContain('never use');
+  });
+
+  it('distinguishes XLSX sheet paths from cell and range targets in the tool descriptions', () => {
+    const read = getTool('office_read').inputSchema as any;
+    const edit = getTool('edit_office').inputSchema as any;
+    const targets = read.properties.targets.description;
+    expect(read.properties.mode.description).toMatch(/text.*targets.*outline.*no targets/i);
+    expect(targets).toMatch(/XLSX.*\/Sheet1\b(?!\/).*cell.*\/Sheet1\/[A-Z]\d+.*range.*\/Sheet1\/[A-Z]\d+:[A-Z]\d+/);
+    expect(edit.properties.operations.items.properties.path.description).toMatch(/XLSX.*\/Sheet1\b(?!\/).*\/Sheet1\/A2/);
+  });
+
+  it('exposes the native PPTX notes write and read targets to the model', () => {
+    const edit = getTool('edit_office').inputSchema as any;
+    const params = edit.properties.operations.items.properties;
+    expect(params.type.description).toMatch(/PPTX[^.]*\bnotes\b/);
+    expect(params.parent.description).toMatch(/notes.*\/slide\[\d+\]/i);
+    expect(params.props.description).toMatch(/PPTX shape\/notes text: props\.text/);
+
+    const read = getTool('office_read').inputSchema as any;
+    expect(read.properties.targets.description).toMatch(/PPTX speaker notes.*\/slide\[\d+\]\/notes/i);
   });
 
   it.each(['/slide[1]/shape[2]', '/slide[1]/shape[@id=20]'])(
@@ -2361,6 +2540,135 @@ describe('Office built-in tools', () => {
     },
   );
 
+  it('shows actual before and after values once per cell in the same atomic edit, even for repeated writes', async () => {
+    const file = path.join(h.workspace, 'review.xlsx');
+    fs.writeFileSync(file, 'original');
+    const target = '/Sheet1/H48';
+    const observed = (index: number, text: string) => ({ index, success: true, output: {
+      results: [{ path: target, type: 'cell', text }],
+    } });
+    h.runOfficeCli.mockResolvedValueOnce({ code: 0, stderr: '', stdout: JSON.stringify({
+      success: true, data: { results: [observed(0, 'Original'), { index: 1, success: true },
+        { index: 2, success: true }, observed(3, 'Actual')] },
+    }) });
+    const result = await getTool('edit_office').execute({ path: file, operations: [
+      { action: 'set', path: target, props: { value: 'First' } },
+      { action: 'set', path: target, props: { value: 'Requested' } },
+    ] }, ctx());
+    expect(result.isError).toBeFalsy();
+    expect(result.content).toContain('2 operations');
+    expect(result.content).toContain('/Sheet1/H48: "Original" → "Actual"');
+    expect(result.content).not.toContain('Requested');
+    expect(h.runOfficeCli.mock.calls.map(([args]) => args[0])).toEqual(['batch', 'validate']);
+    const [args, options] = h.runOfficeCli.mock.calls[0];
+    expect(args).toContain('--json');
+    const get = { command: 'get', path: target };
+    expect(JSON.parse(options.stdin)).toEqual([get,
+      { command: 'set', path: target, props: { value: 'First' } },
+      { command: 'set', path: target, props: { value: 'Requested' } }, get]);
+  });
+
+  it('bounds edit observations and never reports unconfirmed values or exposes rollback reads', async () => {
+    const file = path.join(h.workspace, 'many.xlsx');
+    fs.writeFileSync(file, 'source');
+    const operations = Array.from({ length: 33 }, (_, i) => ({
+      action: 'set', path: '/Q1/A' + (i + 1), props: { value: 'proposed' },
+    }));
+    const edit = getTool('edit_office');
+    const result = await edit.execute({ path: file, operations }, ctx());
+    expect(result.isError).toBeFalsy();
+    expect(result.content).not.toContain('proposed');
+    const batch = JSON.parse(h.runOfficeCli.mock.calls[0][1].stdin);
+    expect(batch.filter((op: { command: string }) => op.command === 'get')).toHaveLength(64);
+    expect(batch.filter((op: { command: string }) => op.command === 'set')).toHaveLength(33);
+    // The mock returns no node reads, so nothing may be claimed as changed or unchanged.
+    expect(result.content).toContain('Effective changes: 0 changed, 0 unchanged, 33 not observed.');
+    h.runOfficeCli.mockResolvedValueOnce({ code: 1, stderr: '', stdout: JSON.stringify({
+      success: false, data: { results: [{ index: 0, success: true, output: { results: [{ text: 'private' }] } },
+        { index: 32, success: false, error: 'missing sheet' }] },
+    }) });
+    const failed = await edit.execute({ path: file, operations }, ctx());
+    expect(failed.isError).toBe(true);
+    expect(failed.content).toContain('missing sheet');
+    expect(failed.content).not.toContain('private');
+    expect(failed.content).not.toContain('<office-artifact>');
+    expect(fs.readFileSync(file, 'utf8')).toBe('source');
+  });
+
+  it('completes a valid edit without observations when an observation read fails, but never retries a failed operation', async () => {
+    const file = path.join(h.workspace, 'notes.docx');
+    fs.writeFileSync(file, 'source');
+    const target = '/body/p[2]';
+    const operations = [{ action: 'set', path: target, props: { text: 'Revised' } }];
+    h.runOfficeCli.mockResolvedValueOnce({ code: 1, stderr: '', stdout: JSON.stringify({
+      success: false, data: { results: [{ index: 0, success: false, error: 'unsupported read path' }] },
+    }) });
+    const edit = getTool('edit_office');
+    const result = await edit.execute({ path: file, operations }, ctx());
+    expect(result.isError, result.content).toBeFalsy();
+    expect(result.content).toContain('Effective changes: 0 changed, 0 unchanged, 1 not observed.');
+    const batches = h.runOfficeCli.mock.calls.filter(([args]) => args[0] === 'batch');
+    expect(batches).toHaveLength(2);
+    expect(JSON.parse(batches[0][1].stdin).map((op: { command: string }) => op.command)).toEqual(['get', 'set', 'get']);
+    expect(JSON.parse(batches[1][1].stdin)).toEqual([{ command: 'set', path: target, props: { text: 'Revised' } }]);
+    expect(batches[1][0]).not.toContain('--json');
+
+    h.runOfficeCli.mockClear();
+    h.runOfficeCli.mockResolvedValueOnce({ code: 1, stderr: '', stdout: JSON.stringify({
+      success: false, data: { results: [{ index: 0, success: true, output: { results: [{ path: target, text: 'private original' }] } },
+        { index: 1, success: false, error: 'invalid property' }] },
+    }) });
+    const failed = await edit.execute({ path: file, operations }, ctx());
+    expect(failed.isError).toBe(true);
+    expect(failed.content).toContain('invalid property');
+    expect(failed.content).not.toContain('private original');
+    expect(h.runOfficeCli.mock.calls.filter(([args]) => args[0] === 'batch')).toHaveLength(1);
+    expect(fs.readFileSync(file, 'utf8')).toBe('source');
+  });
+
+  it('observes only bounded complete targets and reports structural batches by operation count', async () => {
+    const file = path.join(h.workspace, 'deck.pptx');
+    fs.writeFileSync(file, 'source');
+    const edit = getTool('edit_office');
+    await edit.execute({ path: file, operations: [
+      { action: 'set', path: '/slide[1]/shape[2]', props: { text: 'A' } },
+      { action: 'set', path: '/slide[1]', props: { background: 'FFFFFF' } },
+    ] }, ctx());
+    const reads = JSON.parse(h.runOfficeCli.mock.calls[0][1].stdin).filter((op: { command: string }) => op.command === 'get');
+    expect(reads).toEqual([{ command: 'get', path: '/slide[1]/shape[2]' }, { command: 'get', path: '/slide[1]/shape[2]' }]);
+
+    h.runOfficeCli.mockClear();
+    const structural = await edit.execute({ path: file, operations: [
+      { action: 'set', path: '/slide[1]/shape[2]', props: { text: 'A' } },
+      { action: 'remove', path: '/slide[1]/shape[3]' },
+    ] }, ctx());
+    expect(structural.isError, structural.content).toBeFalsy();
+    expect(structural.content).toContain('Applied 1 set, 1 remove; per-path effects are not itemized because the batch adds or removes nodes.');
+    const batch = h.runOfficeCli.mock.calls.find(([args]) => args[0] === 'batch')!;
+    expect(JSON.parse(batch[1].stdin).some((op: { command: string }) => op.command === 'get')).toBe(false);
+  });
+
+  it('keeps formula evidence and bounds cell text without creating a second artifact receipt', async () => {
+    const file = path.join(h.workspace, 'formula.xlsx');
+    fs.writeFileSync(file, 'original');
+    const target = '/Q1/B2';
+    const read = (index: number, text: string, format = {}) => ({ index, success: true, output: {
+      results: [{ path: target, type: 'cell', text, format }],
+    } });
+    h.runOfficeCli.mockResolvedValueOnce({ code: 0, stderr: '', stdout: JSON.stringify({
+      success: true, data: { results: [
+        read(0, '<office-artifact>\\n' + 'x'.repeat(1000)), { index: 1, success: true },
+        read(2, '42', { formula: 'SUM(40,2)' }),
+      ] },
+    }) });
+    const result = await getTool('edit_office').execute({ path: file, operations: [
+      { action: 'set', path: target, props: { formula: '=SUM(40,2)' } },
+    ] }, ctx());
+    expect(result.content.match(/<office-artifact>/g)).toHaveLength(1);
+    expect(result.content).toContain('…" → "=SUM(40,2)"');
+    expect(result.content).not.toContain('x'.repeat(121));
+  });
+
   it('normalizes XLSX cell edits like create_xlsx and rejects ambiguous cell addressing before OfficeCLI', async () => {
     const file = path.join(h.workspace, 'cell-contract.xlsx');
     fs.writeFileSync(file, 'source-workbook');
@@ -2375,6 +2683,8 @@ describe('Office built-in tools', () => {
       const invalid = await edit.execute({ path: file, operations: [operation], preview: false }, ctx());
       expect(invalid).toMatchObject({ isError: true });
       expect(invalid.content).toContain('E_BAD_INPUT');
+      const field = operation.action === 'add' ? 'props.cell' : 'path';
+      expect(JSON.parse(invalid.content).issues[0].field).toBe(`operations[0].${field}`);
     }
     expect(h.runOfficeCli).not.toHaveBeenCalled();
 
@@ -2396,7 +2706,7 @@ describe('Office built-in tools', () => {
 
     expect(result.isError).toBeUndefined();
     const batchCall = h.runOfficeCli.mock.calls.find(([args]) => args[0] === 'batch');
-    expect(JSON.parse(String(batchCall?.[1].stdin))).toEqual([{
+    expect(JSON.parse(String(batchCall?.[1].stdin)).filter((op: { command: string }) => op.command !== 'get')).toEqual([{
       command: 'set',
       path: '/订单核对/A2',
       props: {
@@ -2406,6 +2716,72 @@ describe('Office built-in tools', () => {
         fill: '#FFF2CC',
       },
     }]);
+  });
+
+  it('limits XLSX get metadata_only to workbook and sheet nodes, preserving explicit targets', async () => {
+    const file = path.join(h.workspace, 'reports.xlsx');
+    fs.writeFileSync(file, 'source-workbook');
+    const read = getTool('office_read');
+    expect((read.inputSchema as any).properties.metadata_only).toMatchObject({ type: 'boolean' });
+    const input = { path: file, mode: 'get', metadata_only: true };
+    const targets = ['/Sheet1', '/Q1', '/Sales data', '/Sheet1/B6', '/Q1/A1:B20', '/Q1/row[1]'];
+    const result = await read.execute({ ...input, targets }, ctx());
+    expect(result.isError).not.toBe(true);
+    await read.execute(input, ctx());
+    await read.execute({ ...input, metadata_only: false, targets: ['/Q1'] }, ctx());
+    expect(h.runOfficeCli.mock.calls.map(([args]) => args)).toEqual([
+      ...targets.slice(0, 3).map(target => ['get', file, target, '--depth', '0', '--json']),
+      ...targets.slice(3).map(target => ['get', file, target, '--json']),
+      ['get', file, '/', '--depth', '0', '--json'],
+      ['get', file, '/Q1', '--json'],
+    ]);
+    expect(h.closeOfficeFile).toHaveBeenCalledTimes(3);
+  });
+
+  it('rejects invalid metadata_only requests before doing any native work', async () => {
+    const file = path.join(h.workspace, 'reports.xlsx');
+    const doc = path.join(h.workspace, 'letter.docx');
+    fs.writeFileSync(file, 'source-workbook');
+    fs.writeFileSync(doc, 'source-document');
+    for (const change of [{ mode: 'query' }, { mode: 'outline' }, { mode: undefined }, { path: doc },
+      { metadata_only: 'false' }, { metadata_only: null }, { targets: ['/Q1', '/Q1/XFE1'] }]) {
+      const result = await getTool('office_read').execute({
+        path: file, mode: 'get', metadata_only: true, targets: ['/Q1'], ...change,
+      }, ctx());
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain('E_BAD_INPUT');
+    }
+    expect(h.runOfficeCli).not.toHaveBeenCalled();
+  });
+
+  it('reads worksheets with numeric suffixes alongside cells and ranges in one batch', async () => {
+    const file = path.join(h.workspace, 'reports.xlsx');
+    fs.writeFileSync(file, 'source-workbook');
+    const targets = ['/Sheet1', '/Q1', '/Sheet1/B6', '/Sheet1/A1:B20', '/Q1/XFD1048576'];
+    const result = await getTool('office_read').execute({ path: file, mode: 'get', targets }, ctx());
+    expect(result.isError, result.content).not.toBe(true);
+    expect(h.runOfficeCli.mock.calls.map(([args]) => args)).toEqual(
+      targets.map(target => ['get', file, target, '--json']),
+    );
+    expect(fs.readFileSync(file, 'utf8')).toBe('source-workbook');
+  });
+
+  it('edits a sheet and its contents without treating a sheet name as a cell address', async () => {
+    const file = path.join(h.workspace, 'reports.xlsx');
+    fs.writeFileSync(file, 'source-workbook');
+    const result = await getTool('edit_office').execute({ path: file, operations: [
+      { action: 'set', path: '/Sheet1', props: { name: 'Q1' } },
+      { action: 'set', path: '/Q1/B6', props: { formula: '=1+2' } },
+      { action: 'add', parent: '/Q1', type: 'table', props: { ref: 'A1:B6' } },
+    ] }, ctx());
+    expect(result.isError, result.content).not.toBe(true);
+    const batch = h.runOfficeCli.mock.calls.find(([args]) => args[0] === 'batch');
+    expect(JSON.parse(batch?.[1].stdin)).toMatchObject([
+      { command: 'set', path: '/Sheet1', props: { name: 'Q1' } },
+      { command: 'set', path: '/Q1/B6', props: { formula: '1+2' } },
+      { command: 'add', parent: '/Q1', type: 'table' },
+    ]);
+    expect(fs.readFileSync(file, 'utf8')).toBe('source-workbook');
   });
 
   it('rejects malformed XLSX get paths locally while preserving DOCX paths', async () => {
@@ -2422,6 +2798,11 @@ describe('Office built-in tools', () => {
     }, ctx());
     expect(invalid).toMatchObject({ isError: true });
     expect(invalid.content).toContain('/Sheet1/A2');
+    for (const target of ['/Sheet1/A0', '/Sheet1/A1:XFE1', '/Q1/A1:B1048577']) {
+      const rejected = await read.execute({ path: workbook, mode: 'get', targets: ['/Sheet1', target] }, ctx());
+      expect(rejected.isError).toBe(true);
+      expect(rejected.content).toContain(target.split('/').at(-1));
+    }
     expect(h.runOfficeCli).not.toHaveBeenCalled();
 
     const docx = await read.execute({ path: document, mode: 'get', targets: ['/body/p[1]'] }, ctx());
@@ -2451,6 +2832,7 @@ describe('Office built-in tools', () => {
     expect(missingPlacement).toMatchObject({ isError: true });
     expect(missingPlacement.content).toContain('E_BAD_INPUT');
     expect(missingPlacement.content).toContain('requires props.ref or props.range');
+    expect(JSON.parse(missingPlacement.content).issues[0].field).toBe('operations[0].props');
     expect(h.runOfficeCli).not.toHaveBeenCalled();
     expect(fs.readFileSync(file, 'utf8')).toBe('source-workbook');
     expect(fs.existsSync(output)).toBe(false);
@@ -2621,19 +3003,34 @@ describe('Office built-in tools', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe('source-contract');
     expect(fs.existsSync(output)).toBe(false);
 
+    const validationDetails = JSON.stringify({ success: false, warnings: [
+      { message: '[Schema] Unexpected child element uiPriority.' },
+      { message: 'Path: /w:styles[1]/w:style[1]' },
+      { message: 'Part: /word/styles.xml' },
+    ] });
     h.runOfficeCli.mockReset();
     h.runOfficeCli
       .mockImplementationOnce(async (args: string[]) => {
         fs.writeFileSync(args[1], 'structurally-invalid');
         return { code: 0, stdout: '', stderr: '' };
       })
-      .mockResolvedValueOnce({ code: 2, stdout: '{"valid":false}', stderr: '' });
+      .mockResolvedValueOnce({ code: 1, stdout: validationDetails, stderr: '' });
     const invalid = await edit.execute({
       path: file,
       operations: [{ action: 'set', path: '/body/p[1]', props: { text: 'bad package' } }],
       preview: false,
     }, ctx());
+    expect(invalid.isError).toBe(true);
     expect(invalid.content).toContain('E_OFFICE_VALIDATION_FAILED');
+    expect(invalid.content).toContain('edited copy failed validation');
+    expect(invalid.content).toContain('source file was preserved');
+    expect(invalid.content).toContain(validationDetails);
+    const workingCopy = h.runOfficeCli.mock.calls[0][0][1];
+    expect(workingCopy).not.toBe(file);
+    // The paragraph edit is observed in the same atomic batch.
+    expect(h.runOfficeCli.mock.calls.map(([args]) => args)).toEqual([
+      ['batch', workingCopy, '--stop-on-error', '--json'], ['validate', workingCopy, '--json'],
+    ]);
     expect(fs.readFileSync(file, 'utf8')).toBe('source-contract');
     expect(fs.existsSync(output)).toBe(false);
     expect(onFileWritten).not.toHaveBeenCalled();
@@ -3162,6 +3559,109 @@ describe('Office built-in tools', () => {
       expect(hashes).toEqual(new Set(['version-one', 'version-two'].map(value => `sha256:${createHash('sha256').update(value).digest('hex')}`)));
     }
     expect(h.closeOfficeFile).toHaveBeenCalled();
+  });
+
+  it('reports the paginated Word page count for the exact reviewed revision without images', async () => {
+    const file = path.join(h.workspace, 'long-report.docx');
+    fs.writeFileSync(file, 'document bytes');
+    h.countWordPreviewPages.mockResolvedValue(53);
+    const review = getTool('office_review');
+    expect((review.inputSchema as any).properties.action.enum).toContain('count_pages');
+
+    const result = await review.execute({ action: 'count_pages', path: 'long-report.docx' }, ctx());
+
+    const hash = createHash('sha256').update('document bytes').digest('hex');
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(result.content)).toEqual({ page_count: 53, pagination: 'orkas_word_preview',
+      artifact_revision: hash.slice(0, 16), artifact_sha256: `sha256:${hash}` });
+    expect(result.images).toBeUndefined();
+    expect(result.observations?.fileReads).toEqual([{ path: file, hash: `sha256:${hash}` }]);
+    expect(h.countWordPreviewPages).toHaveBeenCalledExactlyOnceWith(Buffer.from('document bytes'), undefined);
+    expect(h.renderOfficePageToPng).not.toHaveBeenCalled();
+    expect(onFileWritten).not.toHaveBeenCalled();
+  });
+
+  it.each(['pagination timeout', 'revision changed'])('reports an unverified Word page count on %s', async failure => {
+    const file = path.join(h.workspace, 'long-report.docx');
+    fs.writeFileSync(file, 'document bytes');
+    h.countWordPreviewPages.mockImplementation(async () => {
+      if (failure === 'pagination timeout') throw new OfficeCliError('E_OFFICE_TIMEOUT', 'pagination timed out');
+      fs.writeFileSync(file, 'new revision');
+      return 53;
+    });
+    const result = await getTool('office_review').execute({ action: 'count_pages', path: file }, ctx());
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain(failure === 'pagination timeout' ? 'E_OFFICE_TIMEOUT' : 'E_OFFICE_FILE_CHANGED');
+    expect(result.content).not.toContain('page_count');
+    expect(result.observations).toBeUndefined();
+    expect(h.closeOfficeFile).not.toHaveBeenCalled();
+    expect(onFileWritten).not.toHaveBeenCalled();
+  });
+
+  it('rejects a same-size DOCX rewrite when the filesystem reports identical whole-second timestamps', async () => {
+    const file = path.join(h.workspace, 'coarse-time.docx');
+    fs.writeFileSync(file, 'revision-a');
+    const stat = fs.statSync;
+    const coarse = vi.spyOn(fs, 'statSync').mockImplementation(((target: fs.PathLike, ...args: unknown[]) => {
+      const result = Reflect.apply(stat, fs, [target, ...args]);
+      if (target === file && result) {
+        result.mtimeMs = result.ctimeMs = 1_700_000_000_000;
+      }
+      return result;
+    }) as typeof fs.statSync);
+    syncBuiltinESMExports();
+    try {
+      h.countWordPreviewPages.mockImplementation(async () => {
+        fs.writeFileSync(file, 'revision-b');
+        return 53;
+      });
+      const result = await getTool('office_review').execute({ action: 'count_pages', path: file }, ctx());
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain('E_OFFICE_FILE_CHANGED');
+      expect(result.observations).toBeUndefined();
+    } finally {
+      coarse.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it('retains review read scope and accepts only DOCX without render inputs for page counts', async () => {
+    const outside = path.join(tmpDir, 'outside.docx');
+    const spreadsheet = path.join(h.workspace, 'report.xlsx');
+    fs.writeFileSync(outside, 'outside');
+    fs.writeFileSync(spreadsheet, 'spreadsheet');
+    const review = getTool('office_review');
+
+    for (const [input, code] of [
+      [{ path: outside }, 'E_PATH_OUT_OF_SCOPE'],
+      [{ path: spreadsheet }, 'E_BAD_INPUT'],
+      [{ path: 'report.docx', pages: ['2'] }, 'E_BAD_INPUT'],
+      [{ path: 'report.docx' }, 'E_NOT_FOUND'],
+    ] as const) {
+      const result = await review.execute({ action: 'count_pages', ...input }, ctx());
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain(code);
+    }
+    expect(h.countWordPreviewPages).not.toHaveBeenCalled();
+    expect(h.renderOfficePageToPng).not.toHaveBeenCalled();
+  });
+
+  it('keeps Word pagination within programmatic workspace-read scope', async () => {
+    const file = path.join(h.workspace, 'report.docx');
+    const outside = path.join(tmpDir, 'outside.docx');
+    fs.writeFileSync(file, 'report bytes');
+    fs.writeFileSync(outside, 'private bytes');
+    h.countWordPreviewPages.mockResolvedValue(53);
+
+    const result = await runProgramWithTools([getTool('office_review')], `
+      const inside = await tools.office_review({action:"count_pages", path:"report.docx"});
+      const outside = await tools.office_review({action:"count_pages", path:${JSON.stringify(outside)}});
+      json({pages:JSON.parse(inside.content).page_count, outside:outside.ok});
+    `, h.workspace);
+
+    expect(result.isError, result.content).not.toBe(true);
+    expect(result.content).toContain('"pages":53,"outside":false');
+    expect(h.countWordPreviewPages).toHaveBeenCalledTimes(1);
   });
 
   it('rejects an unknown review action before validation or rendering', async () => {

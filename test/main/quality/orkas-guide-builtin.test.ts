@@ -274,7 +274,9 @@ describe('Orkas Guide builtin contract', () => {
         }
         const settingsGuide = read(path.join(referenceDir, 'settings-data-and-safety.md'));
         expect(settingsGuide).toContain('Using a Skill keeps that same task model');
-        expect(settingsGuide).toContain('no per-Agent or per-Skill binding for its underlying model or model API key');
+        expect(settingsGuide).toContain('**Execution model**');
+        expect(settingsGuide).toContain('**Default** follows the global selection');
+        expect(settingsGuide).toContain('no per-Skill binding for the model or API key');
         expect(settingsGuide).toContain('switch it in the task input');
         expect(settingsGuide).toContain('additional services can have their own charges');
         expect(settingsGuide).toContain('An external CLI Agent instead uses its bound CLI');
@@ -303,7 +305,7 @@ describe('Orkas Guide builtin contract', () => {
         expect(gettingStarted).toContain('do not change global CLI settings or other Agents');
         expect(gettingStarted).not.toMatch(/Sonnet|Opus|Haiku/);
         const fileGuide = read(path.join(referenceDir, 'file-inputs.md'));
-        expect(fileGuide).toMatch(/ZIP attachments are only for importing Skills; they cannot be read as ordinary documents/);
+        expect(fileGuide).toMatch(/ZIP attachments have an \*\*8 MiB\*\* limit.*list and read supported files.*without installing packages or running scripts/);
         expect(fileGuide).toMatch(/attach it in\s+\*\*Commander\*\*/);
         expect(fileGuide).toContain('Library or Project Library does not');
         expect(fileGuide).toContain('Use the **Workspace** chip');
@@ -318,6 +320,10 @@ describe('Orkas Guide builtin contract', () => {
         expect(resourceGuide).toContain('does not provide a general Agent JSON import screen');
         expect(resourceGuide).toContain('**Connectors > Add MCP server**');
         expect(resourceGuide).toContain('**Connect an agent** shows which tools this device can connect');
+        const localAgentSetup = resourceGuide.split('## Add a local external agent')[1].split('\n## ')[0];
+        expect(localAgentSetup).toMatch(/External Agents require a CLI supported by Orkas/);
+        expect(localAgentSetup).toMatch(/API\/MCP service access[^\n]+does not connect[^\n]+Agent runtime/);
+        expect(localAgentSetup).toMatch(/verify the exact product\/version/);
         expect(resourceGuide).toContain('For CLIs with selectable permissions, the default is **Use CLI default**');
         expect(resourceGuide).toContain('the CLI action or selected path');
         expect(resourceGuide).toContain('asks for your decision');
@@ -330,6 +336,11 @@ describe('Orkas Guide builtin contract', () => {
         expect(projectGuide).toContain('Projects are scoped to the active Orkas account');
         expect(projectGuide).not.toContain('Project membership');
         const taskGuide = read(path.join(referenceDir, 'tasks-and-conversations.md'));
+        const singleDelete = taskGuide.split('**Delete one task.**')[1]?.split('\n')[0] ?? '';
+        expect(singleDelete).toContain(`three-dot menu → **${pickerEn['chat.conv_del_title']}**`);
+        expect(singleDelete).toContain('confirm');
+        expect(singleDelete).toContain('Recycle Bin');
+        expect(singleDelete).toContain('no minimum age');
         expect(taskGuide).toContain('Files are not included by default');
         expect(taskGuide).toContain('lists only files that the public page can preview');
         expect(taskGuide).toContain('converted on this device to an anonymous read-only HTML preview');

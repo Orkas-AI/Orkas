@@ -182,7 +182,8 @@ export type SearchDegradationCode =
   | 'library_content_embedding_unavailable'
   | 'library_global_content_unavailable'
   | 'library_project_catalog_unavailable'
-  | 'library_project_content_unavailable';
+  | 'library_project_content_unavailable'
+  | 'todo_scope_unavailable';
 
 interface SearchLibraryContentsOptions {
   projectId?: string;
@@ -613,6 +614,12 @@ export async function searchChatsWithStatus(
   query: string,
   options: SearchChatsOptions = {},
 ): Promise<{ results: SearchResult[]; indexComplete: boolean; indexBuilding: boolean; snippetsPending?: boolean }> {
+  const finish = indexer.beginChatSearch();
+  try { return await _searchChatsWithStatus(userId, query, options); }
+  finally { finish(); }
+}
+
+async function _searchChatsWithStatus(userId: string, query: string, options: SearchChatsOptions) {
   if (options.signal?.aborted) return { results: [], indexComplete: false, indexBuilding: false };
   const q = (query || '').trim();
   if (!q) return { results: [], indexComplete: true, indexBuilding: false };
@@ -985,7 +992,10 @@ async function _reconcileUser(
   // system whether it exists would report a usable index while the store is
   // empty — chat search would then return nothing until some later reconcile.
   // A source stamp is what "this index was completed at least once" means.
-  if (reusePersisted && chatStore.readSourceStamp(uid)) reused++;
+  if (reusePersisted && chatStore.readSourceStamp(uid)) {
+    reused++;
+    indexer.scheduleChatMaintenance(uid);
+  }
   else operations.push(async () => {
     try {
       const result = await indexer.reconcileChatsIndex(uid, signal, !!signal);
@@ -1076,14 +1086,15 @@ export interface SearchAllOptions {
  * including inactive/completed work. */
 async function _searchTaskResources(
   userId: string, query: string, limit: number, scope: SearchAllOptions['scope'], signal?: AbortSignal,
-): Promise<SearchResult[]> {
+): Promise<{ results: SearchResult[]; todoScopeUnavailable: boolean }> {
   const { listProjectNameRows } = await import('../projects');
   const projects = await listProjectNameRows(userId);
-  if (signal?.aborted) return [];
+  if (signal?.aborted) return { results: [], todoScopeUnavailable: false };
   const projectNames = new Map(projects.map(project => [project.project_id, project.name]));
   const qLower = query.toLowerCase();
   const results: SearchResult[][] = [];
   const operations: Promise<void>[] = [];
+  let todoScopeUnavailable = false;
   const keep = (rows: SearchResult[], position: number): void => {
     rows.sort((a, b) => b.score - a.score || String(a.name).localeCompare(String(b.name)));
     results[position] = rows.slice(0, limit);
@@ -1109,8 +1120,7 @@ async function _searchTaskResources(
     operations.push((async () => {
       const { listTaskSearchRows } = await import('../project_tasks');
       const rows: SearchResult[] = [];
-      // Independent snapshots overlap, with four scopes at most. Retain the
-      // canonical shared-project resolver and deterministic scope ordering.
+      // Allow at most four concurrent scope reads and preserve their order.
       const scopes = [{ project_id: '', name: '' }, ...projects];
       const snapshots: Awaited<ReturnType<typeof listTaskSearchRows>>[] = [];
       let next = 0;
@@ -1118,7 +1128,12 @@ async function _searchTaskResources(
         while (next < scopes.length && !signal?.aborted) {
           const index = next++;
           const project = scopes[index];
-          snapshots[index] = await listTaskSearchRows(userId, project.project_id, project);
+          const noteIncomplete = () => { if (!signal?.aborted) todoScopeUnavailable = true; };
+          try {
+            snapshots[index] = await listTaskSearchRows(userId, project.project_id, project, noteIncomplete);
+          } catch {
+            noteIncomplete();
+          }
         }
       }));
       for (const [index, project] of scopes.entries()) {
@@ -1137,7 +1152,7 @@ async function _searchTaskResources(
     })());
   }
   await Promise.all(operations);
-  return results.flat();
+  return { results: results.flat(), todoScopeUnavailable };
 }
 
 function _dedupeSearchResults(results: SearchResult[]): SearchResult[] {
@@ -1278,7 +1293,10 @@ export async function searchAll(
     tasks.push(timed('skills_ms', () => searchSkills(userId, q, requestedLimit)).then((r) => { buckets.push(...r); }));
   }
   if (scope === 'all' || scope === 'automation' || scope === 'todo') {
-    tasks.push(timed('tasks_ms', () => _searchTaskResources(userId, q, requestedLimit, scope, signal)).then((r) => { buckets.push(...r); }));
+    tasks.push(timed('tasks_ms', () => _searchTaskResources(userId, q, requestedLimit, scope, signal)).then(page => {
+      buckets.push(...page.results);
+      if (page.todoScopeUnavailable) degradations.add('todo_scope_unavailable');
+    }));
   }
   if (scope === 'all' || scope === 'connector') {
     tasks.push(timed('connectors_ms', () => searchConnectors(userId, q, requestedLimit)).then((r) => { buckets.push(...r); }));
@@ -1369,6 +1387,7 @@ export async function* streamSearch(
           includeLibraryContent: false, includeChatSnippets: false, signal: controller.signal });
         if (controller.signal.aborted) return page;
         buckets.set(kind, page.results);
+        if (page.degradation_code === 'todo_scope_unavailable') failed.add(kind);
         if (kind === 'chat') { chatIndexComplete = page.chat_index_complete; chatIndexBuilding = page.chat_index_building; }
         return page;
       };

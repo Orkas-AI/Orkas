@@ -29,53 +29,61 @@ export function createSkillManageTool(
     create: new Set(["action", "id", "name", "description", "body", "tags"]),
     patch: new Set(["action", "id", "old_string", "new_string", "replace_all"]),
   };
+  const access = store.commander?.access;
+  const actions: SkillManageAction[] = access === "read" ? ["list", "read"]
+    : access === "maintain" ? ["create", "read", "patch", "list"] : ["create", "read", "patch", "list", "delete"];
   return defineTool({
     name: "skill_manage",
-    description:
-      "List, read, create, patch, or delete this agent's learned reusable skills. Regular host Skills are loaded with read_files instead.",
+    description: access === "read" ? "List or read Commander's private learned skills. Use read_files for regular host Skills."
+      : access === "maintain" ? "List, read, create or patch Commander's private reusable procedures."
+      : "List, read, create, patch, or delete this agent's learned reusable skills. Regular host Skills are loaded with read_files instead.",
     inputSchema: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["create", "read", "patch", "list", "delete"],
-          description: "list: no fields; read/delete: id; create: id/name/description/body; patch: id/old_string/new_string. Omit other-action fields.",
+          enum: [...actions],
+          description: access === "read" ? "list: no fields; read: id."
+            : access ? "list: no fields; read: id; create: id/name/description/body; patch: id/old_string/new_string."
+            : "list: no fields; read/delete: id; create: id/name/description/body; patch: id/old_string/new_string. Omit other-action fields.",
         },
         id: {
           type: "string",
-          description: "Skill identifier (lowercase, hyphens/underscores). Required for create/read/patch/delete.",
+          description: access ? "Skill identifier. Required except for list." : "Skill identifier (lowercase, hyphens/underscores). Required for create/read/patch/delete.",
           pattern: "^[a-z0-9][a-z0-9_-]*$",
           maxLength: 64,
         },
-        name: {
-          type: "string",
-          description: "Human-readable skill name (max 60 ASCII chars or 30 CJK/Japanese chars). Required for create.",
-        },
-        description: {
-          type: "string",
-          description: "One-line skill description (max 1024 chars). Required for create.",
-        },
-        body: {
-          type: "string",
-          description: "Markdown body with procedures/instructions. Required for create.",
-        },
-        tags: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional tags for categorization. Used with create.",
-        },
-        old_string: {
-          type: "string",
-          description: "Text to find in the skill body. Required for patch.",
-        },
-        new_string: {
-          type: "string",
-          description: "Replacement text. Required for patch.",
-        },
-        replace_all: {
-          type: "boolean",
-          description: "Replace all occurrences (default: false). Used with patch.",
-        },
+        ...(access === "read" ? {} : {
+          name: {
+            type: "string",
+            description: "Human-readable skill name (max 60 ASCII chars or 30 CJK/Japanese chars). Required for create.",
+          },
+          description: {
+            type: "string",
+            description: "One-line skill description (max 1024 chars). Required for create.",
+          },
+          body: {
+            type: "string",
+            description: "Markdown body with procedures/instructions. Required for create.",
+          },
+          tags: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional tags for categorization. Used with create.",
+          },
+          old_string: {
+            type: "string",
+            description: "Text to find in the skill body. Required for patch.",
+          },
+          new_string: {
+            type: "string",
+            description: "Replacement text. Required for patch.",
+          },
+          replace_all: {
+            type: "boolean",
+            description: "Replace all occurrences (default: false). Used with patch.",
+          },
+        }),
       },
       required: ["action"],
       additionalProperties: false,
@@ -83,7 +91,7 @@ export function createSkillManageTool(
     async execute(input) {
       const action = input.action as SkillManageAction;
 
-      if (!(["create", "read", "patch", "list", "delete"] as const).includes(action)) {
+      if (!actions.includes(action)) {
         return parameterError(`Unknown action: ${String(action)}`, ['action'], 'invalid_value');
       }
       const unexpected = Object.keys(input)
@@ -97,14 +105,15 @@ export function createSkillManageTool(
         switch (action) {
           case "list": {
             const skills = await store.list();
+            const scope = `Private learned skills: ${skills.length}`;
             if (skills.length === 0) {
-              return { content: "No skills found. Create one after completing a complex task." };
+              return { content: access ? scope : scope + "\nCreate one after completing a complex task." };
             }
             const lines = skills.map(
               (s) =>
                 `- **${s.name}** (${s.id}): ${s.description} [patches: ${s.patchCount}, tags: ${(s.tags ?? []).join(", ") || "none"}]`,
             );
-            return { content: `Found ${skills.length} skill(s):\n\n${lines.join("\n")}` };
+            return { content: `${scope}\n\n${lines.join("\n")}` };
           }
 
           case "read": {
@@ -112,7 +121,7 @@ export function createSkillManageTool(
             if (!id) return parameterError("Error: 'id' is required for read action.", ['id'], 'required');
             const skill = await store.read(id);
             if (!skill) return { content: `Skill not found: ${id}`, isError: true };
-            await store.touch(id).catch(() => {});
+            if (!access) await store.touch(id).catch(() => {});
             return {
               content: [
                 `# ${skill.frontmatter.name}`,
@@ -145,7 +154,7 @@ export function createSkillManageTool(
               catch (err) { log.warn(`onCreated callback threw for skill "${skill.id}": ${(err as Error).message}`); }
             }
             return {
-              content: `Skill created: ${skill.id} ("${skill.frontmatter.name}")\nPath: ${skill.path}`,
+              content: access ? "Skill created: " + skill.id : `Skill created: ${skill.id} ("${skill.frontmatter.name}")\nPath: ${skill.path}`,
             };
           }
 

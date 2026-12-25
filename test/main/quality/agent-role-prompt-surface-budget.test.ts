@@ -39,7 +39,12 @@ const AGENT_PROMPT = path.join(
 // (+17 characters). Its text lives in chat_workspace_scope.md and renders only
 // when the working directory is the conversation's own child folder of the
 // selected workspace. Same headroom.
-const WHOLE_PROMPT_CEILING = 6_297;
+// 2026-12-15: the requester-confirmed hand-off change removes the static
+// completion-marker paragraph (a hand-off without Commander work keeps its
+// floor; the resume reminder owns the marker) and rewords the inbound-text
+// line so the user's own requirements outrank Commander's routing note
+// (-295 characters). Same headroom.
+const WHOLE_PROMPT_CEILING = 6_002;
 // The tool owns durability, destinations and write permissions. The role keeps
 // scope preservation, the success claim and the no-handback line above;
 // generic mechanics own handback.

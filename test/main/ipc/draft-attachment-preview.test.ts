@@ -252,6 +252,20 @@ describe('IPC draft attachment preview scope', () => {
     return { source, channel, payload };
   }
 
+  it.each(['global', 'project'] as const)('isolates %s Library selections in a queued edit', async scope => {
+    const fixture = await libraryFixture(scope, 'queue', 'txt');
+    const cid = 'library-edit-' + scope;
+    const content = fs.readFileSync(fixture.source, 'utf8');
+    const original = await uploadAndResolve(cid, 'draft.txt', content);
+    const payload = { ...fixture.payload, cid, displacedNames: ['draft.txt'] };
+    const name = path.basename(fixture.source);
+    expect(await call(fixture.channel, payload)).toMatchObject({ ok: true, info: { name } });
+    expect(await call(fixture.channel, payload)).toMatchObject({ ok: true, info: { name } });
+    expect(await call('conversations.attachments.delete', { cid, name })).toMatchObject({ ok: true });
+    expect(fs.readFileSync(original, 'utf8')).toBe(content);
+    expect(attachments.listPendingAttachments(TEST_UID, cid).map(item => item.name)).toEqual(['draft.txt']);
+  });
+
   it.each(['global', 'project'] as const)('preserves %s Library copy errors and permits a clean deduplicated retry', async (scope) => {
     const fixture = await libraryFixture(scope, 'copy');
     const cid = String(fixture.payload.cid);

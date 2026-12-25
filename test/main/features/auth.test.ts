@@ -259,6 +259,50 @@ describe('auth › FEATURED_PROVIDERS', () => {
 });
 
 describe('auth › Orkas API quick setup', () => {
+  it('uses the published API catalog for quick setup and stops offering a withdrawn Max model', async () => {
+    const auth = await import('../../../src/main/features/auth');
+    const { clientConfig } = await import('../../../src/main/features/client_config');
+    const { ORKAS_API_LLM_MODELS } = await import('../../../src/main/features/orkas_api');
+    const max = { id: 'orkas-llm-1.5-max', name: 'Orkas-1.5 Max', contextWindow: 131072, maxTokens: 8192 };
+    const publish = (enabled: boolean) => {
+      const other = ORKAS_API_LLM_MODELS.filter(row => row.id !== max.id);
+      const models = enabled ? [...other, max] : other;
+      clientConfig.applyServerPayload({ immediate: { model_catalog: { providers: { 'orkas-api': models } } },
+        restart: {}, config_hash: 'sha256:api-' + enabled }, '"api-' + enabled + '"');
+    };
+    publish(true);
+    auth.configureAllOrkasApiServices('orkas-key-fixture-xxxxxxxx');
+    auth.configureAllOrkasApiServices('orkas-key-updated-xxxxxxxx');
+    const shown = (await auth.listComposerEntries()).entries.filter(e => e.model === max.id);
+    expect(shown).toMatchObject([{ official: true, modelName: max.name, profileType: 'api_key' }]);
+    const chosen = (await auth.pickChatEntryGroup()).filter(e => e.model === max.id);
+    expect(chosen).toMatchObject([{ provider: 'orkas-api', apiKey: 'orkas-key-updated-xxxxxxxx' }]);
+    publish(false);
+    expect((await auth.listSettingsEntries()).entries.some(e => e.model === max.id)).toBe(false);
+    expect((await auth.pickChatEntryGroup()).some(e => e.model === max.id)).toBe(false);
+  });
+
+  it('upgrades a two-model quick setup once, preserving order, credentials and later removal', async () => {
+    const auth = await import('../../../src/main/features/auth');
+    const { userAuthProfilesFile } = await import('../../../src/main/paths');
+    const file = userAuthProfilesFile(TEST_UID);
+    const profileId = 'orkas-api:default';
+    const key = 'orkas-old-quick-setup-xxxxxxxx';
+    const models = ['orkas-llm-1.5-pro', 'orkas-llm-1.5'];
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({
+      version: 6,
+      profiles: { [profileId]: { type: 'api_key', provider: 'orkas-api', key, label: 'default' } },
+      entries: models.map((model, i) => ({ entryId: 'old-' + i, model, provider: 'orkas-api', profileId })),
+    }));
+    const rows = (await auth.listComposerEntries()).entries;
+    expect(rows.map(row => row.model)).toEqual([...models, 'orkas-llm-1.5-max']);
+    expect((await auth.pickChatEntryGroup()).map(row => row.apiKey)).toEqual([key, key, key]);
+    expect((await auth.listSettingsEntries()).entries.map(row => row.entryId)).toEqual(rows.map(row => row.entryId));
+    await auth.removeEntry(rows[2].entryId);
+    expect((await auth.listComposerEntries()).entries.map(row => row.model)).toEqual(models);
+  });
+
   it('configures all five public services idempotently with the documented model ids', async () => {
     const a = await import('../../../src/main/features/auth');
     await a.addApiKeyEntry('anthropic', 'claude-opus-4-8', 'third-party-key-xxxxxxxx', 'work');
@@ -286,7 +330,7 @@ describe('auth › Orkas API quick setup', () => {
         profileLabel: 'Orkas',
         profileMasked: 'orka…xxxx',
         recommended: true,
-        includedModels: ['DeepSeek V4.1 Flash', 'GPT-6 Luna', 'Claude-Sonnet-5', 'Gemini-3.8 Flash'],
+        includedModels: ['DeepSeek V4.1 Flash', 'GPT-6 Luna', 'Claude Haiku 5.5', 'Gemini Helium'],
       }),
       expect.objectContaining({
         model: 'orkas-llm-1.5-pro',
@@ -294,7 +338,15 @@ describe('auth › Orkas API quick setup', () => {
         official: true,
         profileLabel: 'Orkas',
         profileMasked: 'orka…xxxx',
-        includedModels: ['GPT-6.1 Sol', 'Claude Opus 5.5', 'Kimi K3'],
+        includedModels: ['GPT-6.2 Sol', 'Claude Sonnet 5.6', 'Gemini 4 Neon'],
+      }),
+      expect.objectContaining({
+        model: 'orkas-llm-1.5-max',
+        modelName: 'Orkas-1.5 Max',
+        official: true,
+        profileLabel: 'Orkas',
+        profileMasked: 'orka…xxxx',
+        includedModels: ['GPT-6.3 Astra', 'Claude Opus 5.6', 'Gemini 4 Carbon'],
       }),
     ]);
     expect((await a.listComposerEntries()).entries).toEqual(
@@ -1322,6 +1374,40 @@ describe('auth › pickChatEntryGroup + 冷却联动', () => {
     cd._clearAll();
   });
 
+  it('skips only the model a provider asked to wait, and updating the key clears its waits', async () => {
+    const a = await import('../../../src/main/features/auth');
+    const cd = await import('../../../src/main/model/core-agent/profile-cooldown');
+    cd._clearAll();
+    const key = await a.addApiKey('anthropic', 'k-wait-xxxxxxxx', 'shared');
+    const sonnet = await a.addEntry({ provider: 'anthropic', model: 'claude-sonnet-5', profileId: key.profileId });
+    const opus = await a.addEntry({ provider: 'anthropic', model: 'claude-opus-4-8', profileId: key.profileId });
+    // Saving may upgrade a model id; the wait belongs to the stored one.
+    const stored = new Map((await a.pickChatEntryGroup()).map(c => [c.entryId, c.model]));
+    const wait = (entryId: string) => cd.markCooldown(
+      cd.modelCooldownId(key.profileId, 'anthropic', stored.get(entryId)!), 'rate_limit', 'HTTP 429', 60_000, 429);
+
+    wait(opus.entryId);
+    const skipped: unknown[] = [];
+    expect((await a.pickChatEntryGroup({ onSkippedAhead: entry => skipped.push(entry) }))
+      .map(c => c.entryId)).toEqual([sonnet.entryId]);
+    expect(skipped).toEqual([expect.objectContaining({ model: stored.get(opus.entryId), reason: 'rate_limit' })]);
+    expect((await a.pickChatEntryGroup({ retryLocalCooldown: true })).map(c => c.entryId)).toEqual([sonnet.entryId]);
+    expect(a.allConfiguredModelsCooledDown()).toBe(false);
+    expect(await a.getChatPreloadApi()).toBe('anthropic-messages');
+
+    wait(sonnet.entryId);
+    expect(await a.pickChatEntryGroup()).toEqual([]);
+    // A provider wait is never re-probed early, even on a deliberate retry.
+    expect(await a.pickChatEntryGroup({ retryLocalCooldown: true })).toEqual([]);
+    expect(a.allConfiguredModelsCooledDown()).toBe(true);
+    expect(a.getConfiguredModelCooldown()).toMatchObject({ kind: 'rate_limit', providerWait: true, httpStatus: 429 });
+    expect(await a.getChatPreloadApi()).toBeNull();
+
+    await a.addApiKey('anthropic', 'k-wait-new-xxxxx', 'shared');
+    expect((await a.pickChatEntryGroup()).map(c => c.entryId)).toEqual([opus.entryId, sonnet.entryId]);
+    cd._clearAll();
+  });
+
   it('bumpEntryLastUsed 对不存在的 entryId 安全无操作', async () => {
     const a = await import('../../../src/main/features/auth');
     expect(() => a.bumpEntryLastUsed('nonexistent')).not.toThrow();
@@ -1644,6 +1730,7 @@ describe('auth › listModels', () => {
   it('returns the synchronized GPT-6 and GPT-5.6 catalog for OpenAI Codex', async () => {
     const a = await import('../../../src/main/features/auth');
     expect((await a.listModels('openai-codex')).models.map((model) => model.id)).toEqual([
+      'gpt-6.3-astra',
       'gpt-6.2-astra',
       'gpt-6.2-sol',
       'gpt-6.1-sol',
@@ -3672,6 +3759,7 @@ describe('shared native credential and catalog regressions', () => {
   it('offers the same GPT model choices across API key, Codex OAuth, and OpenRouter', async () => {
     const a = await import('../../../src/main/features/auth');
     const currentGptVersions = [
+      'gpt-6.3-astra',
       'gpt-6.2-astra',
       'gpt-6.2-sol',
       'gpt-6.1-sol',
@@ -3969,6 +4057,22 @@ describe('native OAuth and runtime resolvability boundaries', () => {
 });
 
 describe('public GPT compatibility probes', () => {
+  it.each([
+    ['anthropic', 'claude-opus-5-5', 'claude-opus-5-6'],
+    ['openrouter', 'anthropic/claude-opus-5.5', 'anthropic/claude-opus-5.6'],
+  ])('keeps the implicit %s connection probe independent of the newest picker choice', async (provider, probe, newest) => {
+    const stream = vi.fn(() => (async function* () { yield { type: 'text_delta', text: 'OK' }; })());
+    vi.doMock('#core-agent', async importOriginal => ({
+      ...await importOriginal<object>(),
+      createPiProvider: () => ({ stream }),
+    }));
+    const auth = await import('../../../src/main/features/auth');
+    const { profileId } = await auth.addApiKey(provider, 'fixture-claude-key');
+    expect((await auth.listModels(provider)).models[0].id).toBe(newest);
+    expect(await auth.testConnection(provider, undefined, profileId)).toMatchObject({ ok: true, model: probe });
+    expect(await auth.testConnection(provider, newest, profileId)).toMatchObject({ ok: true, model: newest });
+  });
+
   it.each(['openai', 'openai-codex'])('keeps existing connection probe selection on %s', async (provider) => {
     const stream = vi.fn(() => (async function* () { yield { type: 'text_delta', text: 'OK' }; })());
     vi.doMock('#core-agent', async importOriginal => ({
@@ -4001,4 +4105,182 @@ describe('public GPT compatibility probes', () => {
       .toMatchObject({ ok: true, model: 'gpt-6.1-sol' });
   });
 
+});
+
+describe('agent execution model', () => {
+  const run = (agentId = 'writer') => ({ agentId, userId: TEST_UID });
+  async function fixture() {
+    const auth = await import('../../../src/main/features/auth');
+    const add = (model: string) => auth.addCustomModelEntry({
+      baseUrl: 'https://fixture.example.test/v1', apiKey: 'fixture-' + model, model, label: model + '-private',
+    });
+    const selected = await add('writer-model');
+    const global = await add('global-model');
+    const choice = { entryId: selected.entryId, model: 'writer-model', thinkingLevel: 'high' as const };
+    await auth.setAgentModel(TEST_UID, 'writer', choice);
+    return { auth, selected, global, choice };
+  }
+
+  it('pins a separate version, then resets when only that version leaves the catalog', async () => {
+    const auth = await import('../../../src/main/features/auth');
+    const { profileId } = await auth.addApiKey('openai', 'fixture');
+    const { entryId } = await auth.addEntry({ provider: 'openai', model: 'gpt-5.6-sol', profileId });
+    await auth.setAgentModel(TEST_UID, 'writer', { entryId, model: 'gpt-5.6-terra' });
+    expect((await auth.pickChatEntryGroup({ agentModel: run() })).map(c => c.model)).toEqual(['gpt-5.6-terra', 'gpt-5.6-sol']);
+    expect((await auth.pickChatEntry())?.model).toBe('gpt-5.6-sol');
+    const { clientConfig } = await import('../../../src/main/features/client_config');
+    clientConfig.applyServerPayload({ immediate: { model_catalog: { providers: { openai: [
+      { id: 'gpt-5.6-sol', name: 'Fixture', contextWindow: 128000, maxTokens: 8192 },
+    ] } } }, restart: {}, config_hash: 'sha256:removed' }, '"removed"');
+    expect((await auth.pickChatEntryGroup({ agentModel: run() })).map(c => c.model)).toEqual(['gpt-5.6-sol']);
+    expect(await auth.getAgentModel(TEST_UID, 'writer')).toBeNull();
+  });
+
+  it('isolates concurrent runs and accounts, including an explicit choice equal to the global model', async () => {
+    const { auth, global, selected, choice } = await fixture();
+    await auth.setEntryThinking(TEST_UID, global.entryId, 'global-model', 'low');
+    await auth.setAgentModel(TEST_UID, 'commander', { entryId: global.entryId, model: 'global-model', thinkingLevel: null });
+    const snapshot = run();
+    const [writer, commander, other, general] = await Promise.all([snapshot, run('commander'), run('other'), undefined]
+      .map(agentModel => auth.pickChatEntryGroup({ agentModel })));
+    expect(writer.map(c => c.entryId)).toEqual([selected.entryId, global.entryId]);
+    expect(writer[0].thinkingLevel).toBe('high');
+    expect(commander[0].entryId).toBe(global.entryId);
+    expect(commander[0].thinkingLevel).toBeUndefined();
+    expect(other).toEqual(general);
+    expect(general[0]).toMatchObject({ entryId: global.entryId, thinkingLevel: 'low' });
+    expect(snapshot).toMatchObject({ selectedName: 'writer-model', selectedThinkingLevel: 'high' });
+    await auth.setAgentModel(TEST_UID, 'writer', null);
+    expect((await auth.pickChatEntryGroup({ agentModel: run() }))).toEqual(general);
+    expect((await auth.pickChatEntryGroup({ agentModel: snapshot }))[0]).toMatchObject(choice);
+    const users = await import('../../../src/main/features/users');
+    users.activateUser('other-owner');
+    await expect(auth.getAgentModel(TEST_UID, 'commander')).rejects.toThrow();
+    expect(await auth.getAgentModel('other-owner', 'commander')).toBeNull();
+  });
+
+  it('starts from composer thinking, keeps per-provider overrides and restores supported levels', async () => {
+    const auth = await import('../../../src/main/features/auth');
+    const add = async (model: string, baseUrl = 'https://api.openai.com/v1') => {
+      const { entryId } = await auth.addCustomModelEntry({
+        baseUrl, protocol: 'responses', contextWindow: 131072, label: model, model, apiKey: 'fixture-' + model,
+      });
+      return { entryId, model };
+    };
+    const strong = await add('gpt-5.2');
+    const limited = await add('gpt-5');
+    const other = await add('other-chat', 'https://gateway.example.test/v1');
+    const select = (selection: Parameters<typeof auth.setAgentModel>[2]) =>
+      auth.setAgentModel(TEST_UID, 'writer', selection);
+    const picked = async () => (await auth.pickChatEntryGroup({ agentModel: run() }))[0];
+    await auth.setEntryThinking(TEST_UID, strong.entryId, strong.model, 'low');
+    expect((await select(limited))?.thinkingLevel).toBe('low');
+    await auth.setEntryThinking(TEST_UID, strong.entryId, strong.model, 'medium');
+    expect((await picked()).thinkingLevel).toBe('low');
+    await select({ ...strong, thinkingLevel: 'xhigh' });
+    expect((await select(limited))?.thinkingLevel).toBeUndefined();
+    const limitedTurn = run();
+    expect((await auth.pickChatEntryGroup({ agentModel: limitedTurn }))[0].thinkingLevel).toBeUndefined();
+    expect(limitedTurn).not.toHaveProperty('selectedThinkingLevel');
+    expect((await select(other))?.thinkingLevel).toBeUndefined();
+    expect((await select(strong))?.thinkingLevel).toBe('xhigh');
+    expect((await picked()).thinkingLevel).toBe('xhigh');
+    await select({ ...limited, thinkingLevel: null });
+    expect((await select(strong))?.thinkingLevel).toBeUndefined();
+    expect((await auth.getEntryThinking(TEST_UID, strong.entryId)).level).toBe('medium');
+    await select(null);
+    expect((await select(strong))?.thinkingLevel).toBe('medium');
+  });
+
+  it('distinguishes an older missing level from explicitly choosing Default on the same account', async () => {
+    const { auth, choice, global } = await fixture();
+    const { userAuthProfilesFile } = await import('../../../src/main/paths');
+    const secrets = await import('../../../src/main/util/local-secret-store');
+    const file = userAuthProfilesFile(TEST_UID);
+    const ctx = { namespace: 'auth.profiles', ownerId: TEST_UID, recordId: 'auth-profiles.json' };
+    const initial = JSON.parse(secrets.decryptLocalSecret(ctx, fs.readFileSync(file, 'utf8')));
+    const selection = { entryId: choice.entryId, model: choice.model };
+    initial.agentModels.writer = selection;
+    fs.writeFileSync(file, secrets.encryptLocalSecret(ctx, JSON.stringify(initial)));
+    await auth.setEntryThinking(TEST_UID, global.entryId, 'global-model', 'medium');
+    expect((await auth.getAgentModel(TEST_UID, 'writer'))?.thinkingLevel).toBeUndefined();
+    expect((await auth.setAgentModel(TEST_UID, 'writer', selection))?.thinkingLevel).toBe('medium');
+    await auth.setAgentModel(TEST_UID, 'writer', { ...selection, thinkingLevel: null });
+    expect((await auth.setAgentModel(TEST_UID, 'writer', selection))?.thinkingLevel).toBeUndefined();
+    expect((await auth.getEntryThinking(TEST_UID, global.entryId)).level).toBe('medium');
+  });
+
+  it('respects provider cooldowns even on retry, retains the choice and recovers on the next run', async () => {
+    const { auth, selected, global, choice } = await fixture();
+    const cd = await import('../../../src/main/model/core-agent/profile-cooldown');
+    cd.markCooldown(selected.profileId, 'rate_limit', 'HTTP 429', 60_000);
+    const agentModel = run();
+    expect((await auth.pickChatEntryGroup({ agentModel })).map(c => c.entryId)).toEqual([global.entryId]);
+    expect(agentModel).toMatchObject({ selectedName: 'writer-model' });
+    cd.markCooldown(global.profileId, 'rate_limit', 'HTTP 429', 60_000);
+    expect(await auth.pickChatEntryGroup({ agentModel: run(), retryLocalCooldown: true })).toEqual([]);
+    cd._clearAll();
+    expect((await auth.pickChatEntryGroup({ agentModel: run() }))[0]).toMatchObject(choice);
+  });
+
+  it('rejects stale or forged writes and clears removed entries including the final model', async () => {
+    const { auth, selected, global, choice } = await fixture();
+    for (const patch of [{ entryId: 'missing' }, { model: 'other' }, { thinkingLevel: 'max' as const }]) {
+      await expect(auth.setAgentModel(TEST_UID, 'writer', { ...choice, ...patch })).rejects.toThrow();
+      expect(await auth.getAgentModel(TEST_UID, 'writer')).toMatchObject(choice);
+    }
+    await auth.removeEntry(selected.entryId);
+    const agentModel = run();
+    expect((await auth.pickChatEntryGroup({ agentModel })).map(c => c.entryId)).toEqual([global.entryId]);
+    expect(agentModel).not.toHaveProperty('selectedName');
+    expect(await auth.getAgentModel(TEST_UID, 'writer')).toBeNull();
+    await auth.setAgentModel(TEST_UID, 'writer', { entryId: global.entryId, model: 'global-model' });
+    await auth.removeEntry(global.entryId);
+    expect(await auth.pickChatEntryGroup({ agentModel: run() })).toEqual([]);
+    expect(await auth.getAgentModel(TEST_UID, 'writer')).toBeNull();
+    await auth.setAgentModel(TEST_UID, 'writer', null);
+  });
+
+  it('ignores a late missing-model receipt after a newer selection, and preserves other agents', async () => {
+    const { auth, choice, global } = await fixture();
+    await auth.setAgentModel(TEST_UID, 'reviewer', choice);
+    const oldTurn = run();
+    const [old] = await auth.pickChatEntryGroup({ agentModel: oldTurn });
+    expect(oldTurn).toMatchObject({ selectedThinkingLevel: 'high' });
+    await auth.setAgentModel(TEST_UID, 'writer', { entryId: global.entryId, model: 'global-model' });
+    old.onModelNotFound!();
+    expect(oldTurn).not.toHaveProperty('selectedThinkingLevel');
+    expect(oldTurn).not.toHaveProperty('selectedName');
+    expect(await auth.getAgentModel(TEST_UID, 'writer')).toMatchObject({ entryId: global.entryId });
+    expect(await auth.getAgentModel(TEST_UID, 'reviewer')).toMatchObject(choice);
+  });
+
+  it('recovers from a stale on-disk binding without changing credentials or restoring it later', async () => {
+    const { auth, global, choice } = await fixture();
+    const { userAuthProfilesFile } = await import('../../../src/main/paths');
+    const secrets = await import('../../../src/main/util/local-secret-store');
+    const file = userAuthProfilesFile(TEST_UID);
+    const ctx = { namespace: 'auth.profiles', ownerId: TEST_UID, recordId: 'auth-profiles.json' };
+    const read = () => JSON.parse(secrets.decryptLocalSecret(ctx, fs.readFileSync(file, 'utf8')));
+    const initial = read();
+    initial.agentModels = { writer: { ...choice, entryId: 'deleted' }, broken: {}, reviewer: choice };
+    fs.writeFileSync(file, secrets.encryptLocalSecret(ctx, JSON.stringify(initial)));
+    expect((await auth.pickChatEntryGroup({ agentModel: run() }))[0].entryId).toBe(global.entryId);
+    expect(await auth.getAgentModel(TEST_UID, 'writer')).toBeNull();
+    expect(read().agentModels).toEqual({ reviewer: choice });
+    expect(read().profiles).toEqual(initial.profiles);
+  });
+
+  it('retains the model on a missing credential and uses the next configured account', async () => {
+    const { auth, global, choice, selected } = await fixture();
+    const paths = await import('../../../src/main/paths');
+    const secrets = await import('../../../src/main/util/local-secret-store');
+    const file = paths.userAuthProfilesFile(TEST_UID);
+    const ctx = { namespace: 'auth.profiles', ownerId: TEST_UID, recordId: 'auth-profiles.json' };
+    const store = JSON.parse(secrets.decryptLocalSecret(ctx, fs.readFileSync(file, 'utf8')));
+    delete store.profiles[selected.profileId];
+    fs.writeFileSync(file, secrets.encryptLocalSecret(ctx, JSON.stringify(store)));
+    expect((await auth.pickChatEntryGroup({ agentModel: run() })).map(row => row.entryId)).toEqual([global.entryId]);
+    expect(await auth.getAgentModel(TEST_UID, 'writer')).toMatchObject({ entryId: choice.entryId, model: choice.model });
+  });
 });

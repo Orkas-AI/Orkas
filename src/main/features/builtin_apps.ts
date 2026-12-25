@@ -54,20 +54,26 @@ export function builtinAppDisplayTitle(meta: { title?: unknown; titleKey?: unkno
   const title = typeof meta.titleKey === 'string' && meta.titleKey ? t(meta.titleKey) : meta.title;
   return typeof title === 'string' ? title : fallback;
 }
-export function listBuiltinApps(uid: string) {
+export function listBuiltinApps(uid: string, onUnavailable?: (appId: string) => void) {
   const root=userBuiltinAppsDir(uid);
   if(!safeId(uid)||!isPathAllowed(root,[userLocalRoot(uid)]))throw new Error('app_list_failed');
   let names:string[];
   try{names=fs.readdirSync(root);}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return [];throw new Error('app_list_failed');}
   return names.filter(isBuiltinAppId).flatMap(id=>{
-    const dir=builtinAppRoot(uid,id);if(!dir)return [];
-    const meta=metadata(dir);
-    const title=builtinAppDisplayTitle(meta,id);
-    return [{id,source:'builtin' as const,appType:meta.appType==='web'?'web' as const:'local' as const,
-      titleKey:meta.titleKey,descriptionKey:meta.descriptionKey,
-      icon:meta.icon,
-      title,description:meta.descriptionKey?t(meta.descriptionKey):meta.description,
-      version:meta.version,savedAt:'',sourceCid:''}];
+    try {
+      const dir=builtinAppRoot(uid,id);if(!dir)return [];
+      const meta=metadata(dir);
+      const title=builtinAppDisplayTitle(meta,id);
+      return [{id,source:'builtin' as const,appType:meta.appType==='web'?'web' as const:'local' as const,
+        titleKey:meta.titleKey,descriptionKey:meta.descriptionKey,
+        icon:meta.icon,
+        title,description:meta.descriptionKey?t(meta.descriptionKey):meta.description,
+        version:meta.version,savedAt:'',sourceCid:''}];
+    } catch (error) {
+      if (!onUnavailable) throw error;
+      onUnavailable(id);
+      return [];
+    }
   }).sort((a,b)=>a.title.localeCompare(b.title));
 }
 

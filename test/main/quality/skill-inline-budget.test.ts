@@ -592,6 +592,7 @@ describe('builtin skill inline budget', () => {
 
     const privateRoutes = [
       { label: 'main:timeline', dir: mainDir, refs: ['timeline.md'] },
+      { label: 'main:walkthrough', dir: mainDir, refs: ['timeline.md', 'motion-design.md', 'interface.md'] },
       { label: 'main:ad', dir: mainDir, refs: ['timeline.md', 'ads.md', 'product-fidelity.md', 'generation.md', 'audio.md'] },
       {
         label: 'edit:transcript-or-screen-grounded',

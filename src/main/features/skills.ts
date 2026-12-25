@@ -29,8 +29,9 @@ import { parseFrontmatter as parsePortableSkillFrontmatter } from '../../core-ag
 import {
   userSkillsDir, userSkillChatDir, userSessionFile, WS_ROOT, SRC_ROOT,
   userMarketplaceSkillsDir, userSkillCatalogCacheFile,
-  userChatAttachmentsDir, userSystemSkillsDir,
+  userRoot, userSystemSkillsDir,
 } from '../paths';
+import { matchesSkillAttachment, type SkillAttachmentRef } from './group_chat/skill_import_sources';
 import { chatAttachmentDirForConversation } from '../util/project-layout';
 import { evictSession } from '../model/core-agent/session-store';
 import { getActiveUserId } from './users';
@@ -39,13 +40,14 @@ import { t, buildLanguageDirective, descriptionLang } from '../i18n';
 import { buildAttachmentManifest } from './chat_attachments';
 import { getLanguage } from './config';
 import { logErrorSummary } from '../util/log-redact';
-import { downloadBinaryWithProxyPolicy, isPublicRemoteIp, publicHttpsDownloadUrl } from '../util/proxy-dispatcher';
+import { binaryDownloadFailure, downloadBinaryWithProxyPolicy, isPublicRemoteIp, publicHttpsDownloadUrl } from '../util/proxy-dispatcher';
 import { repositoryCliNames } from './packages';
 import {
   appendEditChatCommentaryProcessItem,
   ensureEditChatRuntimeProcessItem,
   isEditChatWaitingForInputEvent,
   normalizeEditChatRuntimeEvent,
+  discardEditChatDraft,
   sanitizeEditChatCommentaryProcessItems,
 } from './edit_chat_runtime';
 
@@ -60,7 +62,7 @@ import { prompts } from '../prompts/loader';
 import { buildRuntimeDatetimeBlock } from '../prompts/runtime_context';
 import {
   nowIso, readJson, readJsonSync, writeJson, writeJsonSync, writeTextAtomicSync,
-  appendJsonlAtomic, invalidateLineCount, readJsonl,
+  appendJsonlAtomic, invalidateLineCount, readJsonl, renameWithRetry,
 } from '../storage';
 import { invalidateSkills as invalidateCoreAgentSkills } from '../model/core-agent/skill-registry';
 import {
@@ -81,8 +83,10 @@ import {
 import { normalizeInstallVersion } from './marketplace_installs';
 import { NAME_DISPLAY_MAX_UNITS, nameDisplayWidth } from '../util/name-limit';
 import {
+  type ArchiveFailure,
   extractBundleSafely,
   inspectMarketplaceBundle,
+  MarketplaceArchiveError,
   MAX_MARKETPLACE_BUNDLE_BYTES,
   parseMarketplaceBundle,
 } from './marketplace_bundle';
@@ -1434,11 +1438,14 @@ export async function updateCustomSkill(
 }
 
 export async function deleteCustomSkill(skillId: string): Promise<boolean> {
-  const userId = getActiveUserId();
+  return deleteCustomSkillForUser(skillId, getActiveUserId());
+}
+
+function deleteCustomSkillForUser(skillId: string, userId: string): boolean {
   const d = customSkillDir(skillId, userId);
   if (!fs.existsSync(d) || !fs.statSync(d).isDirectory()) return false;
   try { fs.rmSync(d, { recursive: true, force: true }); }
-  catch (err) { log.warn(`rmtree failed for ${skillId}: ${(err as Error).message}`); return false; }
+  catch (err) { log.warn('Skill rmtree failed', { error: logErrorSummary(err, { closed: true }) }); return false; }
 
   // Drop this account's per-skill edit chat directory + the matching
   // core-agent session jsonl. Without the session purge, recreating a
@@ -1447,20 +1454,22 @@ export async function deleteCustomSkill(skillId: string): Promise<boolean> {
   const chatDir = userSkillChatDir(userId, skillId);
   if (fs.existsSync(chatDir)) {
     try { fs.rmSync(chatDir, { recursive: true, force: true }); }
-    catch (err) { log.warn(`rm failed user=${userId} skill=${skillId}: ${(err as Error).message}`); }
+    catch (err) { log.warn('Skill chat directory rm failed', { error: logErrorSummary(err, { closed: true }) }); }
     invalidateLineCount(path.join(chatDir, 'chat.jsonl'));
   }
   const sessionId = defaultSkillSessionId(skillId);
-  try { evictSession(sessionId); } catch { /* cache may not hold it */ }
+  if (getActiveUserId() === userId) {
+    try { evictSession(sessionId); } catch { /* cache may not hold it */ }
+  }
   const sessionJsonl = userSessionFile(userId, sessionId);
   try { fs.unlinkSync(sessionJsonl); }
   catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-      log.warn(`session unlink user=${userId} skill=${skillId}: ${(err as Error).message}`);
+      log.warn('Skill session unlink failed', { error: logErrorSummary(err, { closed: true }) });
     }
   }
 
-  log.info(`deleted id=${skillId}`);
+  log.info('Deleted custom Skill');
   _invalidateSkillListCache({ userId });
   invalidateCoreAgentSkills().catch(() => { /* runner may not be loaded yet */ });
   return true;
@@ -1665,6 +1674,7 @@ export interface ImportFailure {
   skillId?: string;
   error: string;
   report?: QualityReport;
+  package_failure?: PackageFailure;
 }
 
 function _defaultSkillNameFromUrl(url: string): string {
@@ -1912,8 +1922,10 @@ async function _installSourceSkillRoots(
     continueOnError?: boolean;
     rejectExisting?: boolean;
     beforeCopy?: () => void;
+    checkAttachment?: () => void;
     seedMetadataChat?: boolean;
     draft?: SkillInstallDraft;
+    signal?: AbortSignal;
   } = {},
 ): Promise<ImportResult> {
   const uid = getActiveUserId();
@@ -1976,7 +1988,8 @@ async function _installSourceSkillRoots(
           failure = { sourceName, skillId: effectiveName, error: t('skills.errors.validation_blocked'), report };
         } else {
           failureCode = 'import_activation_failed';
-          if (getActiveUserId() !== uid) throw new Error('Account changed before Skill install');
+          if (getActiveUserId() !== uid || opts.signal?.aborted) throw new Error('Account changed or Skill install cancelled');
+          // Keep the ordinary create path's freshness for sync tombstones.
           fs.utimesSync(entryFile, new Date(), new Date());
           if (replacingDraft) {
             if (_sourceSkillMetadataVersion(target) !== opts.draft!.version || !_isPristineImportDraftSkillSync(effectiveName)) {
@@ -1984,11 +1997,21 @@ async function _installSourceSkillRoots(
             }
             draftBackup = stage + '.draft';
             fs.renameSync(target, draftBackup);
-          } else if (fs.existsSync(target)) {
-            throw new Error('Skill install target changed');
+            fs.renameSync(stage, target);
+          } else {
+            // A transient Windows lock may clear after a delay. Recheck the
+            // account, cancellation and destination before every rename attempt.
+            await renameWithRetry(stage, target, () => {
+              opts.checkAttachment?.();
+              if (getActiveUserId() !== uid || opts.signal?.aborted) {
+                throw new Error('Account changed or Skill install cancelled');
+              }
+              if (fs.existsSync(target) || fs.existsSync(path.join(userMarketplaceSkillsDir(uid), effectiveName))) {
+                throw new Error('Skill install target changed');
+              }
+              return true;
+            });
           }
-          // Keep the ordinary create path's freshness for sync tombstones.
-          fs.renameSync(stage, target);
           stage = '';
           activated = true;
           const fresh = _getCustomSkillForUser(effectiveName, uid)!;
@@ -2005,7 +2028,10 @@ async function _installSourceSkillRoots(
           log.warn('Could not restore Skill import draft', { error: logErrorSummary(restoreError) });
         }
       }
-      failure = { sourceName, skillId: effectiveName, error: t('skills.errors.package_item_failed') };
+      failure = {
+        sourceName, skillId: effectiveName, error: t('skills.errors.package_item_failed'),
+        ...(opts.rejectExisting ? { package_failure: _packageFailure(error, failureCode) } : {}),
+      };
       log.warn('Skill package install failed', { error: logErrorSummary(error) });
     } finally {
       try {
@@ -2018,7 +2044,13 @@ async function _installSourceSkillRoots(
       failures.push(failure);
       firstFailureCode ??= failureCode;
       if (!opts.continueOnError) {
-        for (const created of createdSkills) await deleteCustomSkill(created.id);
+        // A sibling rename can yield while the account or an earlier installation changes.
+        for (const created of createdSkills) {
+          const version = metadataTargets[created.id];
+          if (version && _sourceSkillMetadataVersion(customSkillDir(created.id, uid)) === version) {
+            deleteCustomSkillForUser(created.id, uid);
+          }
+        }
         return { ok: false, error: failure.error, report: failure.report, forceable: false, skillId: failure.skillId, failures,
           ...(opts.seedMetadataChat ? { code: failureCode } : {}) };
       }
@@ -2034,7 +2066,7 @@ async function _installSourceSkillRoots(
     };
   }
 
-  _invalidateSkillListCache();
+  _invalidateSkillListCache({ userId: uid });
   invalidateCoreAgentSkills().catch(() => { /* runner may not be loaded yet */ });
   const firstId = createdSkills[0].id;
   let importMetadataId: string | undefined;
@@ -2341,11 +2373,52 @@ export async function createFromDir(
   );
 }
 
+type PackageStage = 'source' | 'read' | 'inspect' | 'extract' | 'import' | 'discover' | DirectoryImportFailureCode;
+type PackageFailure = { stage: PackageStage } & (
+  | ArchiveFailure
+  | { code: 'archive_too_large'; actual_bytes: number; limit_bytes: number }
+  | { code: 'disk_full' | 'permission_denied' | 'read_only_filesystem' | 'file_not_found'
+    | 'archive_unsafe' | 'skill_package_import_failed' }
+);
+
+/** Only host-owned categories and measurements may cross the tool boundary. */
+function _packageFailure(error: unknown, stage: PackageStage): PackageFailure {
+  if (error instanceof MarketplaceArchiveError) return { stage, ...error.facts };
+  switch ((error as NodeJS.ErrnoException | null)?.code) {
+    case 'ENOSPC': return { stage, code: 'disk_full' };
+    case 'EACCES':
+    case 'EPERM': return { stage, code: 'permission_denied' };
+    case 'EROFS': return { stage, code: 'read_only_filesystem' };
+    case 'ENOENT': return { stage, code: 'file_not_found' };
+    default: return { stage, code: 'skill_package_import_failed' };
+  }
+}
+
+function _archiveFailureMessage(failure: PackageFailure): string {
+  switch (failure.code) {
+    case 'archive_too_many_entries':
+      return t('skills.errors.archive_entries', { count: failure.actual, max: failure.limit });
+    case 'archive_uncompressed_too_large':
+      return t('skills.errors.archive_expanded', { max: failure.limit_bytes / (1024 * 1024) });
+    case 'archive_invalid':
+    case 'archive_entry_unreadable':
+    case 'archive_unsupported':
+      return t('skills.errors.archive_invalid');
+    case 'disk_full': return t('errors.storage_full');
+    case 'permission_denied':
+    case 'read_only_filesystem': return t('skills.errors.archive_access');
+    default: return t('skills.errors.package_item_failed');
+  }
+}
+
 /** Import a user-selected local Skill directory or ZIP package without asking
  * the model to serialize unchanged files. This stricter package entry point
  * requires at least one SKILL.md, rejects existing ids instead of suffixing
  * duplicates, and lets valid siblings survive an independently rejected one. */
-async function _withSkillPackage<T extends ImportResult>(sourcePath: string, visit: (root: string, archiveStamp?: string) => Promise<T>): Promise<T | ImportResult> {
+async function _withSkillPackage(
+  uid: string, sourcePath: string, attachment: SkillAttachmentRef | undefined,
+  visit: (root: string, archiveStamp?: string, checkAttachment?: () => void) => Promise<SkillPackageResult>,
+): Promise<SkillPackageResult> {
   const trimmed = String(sourcePath || '').trim();
   if (!trimmed || !path.isAbsolute(trimmed)) {
     return { ok: false, error: t('skills.errors.path_not_absolute') };
@@ -2354,26 +2427,20 @@ async function _withSkillPackage<T extends ImportResult>(sourcePath: string, vis
   let realSource: string;
   let st: fs.Stats;
   try {
-    // Match promises.realpath during discovery, including Windows short names.
     realSource = fs.realpathSync.native(trimmed);
     st = fs.statSync(realSource);
-  } catch {
-    return { ok: false, error: t('skills.errors.dir_inaccessible') };
+  } catch (error) {
+    return { ok: false, error: t('skills.errors.dir_inaccessible'), package_failure: _packageFailure(error, 'source') };
   }
 
+  // Host-scoped account storage may live outside the desktop workspace.
   const black = _isBlacklistedImportSource(realSource);
-  // Current-turn ZIP attachments intentionally live inside Orkas's own data
-  // tree. Admit only a regular .zip beneath the active user's attachment
-  // pool; directories and every other workspace path remain blocked.
-  const isActiveUserAttachmentZip = st.isFile()
-    && path.extname(realSource).toLowerCase() === '.zip'
-    && _pathPolicyContains(
-      realSource,
-      _realPathForImportPolicy(userChatAttachmentsDir(getActiveUserId())),
-      process.platform,
-    );
-  if (black.blocked && !isActiveUserAttachmentZip) {
-    return { ok: false, error: t('skills.errors.import_refused', { reason: black.reason || '' }) };
+  const allowed = attachment
+    ? matchesSkillAttachment(uid, attachment, trimmed, realSource)
+    : !black.blocked && !_pathPolicyContains(realSource, _realPathForImportPolicy(userRoot(uid)), process.platform);
+  if (!allowed) {
+    const reason = black.blocked ? black.reason : t('skills.import_block.self_dir');
+    return { ok: false, error: t('skills.errors.import_refused', { reason }) };
   }
 
   if (st.isDirectory()) {
@@ -2385,6 +2452,7 @@ async function _withSkillPackage<T extends ImportResult>(sourcePath: string, vis
   if (st.size > MAX_MARKETPLACE_BUNDLE_BYTES) {
     return {
       ok: false,
+      package_failure: { stage: 'source', code: 'archive_too_large', actual_bytes: st.size, limit_bytes: MAX_MARKETPLACE_BUNDLE_BYTES },
       error: t('skills.errors.archive_too_large', {
         mb: (st.size / 1024 / 1024).toFixed(1),
         max: Math.round(MAX_MARKETPLACE_BUNDLE_BYTES / 1024 / 1024),
@@ -2392,16 +2460,24 @@ async function _withSkillPackage<T extends ImportResult>(sourcePath: string, vis
     };
   }
 
-  return _withSkillArchive(() => fs.readFileSync(realSource), visit);
+  const checkAttachment = attachment ? () => {
+    const current = fs.statSync(realSource);
+    if (current.dev !== st.dev || current.ino !== st.ino || current.size !== st.size
+      || current.ctimeMs !== st.ctimeMs || current.mtimeMs !== st.mtimeMs
+      || !matchesSkillAttachment(uid, attachment, trimmed, realSource)) throw new Error('Skill attachment changed');
+  } : undefined;
+  return _withSkillArchive(() => fs.readFileSync(realSource), (root, stamp) => visit(root, stamp, checkAttachment));
 }
 
-async function _withSkillArchive<T extends ImportResult>(
+async function _withSkillArchive(
   readArchive: () => Buffer,
-  visit: (root: string, archiveStamp: string, files: ReturnType<typeof inspectMarketplaceBundle>) => Promise<T>,
-): Promise<T | ImportResult> {
+  visit: (root: string, archiveStamp: string, files: ReturnType<typeof inspectMarketplaceBundle>) => Promise<SkillPackageResult>,
+): Promise<SkillPackageResult> {
   let extractDir = '';
+  let stage: PackageStage = 'read';
   try {
     const archiveBytes = readArchive();
+    stage = 'inspect';
     const zip: AdmZip = parseMarketplaceBundle(archiveBytes);
     const files = inspectMarketplaceBundle(zip);
     const archivePaths = new Set<string>();
@@ -2414,18 +2490,21 @@ async function _withSkillArchive<T extends ImportResult>(
       archivePaths.add(key);
       return false;
     }) || !_checkImportPaths(files.map(({ entry, relPath }) => ({ rel: relPath!.replace(/\/$/, ''), file: !entry.isDirectory })))) {
-      return { ok: false, error: t('skills.errors.archive_unsafe') };
+      return { ok: false, error: t('skills.errors.archive_unsafe'), package_failure: { stage, code: 'archive_unsafe' } };
     }
 
+    stage = 'extract';
     extractDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-skill-package-'));
     extractBundleSafely(zip, extractDir);
+    stage = 'import';
     return await visit(fs.realpathSync.native(extractDir), crypto.createHash('sha256').update(archiveBytes).digest('hex'), files);
   } catch (err) {
     log.warn('skill package archive import failed', {
       source_type: 'zip',
       error: logErrorSummary(err),
     });
-    return { ok: false, error: t('skills.errors.archive_invalid') };
+    const failure = _packageFailure(err, stage);
+    return { ok: false, error: _archiveFailureMessage(failure), package_failure: failure };
   } finally {
     if (extractDir) {
       try { fs.rmSync(extractDir, { recursive: true, force: true }); } catch { /* temp cleanup */ }
@@ -2445,9 +2524,36 @@ export interface SkillPackageCandidate {
 }
 
 export interface SkillPackageResult extends ImportResult {
+  /** Model-facing recovery facts; existing editor copy remains localized. */
+  package_failure?: PackageFailure;
+  download_failure?: { code: string; message: string; http_status?: number; limit_bytes?: number };
   preview?: { fingerprint: string; candidates: SkillPackageCandidate[]; unsupported: string[] };
   nextOffset?: number | null;
   externalCliNames?: string[];
+}
+
+/** Feedback only: this neither retries a download nor changes import eligibility. */
+function _skillDownloadFailure(error: unknown, signal?: AbortSignal, maxBytes = MAX_MARKETPLACE_BUNDLE_BYTES): NonNullable<SkillPackageResult['download_failure']> {
+  if (signal?.aborted) return { code: 'download_cancelled', message: 'Skill download was cancelled. Nothing was imported.' };
+  const failure = binaryDownloadFailure(error);
+  switch (failure.kind) {
+    case 'size_limit': return { code: 'download_too_large', limit_bytes: maxBytes,
+      message: 'The download exceeds the import size limit.' };
+    case 'timeout': return { code: 'download_timeout',
+      message: 'The Skill download timed out.' };
+    case 'network': return { code: 'download_network_error',
+      message: 'The Skill download connection failed.' };
+    case 'redirect': return { code: 'download_link_unavailable',
+      message: 'The Skill download link could not be followed within the allowed source rules.' };
+    case 'http': {
+      const status = failure.http_status!;
+      const temporary = status === 408 || status === 429 || status >= 500;
+      return { code: temporary ? 'download_temporarily_unavailable' : 'download_link_unavailable', http_status: status,
+        message: `The Skill download failed (HTTP ${status}).` };
+    }
+    default: return { code: 'download_failed',
+      message: 'The Skill download failed for an unknown reason.' };
+  }
 }
 
 function _githubSkillSource(source: string): { archiveUrl: string; folder: string[] } | undefined {
@@ -2504,11 +2610,12 @@ export async function importSkillPackageFromUrl(source: string, options: SkillPa
   if (!detected) return { ok: false, error: t('skills.errors.path_not_package') };
   if ('repository' in detected) return importSkillPackageFromGitHub(detected.repository, options);
   const uid = getActiveUserId();
+  const maxBytes = detected.raw ? 64 * 1024 : MAX_MARKETPLACE_BUNDLE_BYTES;
   try {
     const timeout = AbortSignal.timeout(10 * 60 * 1000);
     const { body } = await downloadBinaryWithProxyPolicy(detected.url.href, {
       label: 'skill download',
-      maxBytes: detected.raw ? 64 * 1024 : MAX_MARKETPLACE_BUNDLE_BYTES,
+      maxBytes,
       signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
       validateRedirectUrl: url => !!publicHttpsDownloadUrl(url.href),
       isAllowedDirectAddress: isPublicRemoteIp,
@@ -2521,8 +2628,9 @@ export async function importSkillPackageFromUrl(source: string, options: SkillPa
       return zip.toBuffer();
     }, (root, stamp) => _importNativeSkillPackage(uid, root, stamp, options));
   } catch (error) {
-    log.warn('Skill download failed', { error: logErrorSummary(error) });
-    return { ok: false, error: t('skills.errors.package_item_failed') };
+    const failure = _skillDownloadFailure(error, options.signal, maxBytes);
+    log.warn('Skill download failed', { code: failure.code, http_status: failure.http_status });
+    return { ok: false, error: t('skills.errors.package_item_failed'), download_failure: failure };
   }
 }
 
@@ -2530,8 +2638,9 @@ export async function importSkillPackageFromGitHub(source: string, options: Skil
   const uid = getActiveUserId();
   let github: ReturnType<typeof _githubSkillSource>;
   try { github = _githubSkillSource(source); } catch { /* malformed URL escape */ }
-  if (!github) return { ok: false, error: 'Supply a public HTTPS GitHub repository or tree URL, or attach a Skill ZIP.' };
-  if (options.signal?.aborted) return { ok: false, error: 'Skill import cancelled.' };
+  if (!github) return { ok: false, error: 'The source is not a supported public HTTPS GitHub repository or tree URL.' };
+  if (options.signal?.aborted) return { ok: false, error: 'Skill import cancelled.',
+    download_failure: _skillDownloadFailure(undefined, options.signal) };
 
   let body: Buffer;
   try {
@@ -2545,8 +2654,9 @@ export async function importSkillPackageFromGitHub(source: string, options: Skil
     });
     body = download.body;
   } catch (err) {
-    log.warn('skill repository download failed', { error: logErrorSummary(err) });
-    return { ok: false, error: 'Could not download the public GitHub repository within the import limits. Attach the Skill folder as a ZIP to continue.' };
+    const failure = _skillDownloadFailure(err, options.signal);
+    log.warn('skill repository download failed', { code: failure.code, http_status: failure.http_status });
+    return { ok: false, error: failure.message, download_failure: failure };
   }
   if (getActiveUserId() !== uid || options.signal?.aborted) return { ok: false, error: 'Skill import cancelled or account changed.' };
 
@@ -2555,15 +2665,15 @@ export async function importSkillPackageFromGitHub(source: string, options: Skil
     const wrappers = new Set(files.filter(({ entry }) => !entry.isDirectory).map(({ relPath }) => relPath!.split('/')[0]));
     const [wrapper] = wrappers;
     if (wrappers.size !== 1 || !wrapper || !fs.statSync(path.join(root, wrapper)).isDirectory()) {
-      return { ok: false, error: t('skills.errors.archive_invalid') };
+      return { ok: false, error: t('skills.errors.archive_invalid'), package_failure: { stage: 'import', code: 'archive_invalid' } };
     }
     const repoRoot = path.join(root, wrapper);
     const selectedRoot = path.join(repoRoot, ...folder);
     if (!fs.existsSync(selectedRoot) || !fs.statSync(selectedRoot).isDirectory()) {
-      return { ok: false, error: 'The directory is missing from the selected GitHub ref. Attach that Skill directory as a ZIP if the ref contains a slash.' };
+      return { ok: false, error: 'The directory is missing from the selected GitHub ref.' };
     }
     if (options.expectedFingerprint && options.expectedFingerprint !== archiveStamp) {
-      return { ok: false, error: 'The source changed after preview. Scan it again before selecting Skills.' };
+      return { ok: false, error: 'The source changed after preview.' };
     }
     if (!folder.length) {
       const executablePaths = new Set(files.filter(({ entry }) => !entry.isDirectory && ((entry.attr >>> 16) & 0o111))
@@ -2655,24 +2765,30 @@ async function _scanNativeSkillPackage(root: string, archiveStamp?: string, sign
   return { entries, fingerprint: archiveStamp || crypto.createHash('sha256').update(root).update(stamps.sort().join('\n')).digest('hex'), unsupported: [...unsupported].sort() };
 }
 
-export async function importSkillPackageFromPath(sourcePath: string, options: SkillPackageOptions = {}): Promise<SkillPackageResult> {
+export async function importSkillPackageFromPath(
+  sourcePath: string, options: SkillPackageOptions & { attachment?: SkillAttachmentRef } = {},
+): Promise<SkillPackageResult> {
   const uid = getActiveUserId();
-  return _withSkillPackage(sourcePath, (root, archiveStamp) => _importNativeSkillPackage(uid, root, archiveStamp, options));
+  return _withSkillPackage(uid, sourcePath, options.attachment, (root, archiveStamp, checkAttachment) =>
+    _importNativeSkillPackage(uid, root, archiveStamp, options, checkAttachment));
 }
 
 async function _importNativeSkillPackage(
-  uid: string, root: string, archiveStamp: string | undefined, options: SkillPackageOptions,
+  uid: string, root: string, archiveStamp: string | undefined, options: SkillPackageOptions, checkAttachment?: () => void,
 ): Promise<SkillPackageResult> {
+  let stage: PackageStage = 'discover';
   try {
     const scan = await _scanNativeSkillPackage(root, archiveStamp, options.signal);
+    stage = 'import';
     if (getActiveUserId() !== uid || options.signal?.aborted) return { ok: false, error: 'Skill import cancelled or account changed.' };
     if (options.draft && _sourceSkillMetadataVersion(customSkillDir(options.draft.id, uid)) !== options.draft.version) {
       return { ok: false, error: t('process.skill.final_no_changes') };
     }
     if (!scan.entries.length) return { ok: false, error: t('skills.errors.no_skill_md') };
     if (options.expectedFingerprint && options.expectedFingerprint !== scan.fingerprint) {
-      return { ok: false, error: 'The source changed after preview. Scan it again before selecting Skills.' };
+      return { ok: false, error: 'The source changed after preview.' };
     }
+    checkAttachment?.();
     if (options.preview || (scan.entries.length > 1 && !options.selection && !options.all)) {
       return { ok: true, preview: { fingerprint: scan.fingerprint, candidates: scan.entries.map(e => e.candidate), unsupported: scan.unsupported } };
     }
@@ -2681,7 +2797,7 @@ async function _importNativeSkillPackage(
       || !options.selection.length || options.selection.length > SKILL_PACKAGE_BATCH_SIZE
       || new Set(options.selection).size !== options.selection.length
       || options.selection.some(key => !scan.entries.some(e => e.candidate.key === key))))) {
-      return { ok: false, error: 'Select 1–10 distinct preview keys, or all with a non-negative offset.' };
+      return { ok: false, error: 'Selection requires 1–10 distinct preview keys, or all with a non-negative offset.' };
     }
     const selected = options.selection ? scan.entries.filter(e => options.selection!.includes(e.candidate.key))
       : scan.entries.slice(offset, offset + SKILL_PACKAGE_BATCH_SIZE);
@@ -2701,7 +2817,7 @@ async function _importNativeSkillPackage(
         continue;
       }
       const result = await _installSourceSkillRoots(null, item.files, [item.sourceRoot], item.candidate.bytes,
-        { continueOnError: true, rejectExisting: true, draft, beforeCopy: () => {
+        { continueOnError: true, rejectExisting: true, draft, signal: options.signal, checkAttachment, beforeCopy: () => {
           if (getActiveUserId() !== uid || options.signal?.aborted) throw new Error('Skill import cancelled.');
           for (const file of item.files) {
             const st = fs.lstatSync(file.src);
@@ -2720,8 +2836,8 @@ async function _importNativeSkillPackage(
     return { ok: skills.length > 0, skills, skill: skills[0], failures,
       ...(!skills.length ? { error: failures[0]?.error || 'No Skills selected at this offset.' } : {}),
       nextOffset: options.all && offset + processed < scan.entries.length ? offset + processed : null };
-  } catch {
-    return { ok: false, error: 'Skill discovery failed or exceeded its bounds. Select a narrower readable directory and scan again.' };
+  } catch (error) {
+    return { ok: false, error: t('skills.errors.package_item_failed'), package_failure: _packageFailure(error, stage) };
   }
 }
 
@@ -3094,7 +3210,7 @@ export async function clearSkillChat(userId: string, skillId: string): Promise<b
   for (const p of [skillChatMsgsPath(userId, skillId), skillChatMetaPath(userId, skillId)]) {
     if (fs.existsSync(p)) {
       try { await fsp.unlink(p); }
-      catch (err) { log.warn(`rm failed ${p}: ${(err as Error).message}`); }
+      catch (err) { log.warn('Skill chat rm failed', { error: logErrorSummary(err, { closed: true }) }); }
     }
   }
   invalidateLineCount(skillChatMsgsPath(userId, skillId));
@@ -3108,10 +3224,10 @@ export async function clearSkillChat(userId: string, skillId: string): Promise<b
   try { await fsp.unlink(userSessionFile(userId, sessionId)); }
   catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-      log.warn(`session unlink user=${userId} skill=${skillId}: ${(err as Error).message}`);
+      log.warn('Skill session unlink failed', { error: logErrorSummary(err, { closed: true }) });
     }
   }
-  log.info(`cleared user=${userId} skill=${skillId}`);
+  log.info('Cleared Skill chat');
   return true;
 }
 
@@ -4384,6 +4500,7 @@ async function* _streamSendToSkillChat(
       event = normalizeEditChatRuntimeEvent(event);
       if (isEditChatWaitingForInputEvent(event)) waitingForInput = true;
       const etype = event.type;
+      if (etype === 'draft-discard') streamingText = discardEditChatDraft(streamingText, event);
       if (etype === 'delta' && typeof event.text === 'string') {
         if (event.phase === 'commentary') {
           appendEditChatCommentaryProcessItem(
@@ -4637,8 +4754,10 @@ async function* _streamSendToSkillChat(
       } else if (errMsg) {
         const partial = _visibleInlineSkillEditText(streamingText, skillId).trim();
         const content = partial ? `${partial}\n\n${errMsg}` : errMsg;
+        // A reopened chat keeps Retry on a failed reply, as Agent edit chats do.
+        const failed = directImportMetadataOnly || !opts.abortSignal?.aborted;
         await _appendSkillChatMessage(userId, skillId,
-          { time: nowIso(), role: 'assistant', content, ...(directImportMetadataOnly ? { failed: true } : {}), ...(saved ? { process: saved } : {}) });
+          { time: nowIso(), role: 'assistant', content, ...(failed ? { failed: true } : {}), ...(saved ? { process: saved } : {}) });
       } else if (waitingForInput && !opts.abortSignal?.aborted) {
         await _appendSkillChatMessage(userId, skillId,
           { time: nowIso(), role: 'assistant', content: '', process: saved });

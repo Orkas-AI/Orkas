@@ -38,16 +38,22 @@ function stableHeadersContextKey(): string {
   ].join('\u0000');
 }
 
+/** Release metadata only. Do not read an account or a device identifier. */
+export function distributionHeaders(): Record<string, string> {
+  return {
+    [CLIENT_HEADER_NAMES.appVersion]: currentAppVersion() || 'unknown',
+    [CLIENT_HEADER_NAMES.platform]: desktopPlatform(),
+    [CLIENT_HEADER_NAMES.arch]: process.arch,
+    [CLIENT_HEADER_NAMES.channel]: currentClientChannel(),
+  };
+}
+
 function stableClientHeaders(): Readonly<Record<string, string>> {
   const context = stableHeadersContextKey();
   if (stableHeadersCache && stableHeadersContext === context) return stableHeadersCache;
-  const appVersion = currentAppVersion();
   stableHeadersCache = Object.freeze({
-    [CLIENT_HEADER_NAMES.appVersion]: appVersion || 'unknown',
-    [CLIENT_HEADER_NAMES.platform]: desktopPlatform(),
+    ...distributionHeaders(),
     [CLIENT_HEADER_NAMES.osVersion]: osVersion(),
-    [CLIENT_HEADER_NAMES.arch]: process.arch,
-    [CLIENT_HEADER_NAMES.channel]: currentClientChannel(),
   });
   stableHeadersContext = context;
   return stableHeadersCache;

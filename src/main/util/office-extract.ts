@@ -1,20 +1,35 @@
-/** Preserve the existing extractors while moving OOXML CPU work off main.
+/** Preserve the existing extractors while moving OOXML and PDF parsing off main.
  * Admission limits simultaneous work, never supported input or queue length. */
 import { Worker } from 'node:worker_threads';
 import * as path from 'node:path';
 import { isZipSpreadsheet, xlsBufferToMarkdown } from './extract-xls';
 
-export type OfficeExtraction = 'docx-markdown' | 'docx-html' | 'xlsx-markdown' | 'xlsx-html' | 'pptx-markdown' | 'pptx-html' | 'spreadsheet-markdown';
+export type OfficeExtraction = 'odt-text' | 'docx-markdown' | 'docx-html' | 'xlsx-markdown' | 'xlsx-html' | 'pptx-markdown' | 'pptx-html' | 'spreadsheet-markdown';
+type Extraction = OfficeExtraction | 'pdf-pages';
 type Input = Buffer | ((signal: AbortSignal) => Promise<Buffer>);
-type Job = { kind: OfficeExtraction; input: Input; resolve(value: string): void; reject(error: Error): void };
+type Job = { kind: Extraction; input: Input; resolve(value: any): void; reject(error: Error): void };
 const queue: Job[] = [];
 const active = new Set<{ cancel(): Promise<void> }>();
 const idle: Worker[] = [];
 let closing: Promise<void> | undefined;
 
 export function extractOffice(kind: OfficeExtraction, input: Input): Promise<string> {
+  return enqueue(kind, input);
+}
+
+/** Per-page text of a PDF (`extract-pdf.ts` pdfBufferToPagesInProcess, run in a thread). */
+export function extractPdfPages(input: Input): Promise<string[]> {
+  return enqueue('pdf-pages', input);
+}
+
+function enqueue(kind: Extraction, input: Input): Promise<any> {
   if (closing) return Promise.reject(new Error('Office extraction closed'));
   return new Promise((resolve, reject) => { queue.push({ kind, input, resolve, reject }); pump(); });
+}
+
+function validResult(kind: Extraction, value: unknown): boolean {
+  if (kind === 'pdf-pages') return Array.isArray(value) && value.every(page => typeof page === 'string');
+  return typeof value === 'string';
 }
 
 function pump(): void {
@@ -23,7 +38,8 @@ function pump(): void {
     const controller = new AbortController();
     let worker: Worker | undefined = idle.pop(), settled = false;
     let completion: Promise<void> | undefined;
-    const finish = (error?: Error, text?: string): Promise<void> => {
+    const failure = job.kind === 'pdf-pages' ? 'PDF extraction failed' : 'Office extraction failed';
+    const finish = (error?: Error, text?: unknown): Promise<void> => {
       if (completion) return completion;
       settled = true;
       const reuse = !error && worker && queue.length && !closing;
@@ -50,11 +66,11 @@ function pump(): void {
       if (listening) return;
       listening = true;
       worker!.once('message', message => {
-        if (message.ok && typeof message.text === 'string') void finish(undefined, message.text);
-        else void finish(new Error(String(message.error || 'Office extraction failed')));
+        if (message.ok && validResult(job.kind, message.text)) void finish(undefined, message.text);
+        else void finish(new Error(String(message.error || failure)));
       });
-      worker!.once('error', () => { void finish(new Error('Office extraction failed')); });
-      worker!.once('exit', () => { if (!settled) void finish(new Error('Office extraction failed')); });
+      worker!.once('error', () => { void finish(new Error(failure)); });
+      worker!.once('exit', () => { if (!settled) void finish(new Error(failure)); });
     };
     // A reused worker is already alive while its next lazy input is loading.
     if (worker) listen();
@@ -73,8 +89,8 @@ function pump(): void {
       listen();
       // Transfer an owned copy; caller buffers and caches must stay attached.
       const bytes = new Uint8Array(input);
-      worker.postMessage({ kind: job.kind === 'spreadsheet-markdown' ? 'xlsx-markdown' : job.kind, bytes }, [bytes.buffer]);
-    })().catch(error => { if (!settled) void finish(error instanceof Error ? error : new Error('Office extraction failed')); });
+      worker.postMessage({ kind: job.kind, bytes }, [bytes.buffer]);
+    })().catch(error => { if (!settled) void finish(error instanceof Error ? error : new Error(failure)); });
   }
 }
 

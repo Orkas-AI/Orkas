@@ -76,6 +76,40 @@ describe('skills › GitHub imports', () => {
     return zip.toBuffer();
   };
 
+  it.each([
+    ['invalid', 'Invalid or unsupported ZIP file'],
+    ['entries', 'Too many ZIP entries (501 > 500)'],
+    ['expanded', 'Uncompressed ZIP size exceeds 64 MiB'],
+  ])('shows the specific %s ZIP failure in the URL editor without installing', async (kind, expected) => {
+    const body = kind === 'invalid' ? Buffer.from('invalid') : repoZip({ 'SKILL.md': entry('collection') });
+    if (kind === 'entries') {
+      body.writeUInt16LE(501, body.length - 14);
+      body.writeUInt16LE(501, body.length - 12);
+    }
+    if (kind === 'expanded') body.writeUInt32LE(64 * 1024 * 1024 + 1, body.readUInt32LE(body.length - 6) + 24);
+    const proxy = await import('../../../src/main/util/proxy-dispatcher');
+    const download = vi.spyOn(proxy, 'downloadBinaryWithProxyPolicy').mockResolvedValue({ status: 200, body });
+    const i18n = await import('../../../src/main/i18n');
+    const previous = i18n.getCurrentLang();
+    try {
+      i18n.setCurrentLang('en');
+      const skills = await loadSkills();
+      const draft = await skills.createFromUrl(null, null, url);
+      const before = fs.readdirSync(customSkillsDir()).sort();
+      expectTestLog({ level: 'warn', message: /archive import failed/ });
+      const events = [];
+      for await (const event of skills.streamSendToSkillChat(TEST_UID, 'collection', 'Import this Skill', {
+        importMetadataId: draft.importMetadataId,
+      })) events.push(event);
+      expect(events).toEqual([{ type: 'error', text: expected }]);
+      expect(download).toHaveBeenCalledTimes(1);
+      expect(fs.readdirSync(customSkillsDir()).sort()).toEqual(before);
+    } finally {
+      i18n.setCurrentLang(previous);
+      download.mockRestore();
+    }
+  });
+
   it('preserves a standalone Skill from the URL editor and Commander and keeps the editor receipt', async () => {
     const source = Buffer.from([
       '---', 'name: collection', 'description: >-', '  Review a finished draft.',
@@ -158,6 +192,65 @@ describe('skills › GitHub imports', () => {
     } finally { download.mockRestore(); }
   });
 
+  it.each([
+    ['http-403', 'download_link_unavailable'], ['http-404', 'download_link_unavailable'],
+    ['http-429', 'download_temporarily_unavailable'], ['http-503', 'download_temporarily_unavailable'],
+    ['size', 'download_too_large'], ['redirect', 'download_link_unavailable'],
+    ['timeout', 'download_timeout'], ['network', 'download_network_error'],
+    ['lookalike', 'download_failed'],
+  ])('preserves %s recovery facts for repository and direct-link callers without installing', async (fault, code) => {
+    const proxy = await import('../../../src/main/util/proxy-dispatcher');
+    let failure: unknown;
+    if (fault.startsWith('http-') || fault === 'size' || fault === 'redirect') {
+      vi.stubGlobal('fetch', vi.fn(async () => fault === 'redirect'
+        ? new Response('', { status: 302, headers: { location: 'https://blocked.example/archive.zip' } })
+        : new Response('four', { status: fault.startsWith('http-') ? Number(fault.slice(5)) : 200 })));
+      try {
+        await proxy.downloadBinaryWithProxyPolicy('https://fixture.example/archive.zip', {
+          label: 'fixture download', retries: 0, maxBytes: fault === 'size' ? 3 : 64,
+          validateRedirectUrl: () => false,
+        });
+      } catch (error) { failure = error; }
+      finally { proxy._resetProxyRoutingForTests(); vi.unstubAllGlobals(); }
+      expect(failure).toBeDefined();
+    } else if (fault === 'timeout') failure = new DOMException('fixture deadline', 'TimeoutError');
+    else if (fault === 'network') failure = new TypeError('fixture transport', { cause: Object.assign(new Error(), { code: 'ECONNRESET' }) });
+    else failure = Object.assign(new Error('HTTP 503 timeout exceeds bytes https://private.example/fixture'), { status: 503 });
+    const download = vi.spyOn(proxy, 'downloadBinaryWithProxyPolicy').mockRejectedValue(failure);
+    try {
+      const skills = await loadSkills();
+      const before = fs.readdirSync(customSkillsDir()).sort();
+      expectTestLog({ level: 'warn', message: /download failed/i, count: 3 });
+      for (const source of [url, 'https://example.com/skills.zip', 'https://example.com/SKILL.md']) {
+        const result = await skills.importSkillPackageFromUrl(source);
+        expect(result.ok).toBe(false);
+        expect(result.download_failure).toMatchObject({ code, message: expect.any(String) });
+        const message = result.download_failure!.message;
+        expect(message).not.toMatch(/retry|later|attach|check |package only/i);
+        expect(result.error).not.toMatch(/attach|retry|try again/i);
+        if (fault === 'size') expect(result.download_failure?.limit_bytes).toBe(source.endsWith('.md') ? 65536 : 8388608);
+        if (fault.startsWith('http-')) expect(result.download_failure?.http_status).toBe(Number(fault.slice(5)));
+        expect(JSON.stringify(result)).not.toContain('private.example');
+        expect(fs.readdirSync(customSkillsDir()).sort()).toEqual(before);
+      }
+      expect(download).toHaveBeenCalledTimes(3);
+    } finally { download.mockRestore(); }
+  });
+
+  it('reports cancellation without suggesting a retry or starting another download', async () => {
+    const proxy = await import('../../../src/main/util/proxy-dispatcher');
+    const controller = new AbortController();
+    controller.abort();
+    const download = vi.spyOn(proxy, 'downloadBinaryWithProxyPolicy').mockRejectedValue(controller.signal.reason);
+    try {
+      const skills = await loadSkills();
+      const result = await skills.importSkillPackageFromGitHub(url, { signal: controller.signal });
+      expect(result).toMatchObject({ ok: false, download_failure: { code: 'download_cancelled' } });
+      expect(result.download_failure!.message).not.toMatch(/retry|later|ZIP/);
+      expect(download).not.toHaveBeenCalled();
+    } finally { download.mockRestore(); }
+  });
+
   it('previews an independent collection and imports only the chosen Skill from unchanged bytes', async () => {
     const proxy = await import('../../../src/main/util/proxy-dispatcher');
     const original = repoZip({
@@ -185,6 +278,69 @@ describe('skills › GitHub imports', () => {
     } finally { download.mockRestore(); }
   });
 
+  it.each([
+    ['ENOSPC', 'disk_full', 'extract'], ['EACCES', 'permission_denied', 'extract'],
+    ['EPERM', 'permission_denied', 'extract'], ['EROFS', 'read_only_filesystem', 'extract'],
+    ['PRIVATE_UNKNOWN', 'skill_package_import_failed', 'extract'],
+    ['ENOSPC', 'disk_full', 'import_stage_prepare_failed'],
+  ])('reports %s as %s at %s without copying exception details or installing', async (errno, code, stage) => {
+    const proxy = await import('../../../src/main/util/proxy-dispatcher');
+    const download = vi.spyOn(proxy, 'downloadBinaryWithProxyPolicy').mockResolvedValue({
+      status: 200, body: repoZip({ 'SKILL.md': entry('collection') }),
+    });
+    const skills = await loadSkills();
+    const before = fs.readdirSync(customSkillsDir()).sort();
+    const nativeFs = createRequire(import.meta.url)('node:fs');
+    const original = nativeFs.mkdtempSync.bind(nativeFs);
+    const temp = vi.spyOn(nativeFs, 'mkdtempSync').mockImplementation((...args: any[]) => {
+      if (String(args[0]).endsWith(stage === 'extract' ? 'orkas-skill-package-' : 'skill-import-')) {
+        throw Object.assign(new Error('ENOSPC private-path-canary'), { code: errno });
+      }
+      return original(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      expectTestLog({ level: 'warn', message: stage === 'extract' ? /archive import failed/ : /Skill package install failed/ });
+      const result = await skills.importSkillPackageFromGitHub(url);
+      expect(result.ok).toBe(false);
+      expect(stage === 'extract' ? result.package_failure : result.failures?.[0]?.package_failure).toEqual({ code, stage });
+      if (stage === 'extract') {
+        const { t } = await import('../../../src/main/i18n');
+        if (code === 'disk_full') expect(result.error).toBe(t('errors.storage_full'));
+        if (code === 'permission_denied' || code === 'read_only_filesystem') {
+          expect(result.error).toBe(t('skills.errors.archive_access'));
+        }
+      }
+      expect(JSON.stringify(result)).not.toMatch(/private-path-canary|PRIVATE_UNKNOWN/);
+      expect(download).toHaveBeenCalledTimes(1);
+      expect(fs.readdirSync(customSkillsDir()).sort()).toEqual(before);
+    } finally {
+      temp.mockRestore();
+      syncBuiltinESMExports();
+      download.mockRestore();
+    }
+  });
+
+  it.each([
+    ['archive_unsupported', 'inspect'],
+    ['archive_entry_unreadable', 'extract'],
+  ])('reports %s at %s without installing', async (code, stage) => {
+    const body = repoZip({ 'SKILL.md': entry('collection') });
+    const central = body.readUInt32LE(body.length - 6);
+    if (stage === 'inspect') body.writeUInt32LE(0xffffffff, central + 24); // ZIP64 sentinel
+    else body.writeUInt16LE(99, central + 10); // Unsupported compression method
+    const proxy = await import('../../../src/main/util/proxy-dispatcher');
+    const download = vi.spyOn(proxy, 'downloadBinaryWithProxyPolicy').mockResolvedValue({ status: 200, body });
+    try {
+      const skills = await loadSkills();
+      const before = fs.readdirSync(customSkillsDir()).sort();
+      expectTestLog({ level: 'warn', message: /archive import failed/ });
+      expect(await skills.importSkillPackageFromGitHub(url)).toMatchObject({ ok: false, package_failure: { code, stage } });
+      expect(fs.readdirSync(customSkillsDir()).sort()).toEqual(before);
+      expect(download).toHaveBeenCalledOnce();
+    } finally { download.mockRestore(); }
+  });
+
   it('rejects archives with filenames that alias other entries on Windows', async () => {
     const proxy = await import('../../../src/main/util/proxy-dispatcher');
     const download = vi.spyOn(proxy, 'downloadBinaryWithProxyPolicy').mockResolvedValue({ status: 200, body: repoZip({
@@ -194,7 +350,9 @@ describe('skills › GitHub imports', () => {
     try {
       const { importSkillPackageFromGitHub } = await loadSkills();
       const before = fs.readdirSync(customSkillsDir()).sort();
-      expect((await importSkillPackageFromGitHub(url)).ok).toBe(false);
+      expect(await importSkillPackageFromGitHub(url)).toMatchObject({
+        ok: false, package_failure: { stage: 'inspect', code: 'archive_unsafe' },
+      });
       expect(fs.readdirSync(customSkillsDir()).sort()).toEqual(before);
     } finally { download.mockRestore(); }
   });
@@ -2136,7 +2294,18 @@ describe('skills › createFromDir', () => {
     blockedZip.writeZip(blockedArchive);
 
     const s = await loadSkills();
-    const imported = await s.importSkillPackageFromPath(attachmentArchive);
+    const { bindSkillAttachment } = await import('../../../src/main/features/group_chat/skill_import_sources');
+    const { appendJsonl } = await import('../../../src/main/storage');
+    const { conversationMessageReadFile } = await import('../../../src/main/util/project-layout');
+    await appendJsonl(conversationMessageReadFile(TEST_UID, 'conversation-1'), {
+      id: 'source-message', from: 'user', received_at_ms: Date.now(), attachments: ['attached.zip'],
+    });
+    const attachment = await bindSkillAttachment(TEST_UID, 'conversation-1', null, 'source-message', attachmentArchive);
+    expect(attachment).toBeDefined();
+    expect(await s.importSkillPackageFromPath(attachmentArchive)).toMatchObject({ ok: false });
+    expect(await s.importSkillPackageFromPath(attachmentArchive, { attachment: { ...attachment!, cid: 'conversation-2' } }))
+      .toMatchObject({ ok: false });
+    const imported = await s.importSkillPackageFromPath(attachmentArchive, { attachment });
     const blocked = await s.importSkillPackageFromPath(blockedArchive);
 
     expect(imported.ok, JSON.stringify(imported)).toBe(true);
@@ -2304,6 +2473,58 @@ describe('skills › selected batch package import', () => {
     }
   });
 
+  it.each(['account switch', 'replacement'] as const)(
+    'rolls back only the original directory import after a locked sibling and %s', async outcome => {
+      skill('first-skill');
+      skill('second-skill');
+      const s = await loadSkills();
+      const users = await import('../../../src/main/features/users');
+      const { userSkillsDir, userSkillChatDir, userSessionFile } = await import('../../../src/main/paths');
+      const first = path.join(customSkillsDir(), 'first-skill');
+      const other = 'other-account';
+      const protectedFiles = [
+        path.join(userSkillsDir(other), 'first-skill', 'SKILL.md'),
+        path.join(userSkillChatDir(other, 'first-skill'), 'chat.jsonl'),
+        userSessionFile(other, 'skill-first-skill'),
+      ];
+      for (const file of protectedFiles) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, 'untouched');
+      }
+      const nativeFs: typeof fs = createRequire(import.meta.url)('node:fs');
+      const rename = nativeFs.renameSync;
+      let sawFirst = false;
+      const activation = vi.spyOn(nativeFs, 'renameSync').mockImplementation((from, to) => {
+        if (String(to) !== path.join(customSkillsDir(), 'second-skill')) return rename(from, to);
+        sawFirst = fs.existsSync(path.join(first, 'SKILL.md'));
+        if (outcome === 'replacement') {
+          rename(first, first + '-moved');
+          fs.mkdirSync(first);
+          fs.writeFileSync(path.join(first, 'SKILL.md'), 'new owner');
+          fs.mkdirSync(String(to));
+        } else users.activateUser(other);
+        throw Object.assign(new Error('temporary lock'), { code: 'EPERM' });
+      });
+      syncBuiltinESMExports();
+      expectTestLog({ level: 'warn', message: /Skill package install failed/ });
+      try {
+        const result = await s.createFromDir(null, null, source);
+        expect(sawFirst).toBe(true);
+        expect(result.ok).toBe(false);
+        expect(protectedFiles.map(file => fs.existsSync(file) && fs.readFileSync(file, 'utf8')))
+          .toEqual(['untouched', 'untouched', 'untouched']);
+        if (outcome === 'replacement') {
+          expect(fs.readFileSync(path.join(first, 'SKILL.md'), 'utf8')).toBe('new owner');
+        } else expect(fs.existsSync(first)).toBe(false);
+        expect(fs.existsSync(path.join(customSkillsDir(), '.tmp'))).toBe(false);
+      } finally {
+        activation.mockRestore();
+        syncBuiltinESMExports();
+        users.activateUser(TEST_UID);
+      }
+    },
+  );
+
   it('previews 265 Skills without writes, imports only selected roots and preserves nested references', async () => {
     for (let i = 0; i < 265; i++) skill(`skills/item-${String(i).padStart(3, '0')}`);
     const dir = skill('plugins/vendor/skills/large', 'large', 320);
@@ -2319,6 +2540,11 @@ describe('skills › selected batch package import', () => {
     const result = await s.importSkillPackageFromPath(source, {
       expectedFingerprint: preview.preview!.fingerprint, selection: ['plugins/vendor/skills/large', 'skills/item-000'],
     });
+    expect(result.failures?.map(failure => ({
+      source: failure.sourceName,
+      packageFailure: failure.package_failure,
+      rules: failure.report?.violations.map(violation => violation.rule),
+    })) ?? []).toEqual([]);
     expect(result.ok).toBe(true);
     expect(result.skills?.map(x => x.id).sort()).toEqual(['item-000', 'large']);
     expect(fs.readFileSync(path.join(customSkillsDir(), 'large', 'references', '319.md'), 'utf8')).toBe('Reference 319.\n');
@@ -2327,6 +2553,55 @@ describe('skills › selected batch package import', () => {
     expect(fs.existsSync(path.join(customSkillsDir(), '.mcp.json'))).toBe(false);
     expect(fs.readFileSync(path.join(dir, 'references', '319.md'), 'utf8')).toBe('Reference 319.\n');
   });
+
+  it.each(['available', 'claimed', 'cancelled', 'account changed'] as const)(
+    'rechecks Skill activation after a transient Windows rename failure (%s)', async outcome => {
+      const imported = skill('retry-skill');
+      const target = path.join(customSkillsDir(), 'retry-skill');
+      const sourceBytes = fs.readFileSync(path.join(imported, 'SKILL.md'));
+      const abort = new AbortController();
+      const s = await loadSkills();
+      const users = await import('../../../src/main/features/users');
+      const nativeFs: typeof fs = createRequire(import.meta.url)('node:fs');
+      const rename = nativeFs.renameSync;
+      let activationAttempts = 0;
+      const activation = vi.spyOn(nativeFs, 'renameSync').mockImplementation((from, to) => {
+        if (String(to) !== target || !path.basename(String(from)).startsWith('skill-import-')) return rename(from, to);
+        if (++activationAttempts === 1) {
+          if (outcome === 'claimed') fs.mkdirSync(target);
+          if (outcome === 'cancelled') abort.abort();
+          if (outcome === 'account changed') users.activateUser('other-account');
+          throw Object.assign(new Error('staged Skill is temporarily locked'), { code: 'EPERM' });
+        }
+        return rename(from, to);
+      });
+      syncBuiltinESMExports();
+      if (outcome !== 'available') expectTestLog({ level: 'warn', message: /Skill package install failed/ });
+      try {
+        const result = await s.importSkillPackageFromPath(source, { signal: abort.signal });
+        if (outcome === 'available') {
+          expect(result.failures).toEqual([]);
+          expect(result.skills?.map(row => row.id)).toEqual(['retry-skill']);
+          expect(activationAttempts).toBe(2);
+          expect(fs.readFileSync(path.join(target, 'SKILL.md'))).toEqual(sourceBytes);
+        } else {
+          expect(result.ok).toBe(false);
+          expect(result.failures).toEqual([expect.objectContaining({
+            sourceName: 'retry-skill', package_failure: { stage: 'import_activation_failed', code: 'skill_package_import_failed' },
+          })]);
+          expect(activationAttempts).toBe(1);
+          expect(fs.existsSync(target)).toBe(outcome === 'claimed');
+          if (outcome === 'claimed') expect(fs.readdirSync(target)).toEqual([]);
+        }
+        expect(fs.existsSync(path.join(customSkillsDir(), '.tmp'))).toBe(false);
+        expect(fs.readFileSync(path.join(imported, 'SKILL.md'))).toEqual(sourceBytes);
+      } finally {
+        activation.mockRestore();
+        syncBuiltinESMExports();
+        users.activateUser(TEST_UID);
+      }
+    },
+  );
 
   it('continues all-selection in bounded batches and does not overwrite on replay', async () => {
     for (let i = 0; i < 12; i++) skill(`skills/skill-${String(i).padStart(2, '0')}`);
@@ -2372,6 +2647,17 @@ describe('skills › selected batch package import', () => {
     const controller = new AbortController(); controller.abort();
     expect((await s.importSkillPackageFromPath(source, { all: true, signal: controller.signal })).ok).toBe(false);
     expect(fs.existsSync(customSkillsDir()) ? fs.readdirSync(customSkillsDir()) : []).toEqual([]);
+  });
+
+  it('distinguishes missing local files from compressed ZIP size limits before parsing', async () => {
+    const s = await loadSkills();
+    const archive = path.join(source, 'oversized.zip');
+    expect((await s.importSkillPackageFromPath(archive)).package_failure)
+      .toEqual({ stage: 'source', code: 'file_not_found' });
+    fs.writeFileSync(archive, '');
+    fs.truncateSync(archive, 8388609);
+    expect((await s.importSkillPackageFromPath(archive)).package_failure)
+      .toEqual({ stage: 'source', code: 'archive_too_large', actual_bytes: 8388609, limit_bytes: 8388608 });
   });
 
   it('keeps ZIP previews stable and reports duplicate names without copying unrelated files', async () => {
@@ -2596,6 +2882,76 @@ describe('skills › updateCustomSkill', () => {
 });
 
 describe('skills › deleteCustomSkill', () => {
+  it('keeps cleanup diagnostics private when a locked Skill is retried', async () => {
+    const id = 'private-cleanup-canary';
+    writeCustomSkill(id);
+    const s = await loadSkills();
+    const root = path.join(customSkillsDir(), id);
+    const nativeFs = createRequire(import.meta.url)('node:fs');
+    const original = nativeFs.rmSync.bind(nativeFs);
+    const rm = vi.spyOn(nativeFs, 'rmSync').mockImplementation((...args: any[]) => {
+      if (args[0] === root) throw Object.assign(new Error('private-path-canary ' + root), { code: 'EACCES' });
+      return original(...args);
+    });
+    syncBuiltinESMExports();
+    const warn = vi.spyOn(console, 'warn');
+    const info = vi.spyOn(console, 'info');
+    expectTestLog({ level: 'warn', message: /rmtree failed/ });
+    try {
+      expect(await s.deleteCustomSkill(id)).toBe(false);
+      expect(fs.existsSync(root)).toBe(true);
+      rm.mockRestore();
+      syncBuiltinESMExports();
+      expect(await s.deleteCustomSkill(id)).toBe(true);
+      expect(fs.existsSync(root)).toBe(false);
+      expect(JSON.stringify([warn.mock.calls, info.mock.calls])).not.toMatch(/private-cleanup-canary|private-path-canary/);
+      expect(warn).toHaveBeenCalledWith('[skills]', 'Skill rmtree failed',
+        { error: expect.objectContaining({ error_code: 'EACCES' }) });
+    } finally {
+      rm.mockRestore();
+      syncBuiltinESMExports();
+      warn.mockRestore();
+      info.mockRestore();
+    }
+  });
+
+  it('keeps account and chat paths out of successful and failed cleanup logs', async () => {
+    const id = 'private-chat-canary';
+    writeCustomSkill(id);
+    const s = await loadSkills();
+    const user = 'private-user-canary';
+    const file = path.join(tmpDir, user, 'cloud', 'chats', 'skill', id, 'chat.jsonl');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '{}\n');
+    const native = createRequire(import.meta.url)('node:fs/promises');
+    const original = native.unlink.bind(native);
+    const unlink = vi.spyOn(native, 'unlink').mockImplementation(async (p: unknown) => {
+      if (p === file) throw Object.assign(new Error('private-file-canary ' + file), { code: 'EPERM' });
+      return original(p);
+    });
+    syncBuiltinESMExports();
+    const warn = vi.spyOn(console, 'warn');
+    const info = vi.spyOn(console, 'info');
+    expectTestLog({ level: 'warn', message: /rm failed/ });
+    try {
+      await s.clearSkillChat(user, id);
+      expect(fs.existsSync(file)).toBe(true);
+      unlink.mockRestore();
+      syncBuiltinESMExports();
+      expect(await s.clearSkillChat(user, id)).toBe(true);
+      expect(fs.existsSync(file)).toBe(false);
+      expect(JSON.stringify([warn.mock.calls, info.mock.calls])).not.toMatch(/private-(chat|user|file)-canary/);
+      expect(warn).toHaveBeenCalledWith('[skills]', 'Skill chat rm failed',
+        { error: expect.objectContaining({ error_code: 'EPERM' }) });
+    } finally {
+      unlink.mockRestore();
+      syncBuiltinESMExports();
+      warn.mockRestore();
+      info.mockRestore();
+    }
+  });
+
+
   it('removes the dir', async () => {
     writeCustomSkill('target');
     const s = await loadSkills();
@@ -2655,6 +3011,20 @@ describe('skills › discardImportDraftIfPristine', () => {
     await s.createCustomSkill('draft1', 'desc');
     expect(await s.discardImportDraftIfPristine('draft1')).toBe(false);
     expect(fs.existsSync(path.join(customSkillsDir(), 'draft1'))).toBe(true);
+  });
+
+  it.each([[false, true], [true, undefined]] as const)('keeps a failed edit retryable after reopening but not one the user stopped (stopped: %s)', async (stopped, failed) => {
+    const s = await loadSkills();
+    await s.createCustomSkill('release-editor', 'desc');
+    const controller = new AbortController();
+    streamImpl.current = async function* () {
+      if (stopped) controller.abort();
+      yield { type: 'error', text: 'The configured model refused the request.' };
+    };
+    for await (const _event of s.streamSendToSkillChat(TEST_UID, 'release-editor', 'Add a rollback note.', { abortSignal: controller.signal })) { /* drain */ }
+    const reply = (await s.getSkillChatMessages(TEST_UID, 'release-editor')).at(-1);
+    expect(reply).toMatchObject({ role: 'assistant', content: expect.stringContaining('The configured model refused the request.') });
+    expect(reply.failed).toBe(failed);
   });
 
   it.each(['package', 'unfinished'] as const)('recycles a %s import draft after the edit chat settles and restores its conversation', async (outcome) => {
@@ -3171,6 +3541,24 @@ describe('skills › streamSendToSkillChat synthesized progress', () => {
     expect(rows.at(-1)?.content).toBe(terminalStatus === 'waiting_input' ? '' : 'done');
     const runtime = rows.at(-1)?.process?.find((item: any) => item.event?.stream === 'runtime');
     expect(runtime?.event?.data).toMatchObject({ phase: 'end', duration_ms: 37_000, status: terminalStatus === 'waiting_input' ? 'waiting_input' : 'success' });
+  });
+
+  it('does not persist a discarded draft when a recovered edit chat is later interrupted', async () => {
+    streamImpl.current = async function* () {
+      yield { type: 'delta', text: 'Checking the existing skill.', phase: 'commentary' };
+      yield { type: 'delta', text: 'Abandoned draft.', phase: 'final_answer' };
+      yield { type: 'draft-discard', text: 'Abandoned draft.', keepChars: 0 };
+      yield { type: 'delta', text: 'Latest partial.', phase: 'final_answer' };
+      yield { type: 'error', text: 'provider failed' };
+    };
+    writeCustomSkill('alpha');
+    const s = await loadSkills();
+    for await (const _event of s.streamSendToSkillChat('u1', 'alpha', 'edit')) { /* drain */ }
+    const chatPath = path.join(tmpDir, TEST_UID, 'cloud', 'chats', 'skill', 'alpha', 'chat.jsonl');
+    const rows = fs.readFileSync(chatPath, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    expect(rows.at(-1)?.content).toContain('Latest partial.');
+    expect(rows.at(-1)?.content).not.toContain('Abandoned draft.');
+    expect(JSON.stringify(rows.at(-1)?.process)).toContain('Checking the existing skill.');
   });
 
   it('persists an errored fallback runtime when no terminal receipt arrives', async () => {

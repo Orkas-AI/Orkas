@@ -285,6 +285,7 @@ describe('core-agent client skill sandbox env', () => {
       + JSON.stringify({ name: 'dispatch_to', description: 'dispatches', inputSchema: {} }).length,
     );
     expect(ctx.tool_names).toEqual(['dispatch_to', 'read_file']);
+    expect(ctx.dispatch_tools).toEqual({ dispatch_to: true, hand_off_to: false });
     expect(ctx.tool_list_mode).toBe('scoped');
     expect(ctx.tool_list_count).toBe(2);
     expect(ctx.tool_surface_mode).toBe('scoped');
@@ -310,6 +311,7 @@ describe('core-agent client skill sandbox env', () => {
 
     expect(ctx.tool_list_mode).toBe('legacy');
     expect(ctx.tool_surface_mode).toBe('scoped');
+    expect(ctx).not.toHaveProperty('dispatch_tools');
   });
 
   it('logs missing named-Agent skill_list metadata as lazy agent defaults instead of all skills', async () => {
@@ -455,6 +457,9 @@ describe('core-agent client skill sandbox env', () => {
       `#5 +240ms read_file end call=call...cdef error=false result_chars=${'second private output'.length}`,
     ]);
     expect(summary.toolTimelineTruncated).toBe(0);
+    expect(client.toolTimelineRecordsForLog(summary)).toEqual([
+      { part: 1, parts: 1, omitted: 0, timeline: summary.toolTimeline },
+    ]);
     expect(summary.runTimeline).toEqual([
       '#1 +50ms raw_text_delta chars=17',
       '#2 +75ms tool_input_delta tool=bash call=call...3456 input_bytes=24',

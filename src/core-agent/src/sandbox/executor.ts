@@ -9,6 +9,7 @@ import {
   type ChildProcess,
   type ChildProcessWithoutNullStreams,
 } from "node:child_process";
+import { isUtf8 } from "node:buffer";
 import fs from "node:fs";
 import path from "node:path";
 import { TextDecoder } from "node:util";
@@ -16,7 +17,7 @@ import { StringDecoder } from "node:string_decoder";
 import { createHash } from "node:crypto";
 import { createLogger } from "../shared/logger.js";
 import { errorCodeForLog } from "../shared/errors.js";
-import { blockedCommand } from "./command-policy.js";
+import { blockedCommand, type CheckedFileOperand } from "./command-policy.js";
 import { queueWindowsTreeCleanup } from "./windows-cleanup-batch.js";
 import { compilePowerShellChain, parsePowerShellChain } from "./powershell-chain.js";
 import {
@@ -42,6 +43,8 @@ export interface SandboxConfig {
   allowedDirs?: string[];
   /** Additional literal substring patterns blocked in every command. */
   blockedCommands?: string[];
+  /** Per-call file operands already checked by the host authorization layer. */
+  checkedFileOperand?: CheckedFileOperand;
   /** Whether to allow network access (default: true). */
   allowNetwork?: boolean;
   /** Environment variables to pass through. */
@@ -204,8 +207,7 @@ export function resolveShellTarget(shell: string, command: string, platform: Nod
 
 /** PowerShell writes its own output, and decodes native output it relays, in
  * the console code page: cp857 on Turkish Windows, cp850 on Portuguese, cp866
- * on Russian. decodeProcessOutput knows only UTF-8, the CJK pages and
- * windows-1252, so those users saw `S™ZLšK` for `SÖZLÜK` and copied the
+ * on Russian. Without an explicit encoding, users saw `S™ZLšK` for `SÖZLÜK` and copied the
  * garbled names back into paths and files (U005, 2026-11-30). Ask for UTF-8
  * (no BOM) before the command runs. `$OutputEncoding` also covers text piped
  * from PowerShell into programs such as `python -`. A host without a console
@@ -363,6 +365,17 @@ function decodedTextScore(text: string): number {
   return score;
 }
 
+// A locale name or UI language alone cannot distinguish ANSI and OEM output.
+function explicitCyrillicEncoding(env: OutputEncodingEnv): string | undefined {
+  const locale = env.LC_ALL || env.LC_CTYPE || env.LANG || "";
+  const charset = locale.split("@", 1)[0].split(".").pop()?.toLowerCase();
+  switch (charset) {
+    case "866": case "cp866": case "ibm866": return "ibm866";
+    case "1251": case "cp1251": case "windows-1251": return "windows-1251";
+    default: return undefined;
+  }
+}
+
 function windowsFallbackEncodings(env: OutputEncodingEnv = process.env): string[] {
   const lang = String(env.ORKAS_UI_LANG || env.LC_ALL || env.LANG || "").toLowerCase();
   const preferred = lang.startsWith("ja")
@@ -386,7 +399,12 @@ export function decodeProcessOutput(
 ): string {
   if (bytes.length === 0) return "";
   const utf8 = decodeWithEncoding(bytes, "utf-8") ?? bytes.toString("utf8");
-  if (platform !== "win32") return utf8;
+  if (platform !== "win32" || isUtf8(bytes)) return utf8;
+  const encoding = explicitCyrillicEncoding(env);
+  if (encoding) {
+    const decoded = decodeWithEncoding(bytes, encoding);
+    if (decoded != null) return decoded;
+  }
 
   const utf8Score = decodedTextScore(utf8);
   if (utf8Score === 0) return utf8;
@@ -416,6 +434,9 @@ export function createProcessOutputDecoder(
   // Preserve the BOM while counting consumed bytes; strip it only at stream start.
   const fresh = () => new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   let decoder = fresh();
+  // Once this pipe has disproved UTF-8, a later fragment of the same legacy
+  // filename can coincidentally be valid UTF-8. Keep its declared encoding.
+  let legacy: TextDecoder | undefined;
   let pending = Buffer.alloc(0);
   let atStart = true;
   const textAtStart = (text: string) => {
@@ -426,6 +447,7 @@ export function createProcessOutputDecoder(
   return {
     write(bytes, currentEnv = env) {
       if (!bytes.length) return "";
+      if (legacy) return legacy.decode(bytes);
       env = currentEnv;
       const input = pending.length ? Buffer.concat([pending, bytes]) : bytes;
       let text: string;
@@ -434,7 +456,11 @@ export function createProcessOutputDecoder(
       } catch {
         decoder = fresh();
         pending = Buffer.alloc(0);
-        return textAtStart(decodeProcessOutput(input, platform, env));
+        const encoding = explicitCyrillicEncoding(env);
+        if (encoding) {
+          try { legacy = new TextDecoder(encoding); } catch { /* Use the existing fallback without ICU support. */ }
+        }
+        return textAtStart(legacy ? legacy.decode(input) : decodeProcessOutput(input, platform, env));
       }
       // A valid UTF-8 stream retains at most three trailing bytes. Copy that
       // tail so it cannot keep an otherwise consumed pipe buffer alive.
@@ -442,6 +468,7 @@ export function createProcessOutputDecoder(
       return textAtStart(text);
     },
     end() {
+      legacy = undefined;
       const tail = pending;
       pending = Buffer.alloc(0);
       decoder = fresh();
@@ -984,9 +1011,17 @@ export class SandboxExecutor {
   private checkBlockedCommand(command: string): string | null {
     // Use the selected executable, including Windows cmd-wrapper overrides.
     // PowerShell, cmd and unknown/custom shells retain the prior policy.
-    const shell = shellBaseName(buildShellInvocation(this.config.shell, command).command).replace(/\.exe$/, "");
+    const executable = buildShellInvocation(this.config.shell, command).command;
+    const shell = shellBaseName(executable).replace(/\.exe$/, "");
     const posixLiterals = ["sh", "bash", "dash", "ksh", "zsh"].includes(shell);
-    return blockedCommand(command, this.config.blockedCommands, posixLiterals);
+    const env = this.config.env;
+    // The default noninteractive shell receives the same injected variables at
+    // spawn. Custom shells and startup overrides cannot supply this proof.
+    const outputDir = env?.ORKAS_OUTPUT_DIR;
+    const files = process.platform !== "win32" && executable === "/bin/sh" && this.config.checkedFileOperand && outputDir && env
+      && !Object.keys(env).some(key => key === "ENV" || key === "BASH_ENV" || key.startsWith("BASH_FUNC_"))
+      ? { variables: { ORKAS_OUTPUT_DIR: outputDir }, allows: this.config.checkedFileOperand } : undefined;
+    return blockedCommand(command, this.config.blockedCommands, posixLiterals, files);
   }
 }
 

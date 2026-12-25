@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { commandSessionWait, continueCommandSession, inspectCommandRead, PROCESS_INPUT_MAX_CHARS, resetCommandSessionsForTest, runningCommandSessions, stopCommandSessionsForHostExit, withCommandWaitProgress } from "./command-sessions.js";
+import { commandSessionWait, continueCommandSession, inspectCommandRead, PROCESS_INPUT_MAX_CHARS, resetCommandSessionsForTest, runningCommandSessionIds, stopCommandSessionsForHostExit, withCommandWaitProgress } from "./command-sessions.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -57,7 +57,7 @@ const PROCESS_DEFAULT_LIFETIME_MS = 6 * 60 * 60 * 1000;
 const PROCESS_MIN_LIFETIME_MS = 60_000;
 const PROCESS_MAX_LIFETIME_MS = 24 * 60 * 60 * 1000;
 const PROCESS_EXITED_RETENTION_MS = 60 * 60 * 1000;
-const PROCESS_MAX_RUNNING_PER_OWNER = 8;
+const PROCESS_MAX_RUNNING_PER_OWNER = 12;
 const PROCESS_INITIAL_ACTIVITY_WAIT_MS = process.platform === "win32" ? 1_500 : 300;
 
 const PROCESS_HOST_EXIT_BUDGET_MS = 5_000;
@@ -287,11 +287,19 @@ function terminalResultJson(
 
 export function processSessionCapacityError(ctx: ToolContext): ToolResult | null {
   const owner = processOwner(ctx);
-  const running = [...sessions.values()].filter((session) => session.owner === owner && session.status === "running").length
-    + runningCommandSessions(owner);
-  return running >= PROCESS_MAX_RUNNING_PER_OWNER
-    ? { content: `E_PROCESS_SESSION_LIMIT: at most ${PROCESS_MAX_RUNNING_PER_OWNER} running process sessions are allowed`, isError: true }
-    : null;
+  const ids = runningCommandSessionIds(owner);
+  for (const session of sessions.values()) {
+    if (session.owner === owner && session.status === "running") ids.push(session.id);
+  }
+  const limit = PROCESS_MAX_RUNNING_PER_OWNER;
+  if (ids.length < limit) return null;
+  let content = `E_PROCESS_SESSION_LIMIT: at most ${limit} running process sessions are allowed`;
+  // A fallback owner can share a capacity bucket without being safe to enumerate.
+  if (owner.trim() && ctx.state.processSessionOwnerBound !== false) {
+    const running_sessions = ids.slice(0, limit).map(session_id => ({ session_id, status: "running" }));
+    content += "\n" + JSON.stringify({ limit, running_sessions });
+  }
+  return { content, isError: true };
 }
 
 function startProcessSession(command: string, ctx: ToolContext, maxLifetimeMs: unknown): ProcessSession | ToolResult {

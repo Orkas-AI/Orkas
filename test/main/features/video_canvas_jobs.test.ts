@@ -115,6 +115,7 @@ import {
   stopVideoCanvasRender,
   stopVideoCanvasJobsForQuit,
   updateVideoCanvasVideo,
+  packageVideoCanvasBoard,
   videoCanvasDraftOptions,
   videoCanvasJobs,
   videoCanvasRedoOptions,
@@ -231,6 +232,108 @@ afterEach(async () => {
   resetVideoCanvasJobsForTest();
   delete process.env.CANVAS_JOBS_ROOT;
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+describe('local delivery bundles and desktop updates', () => {
+  function plan(extra = {}) {
+    const previous = { id: 'v1', sha256: 'd'.repeat(64), duration: 3 };
+    const data = { number: 1, title: 'Orange', next: 'produce', output: 'video', mode: 'director', handoff: true,
+      project: 'spot', production: { video: 'off' }, approvedAt: '2025-01-01T00:00:00Z', fps: 30, aspect: '9:16',
+      look: 'night', looks: [{ id: 'night', light: 'Neon', palette: ['#000000', '#33aa22'] }], subjects: [],
+      shots: [{ id: 'one', action: 'Pour', frames: 90, subjects: [] }], delivery: previous,
+      history: [{ id: 'v1', video: 'main', number: 1, sha256: previous.sha256 }], ...extra };
+    const revision = crypto.createHash('sha256').update(JSON.stringify(data)).digest('hex');
+    write('ad/videos/main/direction/000001/board.json', JSON.stringify({ ...data, revision }));
+    return revision;
+  }
+  const update = () => updateVideoCanvasVideo(CTX, 'main', async () => true);
+  it('updates a local cut without approving a board or exporting a bundle', async () => {
+    plan({ next: 'review' });
+    const publish = vi.spyOn(await import('../../../src/main/features/video_canvas_delivery'), 'publishCanvasDelivery');
+    expect(await updateVideoCanvasVideo(CTX, 'main', async () => true)).toEqual({ ok: true });
+    await until(() => !!lastOf('done') || !!lastOf('failed'));
+    expect(mocks.ship).toHaveBeenCalledOnce();
+    expect(publish).not.toHaveBeenCalled();
+    publish.mockRestore();
+  });
+  it.each(['success','mismatch','failure','exception'] as const)('keeps the shipped MP4 on %s and never runs rendering again', async outcome => {
+    const base = plan();
+    const revision = 'a'.repeat(64);
+    const publish = vi.spyOn(await import('../../../src/main/features/video_canvas_delivery'), 'publishCanvasDelivery')
+      .mockImplementation(async () => {
+        if (outcome === 'exception') throw new Error('disk unavailable');
+        if (outcome === 'success') return { ok: true, revision };
+        return { ok: false, code: outcome === 'mismatch' ? 'mismatch' : 'failed' };
+      });
+    expect(await update()).toEqual({ ok: true });
+    await until(() => !!lastOf('done') || !!lastOf('failed'));
+    expect(publish).toHaveBeenCalledOnce();
+    expect(publish.mock.calls[0][0]).toMatchObject({ base, video: 'main', version: 'v2', root: path.join(workspace, 'ad') });
+    expect(events.filter(e => e.phase === 'package')).toMatchObject([{ status: 'running', version: 'v2' }]);
+    expect(lastOf('done')).toMatchObject({ version: 'v2', ...(outcome === 'success' ?
+      { bundle: { base, revision } } : { bundleIssue: outcome === 'mismatch' ? 'mismatch' : 'failed' }) });
+    expect(lastOf('failed')).toBeUndefined();
+    expect(mocks.render).toHaveBeenCalledOnce();
+    expect(mocks.ship).toHaveBeenCalledOnce();
+    expect(mocks.videoExecute).not.toHaveBeenCalled();
+    expect(mocks.imageExecute).not.toHaveBeenCalled();
+  });
+  it('does not package a failed ship or a direct, private, unbound, or already delivered cut', async () => {
+    const publish = vi.spyOn(await import('../../../src/main/features/video_canvas_delivery'), 'publishCanvasDelivery');
+    plan();
+    mocks.ship.mockResolvedValueOnce({ ok: false, errorCode: 'E_VIDEO_SHIP_BLOCKED' });
+    await update();
+    await until(() => !!lastOf('failed'));
+    for (const row of [{ handoff: false }, { history: [{ id: 'v1', video: null, number: 1, sha256: 'd'.repeat(64) }] },
+      { approvedAt: undefined }, { cloud: true }, { repeat: true }]) {
+      plan(row);
+      events.length = 0;
+      if (row.repeat) mocks.ship.mockResolvedValueOnce({ ok: true, version: { id: 'v1', sha256: 'd'.repeat(64) } });
+      if (row.cloud) await updateVideoCanvasVideo(CTX, 'main');
+      else await update();
+      await until(() => !!lastOf('done'));
+      expect(lastOf('done')?.bundleIssue).toBeUndefined();
+    }
+    expect(publish).not.toHaveBeenCalled();
+  });
+  it('cancels a package on an edit and ignores its late result', async () => {
+    plan();
+    let abort: AbortSignal | undefined;
+    vi.spyOn(await import('../../../src/main/features/video_canvas_delivery'), 'publishCanvasDelivery')
+      .mockImplementation(input => new Promise(resolve => {
+        abort = input.signal;
+        abort.addEventListener('abort', () => resolve({ ok: false, code: 'changed' }));
+      }));
+    await update();
+    await until(() => !!abort || !!lastOf('done'));
+    stopVideoCanvasRender(CTX, 'main');
+    await stopVideoCanvasJobsForQuit();
+    expect(abort?.aborted).toBe(true);
+    expect(lastOf('done')).toBeUndefined();
+    expect(lastOf('failed')).toBeUndefined();
+    expect(lastOf('stopped')).toBeDefined();
+  });
+  it('keeps a manual retry exclusive and rechecks conversation ownership when the writer completes', async () => {
+    const base = plan();
+    let active = true, busy = true;
+    const check = { isBusy: () => busy, current: async () => active };
+    const retry = () => packageVideoCanvasBoard(CTX, 'main', base, 'v2', check);
+    const writer = vi.spyOn(await import('../../../src/main/features/video_canvas_delivery'), 'publishCanvasDelivery')
+      .mockImplementation(async input => {
+        expect(await input.isCurrent()).toBe(true);
+        expect(await retry()).toMatchObject({ ok: false, code: 'busy' });
+        active = false;
+        return await input.isCurrent() ? { ok: true, revision: 'b'.repeat(64) } : { ok: false, code: 'changed' };
+      });
+    expect(await retry()).toMatchObject({ ok: false, code: 'busy' });
+    busy = false;
+    expect(await retry()).toMatchObject({ ok: false, code: 'changed' });
+    expect(writer).toHaveBeenCalledOnce();
+    expect(mocks.render).not.toHaveBeenCalled();
+    expect(mocks.ship).not.toHaveBeenCalled();
+    expect(mocks.videoExecute).not.toHaveBeenCalled();
+    expect(mocks.imageExecute).not.toHaveBeenCalled();
+  });
 });
 
 describe('rendering when the user updates a video', () => {
@@ -1727,6 +1830,46 @@ describe('adding footage to a take', () => {
     });
     expect(lastOf('done', 'redo')).toMatchObject({ added_refs: 1 });
   });
+  it('makes a still without the image taken out, and the others keep what they are for', async () => {
+    configure();
+    addStill({
+      reference_images: ['ad/media/a.png', 'ad/media/b.png'],
+      reference_image_urls: ['https://images.example/style.png'],
+      reference_bindings: [{ index: 0, role: 'identity' }, { index: 1, role: 'layout' }, { index: 2, role: 'style' }],
+    });
+    succeed('still-2');
+
+    expect(await redo('still', { inputs: { removed: ['asset:a'], added: ['c'] } })).toEqual({ ok: true });
+    await until(() => !!lastOf('done', 'redo'));
+
+    expect(mocks.imageExecute.mock.calls[0][0]).toMatchObject({
+      reference_images: ['ad/media/b.png', abs('media/c.png')],
+      reference_image_urls: ['https://images.example/style.png'],
+      reference_bindings: [{ index: 0, role: 'layout' }, { index: 2, role: 'style' }],
+    });
+  });
+
+  it('prices and makes a video without the footage taken out, and from its words once none is left', async () => {
+    configure('doubao');
+    addTake('rich', { request: { reference_image_paths: ['ad/media/a.png', 'ad/media/b.png'] } });
+    succeed();
+
+    expect(await quoteVideoCanvasRedo(CTX, 'rich', 'doubao', { removed: ['asset:a'] })).toMatchObject({ ok: true });
+    expect(mocks.quote.mock.calls[0][0][0]).toMatchObject({ reference_image_paths: [abs('media/b.png')] });
+    expect(await redo('rich', { inputs: { removed: ['asset:a', 'asset:b'] } })).toEqual({ ok: true });
+    await until(() => !!lastOf('done', 'redo'));
+
+    const [input] = mocks.videoExecute.mock.calls[0];
+    for (const field of ['reference_image_paths', 'first_frame', 'last_frame']) expect(input).not.toHaveProperty(field);
+  });
+
+  it('makes a framed video from its words once its frame is taken out', async () => {
+    configure('doubao');
+    addTake('framed', { request: { reference_image_paths: [], first_frame: 'ad/media/a.png' } });
+
+    expect(await videoCanvasRedoOptions(CTX, 'framed', { removed: ['asset:a'] })).toMatchObject({ ok: true, method: 'references' });
+    expect(await reasons('framed', { removed: ['asset:a'] })).toEqual({ doubao: null });
+  });
 });
 
 // Decided 2026-11-10 (plan 27.20): a line drawn from footage or a shot makes a new shot, as TapNow
@@ -1943,6 +2086,48 @@ describe('making a new shot', () => {
 
   // Decided 2026-11-10 (plan 27.21): a new shot keeps the user's sharpness and sound too; a service
   // that cannot make a setting makes the nearest one, and one that cannot leave sound out has it.
+  it('uses the configured Seedance 2.6 route and 4K request in the canvas', async () => {
+    mocks.candidates = [{ entry: { ...SERVICES.doubao, model: 'doubao-seedance-2-6-261215' } }];
+    const id = await draft({ prompt: 'A river', choice: 'doubao', duration: 30, resolution: '4k' });
+    const { options, byId } = await choicesOf(id);
+    expect(options.current).toBe('doubao');
+    expect(byId.doubao).toMatchObject({
+      name: 'Seedance 2.6', resolutions: ['720p', '1080p', '4k'],
+      durations: expect.arrayContaining([-1, 4, 30]), params: { duration: 30, resolution: '4k' },
+    });
+    expect(await quoteVideoCanvasDraft(CTX, id)).toMatchObject({ ok: true });
+    succeed();
+    expect(await generate(id)).toEqual({ ok: true });
+    await until(() => !!lastOf('done', 'new_shot'));
+    expect(mocks.videoToolOpts.at(-1)).toMatchObject({ videoRoute: 'doubao' });
+    expect(mocks.videoExecute.mock.calls[0][0]).toMatchObject({ resolution: '4k', duration: 30 });
+  });
+
+  it('offers the configured HappyWan Prime limits and adjusts framed 4K requests', async () => {
+    const entry = {
+      ...SERVICES.doubao, id: 'happywan', provider: 'aliyun', model: 'happywan-prime',
+      workspaceId: 'workspace123', region: 'ap-southeast-1',
+    };
+    mocks.candidates = [{ entry }];
+    const id = await draft({ prompt: 'A river', choice: entry.id, duration: 45, resolution: '4k' });
+    const { byId } = await choicesOf(id);
+    expect(byId.happywan).toMatchObject({
+      name: 'HappyWan Prime', resolutions: ['480p', '720p', '1080p', '4k'],
+      durations: expect.arrayContaining([35, 40, 45]), params: { duration: 45, resolution: '4k' },
+    });
+    expect(await quoteVideoCanvasDraft(CTX, id)).toMatchObject({ ok: true });
+    succeed();
+    expect(await generate(id)).toEqual({ ok: true });
+    await until(() => !!lastOf('done', 'new_shot'));
+    expect(mocks.videoToolOpts.at(-1)).toMatchObject({ videoRoute: entry.id });
+    expect(mocks.videoExecute.mock.calls[0][0]).toMatchObject({ resolution: '4k', duration: 45 });
+
+    const framed = await draft({ prompt: 'A river', method: 'frames', resolution: '4k' });
+    expect((await choicesOf(framed)).byId.happywan).toMatchObject({
+      resolutions: ['480p', '720p', '1080p'], params: { resolution: '1080p' },
+    });
+  });
+
   it('keeps a new shot\'s settings where a service offers them, and the nearest otherwise', async () => {
     mocks.candidates = [{ entry: SERVICES.doubao }, { entry: veo() }, { entry: SERVICES.h3 }];
     const id = await draft({ prompt: 'pour juice', ratio: '21:9', duration: 12, resolution: '1080p', audio: true });
@@ -2014,7 +2199,7 @@ describe('making a new shot', () => {
       output_path: abs(`shots/${id}.mp4`),
       production_dir: path.join(workspace, 'ad'),
       shot: id,
-      label: 'pour juice slowl',
+      label: 'pour juice slowl…',
       reference_image_paths: [abs('media/b.png')],
       ratio: '9:16',
       duration: 5,

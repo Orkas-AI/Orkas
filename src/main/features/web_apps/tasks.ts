@@ -29,6 +29,9 @@ interface Receipt {
 }
 export interface TaskInspection {
     status: string; text: string;
+    /** Explicit reply projection for failed tasks. An empty reply is valid. */
+    replyText?: string;
+    error?: { code: string; message?: string };
     files: Array<{ id: string; name: string; bytes: number; version?: string; path?: string; published?: boolean }>;
     [key: string]: unknown;
 }
@@ -79,11 +82,16 @@ export class AppTaskService {
     }
     private async read(file: string, requestId: string): Promise<Receipt | null> {
         try {
-            if ((await fs.stat(file)).size > 262144) throw new AppError('E_TASK');
+            const { size } = await fs.stat(file);
+            // A new failure may include a second, bounded text field for legacy SDK readers.
+            if (size > 512 * 1024) throw new AppError('E_TASK');
             const v = JSON.parse(await fs.readFile(file, 'utf8'));
             if (![1, 2].includes(v.version) || v.requestId !== requestId || !/^[a-f0-9]{64}$/.test(v.fingerprint)
                 || !['preparing', 'dispatching', 'submitted', 'rejected'].includes(v.phase) || (v.cid && !safeId(v.cid))
                 || (v.sessionId && !token(v.sessionId)) || (v.result && (!terminal(v.result.status) || typeof v.result.text !== 'string' || !Array.isArray(v.result.files)))) throw new AppError('E_TASK');
+            const replyText = v.result?.replyText;
+            if (replyText !== undefined && (v.result.status !== 'failed' || typeof replyText !== 'string' || replyText.length > 40_000)) throw new AppError('E_TASK');
+            if (replyText === undefined && size > 256 * 1024) throw new AppError('E_TASK');
             if (v.baseline !== undefined && (!Array.isArray(v.baseline) || v.baseline.length > 1000 || !v.baseline.every(safeId))) throw new AppError('E_TASK');
             if (v.output !== undefined && !validTaskOutput(v.deliverable, v.output)) throw new AppError('E_TASK');
             return v;
@@ -143,9 +151,11 @@ export class AppTaskService {
                 if (!terminal(result.status)) return unfinished();
                 if (!this.deps.archive) return;
                 if (v.interactionRejected && !v.cancelRequested) {
+                    if (result.status === 'completed') result.replyText = result.text;
                     result.status = 'failed'; result.error = { code: 'E_INTERACTION_REQUIRED' };
                 }
                 if (result.status === 'completed' && v.deliverable && v.deliverable !== 'text' && !result.files.length) {
+                    result.replyText = result.text;
                     result.status = 'failed'; result.error = { code: 'E_OUTPUT_MISSING' };
                 }
                 v.result = await this.deps.archive(s.userId, v.cid, result, s, requestId, v.deliverable, v.output);

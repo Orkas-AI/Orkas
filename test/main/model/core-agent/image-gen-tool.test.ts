@@ -157,6 +157,28 @@ describe('timeline still generation admission', () => {
     expect(JSON.parse(fs.readFileSync(path.join(root, 'ad/assets.json'), 'utf8')).assets).toEqual([expect.objectContaining({ kind: 'image', path: 'still.png', shot: 'hero', label: 'Hero still', origin: 'generated' })]);
     const again = await t.execute(input(), ctx()); expect(again.content).toContain('already finished'); expect(again.content).not.toContain('paid for'); expect(h.generateImage).toHaveBeenCalledTimes(1);
   });
+  it('shares the completed still between simultaneous submissions for the same output', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    h.generateImage.mockImplementation(async ({ outputAbsPath }) => {
+      await gate;
+      fs.mkdirSync(path.dirname(outputAbsPath), { recursive: true });
+      fs.writeFileSync(outputAbsPath, 'first still');
+      return { ok: true, path: outputAbsPath, width: 10, height: 20, bytes: 11, provider: 'test', model: 'image' };
+    });
+    const t = tool();
+    const first = t.execute(input(), ctx());
+    const second = t.execute(input(), ctx());
+    try {
+      await vi.waitFor(() => expect(h.generateImage).toHaveBeenCalledTimes(1));
+    } finally { release(); }
+    const [written, reused] = await Promise.all([first, second]);
+    expect(written.isError).not.toBe(true);
+    expect(reused.content).toContain('already finished');
+    expect(h.generateImage).toHaveBeenCalledTimes(1);
+    expect(fs.readdirSync(path.join(root, 'ad')).filter(name => name.endsWith('.png'))).toEqual(['still.png']);
+  });
+
   it('requires a production and refuses one outside the workspace before generation', async () => {
     const { production_dir, ...missing } = input();
     const absent = await tool().execute(missing, ctx()); expect(absent.isError).toBe(true); expect(absent.content).toContain('E_PRODUCTION_DIR');

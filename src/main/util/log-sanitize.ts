@@ -55,6 +55,10 @@ const QUERY_SECRET_FIELD_RE = new RegExp(
 const PATH_END = '(?=\\s+(?:then|while|failed|failure|error|at|from|to|for|because|with)\\b|$|[\\r\\n\'",);])';
 const CLOUD_PATH_RE = new RegExp(`\\bcloud\\/[^\\n\\r'",);]+?${PATH_END}`, 'g');
 const FILE_URL_RE = new RegExp(`\\bfile:\\/\\/\\/?[^\\n\\r'",);]+?${PATH_END}`, 'gi');
+// A run directory can contain punctuation, quotes and prose copied from a prompt.
+// For cloud host paths, keep only an unambiguous closing delimiter and status.
+// Without one, mask to the end of the line rather than guessing where a name ends.
+const HOST_PATH_RE = /(^|[\s'",(=:\x60]|file:\/\/)(\/(?:orkas|scratch)\/[^\r\n]*)/g;
 const POSIX_ABS_PATH_RE = new RegExp(`(^|[\\s'",(])((?:\\/Users|\\/private|\\/var|\\/tmp|\\/Volumes|\\/home|\\/opt)\\/[^\\n\\r'",);]+?)${PATH_END}`, 'g');
 const WINDOWS_ABS_PATH_RE = new RegExp(`\\b[A-Za-z]:\\\\[^\\n\\r'",);]+?${PATH_END}`, 'g');
 
@@ -83,6 +87,10 @@ export function sanitizeLogTextForUpload(text: string): string {
   return text
     // User content paths often carry private filenames or OS usernames. Keep a
     // stable hash for correlation, but never the raw path.
+    .replace(HOST_PATH_RE, (_m, prefix: string, path: string) => {
+      const suffix = /['"](?: failed)?$/.exec(path)?.[0] || '';
+      return prefix + pathPlaceholder('abs', path.slice(0, path.length - suffix.length)) + suffix;
+    })
     .replace(CLOUD_PATH_RE, (m) => pathPlaceholder('cloud', m))
     .replace(FILE_URL_RE, (m) => pathPlaceholder('file-url', m))
     .replace(POSIX_ABS_PATH_RE, (_m, prefix: string, p: string) => `${prefix}${pathPlaceholder('abs', p)}`)

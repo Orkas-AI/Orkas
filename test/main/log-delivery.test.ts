@@ -84,6 +84,9 @@ describe('log delivery isolation', () => {
       expect(readFileSync(path.join(directory, current), 'utf8')).toContain('record-7');
       await vi.waitFor(() => expect(consoleOutput).toContain('record-7'));
       expect(consoleOutput).toContain('worker-smoke');
+      // Desktop console keeps its text format.
+      expect(consoleOutput.split('\n').find(line => line.includes('record-0'))).toMatch(/^\[\d{2}:\d{2}:\d{2}\.\d{3}\] \[info\].*worker-smoke.*record-0 x+$/);
+      expect(consoleOutput).not.toContain('engine_log');
     } finally { await delivery.close(); rmSync(directory, { recursive: true, force: true }); }
   });
 

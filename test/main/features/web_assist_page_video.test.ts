@@ -1,14 +1,18 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({ BrowserWindow: function BrowserWindow() {} }));
 
 import { bundledFfmpegPaths } from '../../../src/main/util/bundled-runtime';
 import { runVideoProcessForTest } from '../../../src/main/features/video_studio';
 import {
+  followPageVideoDownload,
+  pageShown,
   savePageVideo,
+  type PageShown,
   type PageMediaResponse,
   type PageVideoBrowser,
   type PageVideoDownload,
@@ -44,6 +48,9 @@ type Script = {
   files?: Record<string, string>;
   refuse?: string[];
   open?: boolean;
+  /** What the page shows, and whether a user can see it. */
+  shown?: PageShown | null;
+  visible?: boolean;
   /** Calls before the page reports its video. */
   videoAfter?: number;
 };
@@ -67,7 +74,8 @@ function browser(script: Script) {
       fs.copyFileSync(file(source), savePath);
       return { state: 'completed' };
     },
-    keepOpen() { events.push('keep'); },
+    async shown() { return script.shown ?? null; },
+    keepOpen() { events.push('keep'); return script.visible !== false; },
     close() { events.push('close'); },
     release() { events.push('release'); },
   };
@@ -150,13 +158,18 @@ describe('saving the video a page plays', () => {
     expect(await savePageVideo(fake, { url: page, targetDir: target(), ...quick })).toMatchObject({ ok: true });
   });
 
-  it('leaves a page with no playing video open for the user and saves nothing', async () => {
-    const dir = target();
-    const { fake, events, downloads } = browser({ video: null });
-    expect(await savePageVideo(fake, { url: page, targetDir: dir, ...quick })).toEqual({ ok: false, code: 'no_video', host: 'www.example-video.test' });
-    expect(events).toEqual([`open ${page}`, 'loaded', 'keep', 'release']);
-    expect(downloads).toEqual([]);
-    expect(fs.readdirSync(dir)).toEqual([]);
+  // A sign-in wall, a check or a dead link: the caller gets what the page showed, unjudged.
+  it('hands back what a page without a playing video showed, and leaves it open only where a user can see it', async () => {
+    const shown = { url: 'https://www.example-video.test/login', title: 'Sign in', text: 'Sign in to watch', httpStatus: 200, loadError: '' };
+    for (const visible of [true, false]) {
+      const dir = target();
+      const { fake, events, downloads } = browser({ video: null, shown, visible });
+      expect(await savePageVideo(fake, { url: page, targetDir: dir, ...quick }))
+        .toEqual({ ok: false, code: 'no_video', host: 'www.example-video.test', page: shown, leftOpen: visible });
+      expect(events).toEqual([`open ${page}`, 'loaded', 'keep', ...(visible ? [] : ['close']), 'release']);
+      expect(downloads).toEqual([]);
+      expect(fs.readdirSync(dir)).toEqual([]);
+    }
   });
 
   it('reports why nothing was saved: no matching length, a refusing site, or files over the limit', async () => {
@@ -222,5 +235,68 @@ describe('saving the video a page plays', () => {
     const { fake, events } = browser({ open: false });
     expect(await savePageVideo(fake, { url: page, targetDir: target(), ...quick })).toEqual({ ok: false, code: 'unavailable' });
     expect(events).toEqual([`open ${page}`, 'release']);
+  });
+});
+
+describe('what a page showed', () => {
+  it('keeps the address without its query and bounds page-controlled text', () => {
+    expect(pageShown({ url: 'https://sso.test/login?token=secret#x', title: ' Sign\u0000in ', text: 'a'.repeat(9000), httpStatus: 403, loadError: '' }))
+      .toEqual({ url: 'https://sso.test/login', title: 'Sign in', text: 'a'.repeat(1500), httpStatus: 403, loadError: '' });
+  });
+
+  it('names a load failure by its Chromium code only, and drops values of the wrong kind', () => {
+    expect(pageShown({ url: 'chrome-error://chromewebdata/', loadError: 'net::ERR_NAME_NOT_RESOLVED' }))
+      .toEqual({ url: '', title: '', text: '', httpStatus: null, loadError: 'ERR_NAME_NOT_RESOLVED' });
+    expect(pageShown({ url: {}, title: 7, text: null, httpStatus: '200', loadError: 'ERR_X at /Users/me/file' }))
+      .toEqual({ url: '', title: '', text: '', httpStatus: null, loadError: '' });
+  });
+});
+
+describe('following a page video download', () => {
+  afterEach(() => { vi.useRealTimers(); });
+  function item() {
+    let received = 0;
+    const made = Object.assign(new EventEmitter(), { cancelled: 0, getReceivedBytes: () => received, getState: () => 'progressing', cancel() { made.cancelled += 1; } });
+    return { made: made as any, receive: (bytes: number) => { received = bytes; made.emit('updated'); } };
+  }
+  const limits = (maxBytes = 100) => ({ maxBytes, signal: new AbortController().signal });
+
+  it('completes once, and stops a file that outgrows the limit it did not declare', async () => {
+    const good = item();
+    const settled = vi.fn();
+    const done = followPageVideoDownload(limits(), accept => accept(good.made), settled);
+    good.receive(100);
+    good.made.emit('done', {}, 'completed');
+    expect(await done).toEqual({ state: 'completed' });
+    expect(good.made.cancelled).toBe(0);
+    expect(settled).toHaveBeenCalledTimes(1);
+    const large = item();
+    const over = followPageVideoDownload(limits(), accept => accept(large.made), () => {});
+    large.receive(101);
+    expect(await over).toEqual({ state: 'too_large' });
+    expect(large.made.cancelled).toBe(1);
+  });
+
+  it('gives up on a download that stays silent, and cancels one that starts too late', async () => {
+    vi.useFakeTimers();
+    let accept!: (started: any) => void;
+    const silent = followPageVideoDownload(limits(), (take) => { accept = take; }, () => {});
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await silent).toEqual({ state: 'refused' });
+    const late = item();
+    accept(late.made);
+    expect(late.made.cancelled).toBe(1);
+  });
+
+  it('stops with the call', async () => {
+    const controller = new AbortController();
+    const running = item();
+    const stopped = followPageVideoDownload({ maxBytes: 100, signal: controller.signal }, accept => accept(running.made), () => {});
+    controller.abort();
+    expect(await stopped).toEqual({ state: 'cancelled' });
+    expect(running.made.cancelled).toBe(1);
+    const begin = vi.fn();
+    expect(await followPageVideoDownload({ maxBytes: 100, signal: controller.signal }, begin, () => {})).toEqual({ state: 'cancelled' });
+    expect(begin).not.toHaveBeenCalled();
   });
 });

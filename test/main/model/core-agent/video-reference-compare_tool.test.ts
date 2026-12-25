@@ -32,7 +32,8 @@ afterEach(() => {
 /** The shared tool stands in for reference.inspect: it reports the source it froze. */
 async function makeTool(inspected?: string) {
   const { createVideoTimelineTool } = await import('../../../../src/main/model/core-agent/video-timeline-tool');
-  const shared = vi.fn(async () => ({ content: JSON.stringify(inspected ? { ok: true, source_path: inspected } : { ok: false }) }));
+  const shared = vi.fn(async () => ({ content: JSON.stringify(inspected
+    ? { ok: true, source_path: inspected, input_path: path.join(workspace, 'clip.mp4') } : { ok: false }) }));
   return createVideoTimelineTool({ userId: UID, cid: 'current-chat', turnId: 'turn-1' } as any, { name: 'video_studio', execute: shared } as any);
 }
 const ctx = () => ({ workingDir: workspace, state: {} } as any);
@@ -127,8 +128,9 @@ describe('video.ship beside its reference', () => {
 
   it('follows the reference this run inspected, wherever it was frozen', async () => {
     const inspected = await makeVideo('references/assets/references/inspect-z9/source.mp4', MOVING);
+    fs.copyFileSync(inspected, path.join(workspace, 'clip.mp4'));
     fs.mkdirSync(path.join(workspace, 'ad'), { recursive: true });
-    fs.writeFileSync(path.join(workspace, 'ad', 'reference-notes.md'), '- Pattern: recreate.\n');
+    fs.writeFileSync(path.join(workspace, 'ad', 'reference-notes.md'), '- clip.mp4: recreate the moving pattern.\n');
     await makeVideo('ad/render/final.mp4', STILL);
     const tool = await makeTool(inspected);
     await tool.execute({ op: 'reference.inspect', input_path: 'clip.mp4' }, ctx());

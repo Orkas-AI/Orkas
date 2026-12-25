@@ -3,6 +3,7 @@ import { setTimeout as realDelay } from 'node:timers/promises';
 import { AgentRunner, createConfig, createPiProvider, defineTool, ProviderError, ProviderRegistry, RateLimitError,
   type AgentRunEvent, type CompletionParams, type StreamEvent } from '#core-agent';
 import { createRotatingProvider } from '../../../../src/main/model/core-agent/rotating-provider';
+import { _clearAll } from '../../../../src/main/model/core-agent/profile-cooldown';
 
 const realNow = performance.now.bind(performance);
 const waitForIo = realDelay;
@@ -21,10 +22,10 @@ async function driveFixtureTimers<T>(operation: Promise<T>): Promise<T> {
   return operation;
 }
 beforeEach(() => vi.useFakeTimers());
-afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+afterEach(() => { _clearAll(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
-function task(failures: unknown[], options: { signal?: AbortSignal; onRetry?: () => void; maxRetries?: number; incompleteTool?: boolean; secondEpisode?: boolean } = {}) {
-  let calls = 0, writes = 0, fallbacks = 0;
+function task(failures: unknown[], options: { signal?: AbortSignal; onRetry?: () => void; maxRetries?: number; incompleteTool?: boolean; secondEpisode?: boolean; offlinePrimary?: boolean } = {}) {
+  let calls = 0, writes = 0, fallbacks = 0, offlineCalls = 0;
   const contexts: CompletionParams['messages'][] = [];
   const callTimes: number[] = [];
   const provider = {
@@ -61,7 +62,17 @@ function task(failures: unknown[], options: { signal?: AbortSignal; onRetry?: ()
         content: [{ type: 'text', text: 'Completed summary.' }] };
     },
   };
-  const rotating = createRotatingProvider({ providerId: 'fixture', candidates: [{
+  const rotating = createRotatingProvider({ providerId: 'fixture', networkRetryDelayMs: () => 0, candidates: [
+    ...(options.offlinePrimary ? [{
+      profileId: 'recovery-a', providerId: 'fixture', modelId: 'offline',
+      build: async () => ({
+        ...provider,
+        async *stream(): AsyncIterable<StreamEvent> {
+          offlineCalls++;
+          throw Object.assign(new Error('connection dropped'), { code: 'ECONNRESET' });
+        },
+      }),
+    }] : []), {
     profileId: 'recovery-a', providerId: 'fixture', modelId: 'fixture-model', build: async () => provider,
   }, {
     profileId: 'recovery-b', providerId: 'fixture', modelId: 'other-model',
@@ -77,7 +88,7 @@ function task(failures: unknown[], options: { signal?: AbortSignal; onRetry?: ()
   })] });
   const events: AgentRunEvent[] = [];
   return {
-    runner, contexts, events, callTimes,
+    runner, contexts, events, callTimes, offlineCalls: () => offlineCalls,
     counts: () => ({ calls, writes, fallbacks }),
     async run() {
       const draining = (async () => {
@@ -97,6 +108,14 @@ function task(failures: unknown[], options: { signal?: AbortSignal; onRetry?: ()
   };
 }
 
+it('finishes the tool round on the working model of the same credential', async () => {
+  const t = task([], { offlinePrimary: true });
+  expect((await t.run()).result.text).toBe('Completed summary.');
+  expect(t.offlineCalls()).toBe(4);
+  expect(t.counts()).toEqual({ calls: 2, writes: 1, fallbacks: 0 });
+  expect(JSON.stringify(t.contexts[1])).toContain('saved-receipt-1');
+});
+
 it.each([0, 25_000, 59_999, 60_000])('recovers on the same model with the completed receipt after %s ms', async delay => {
   const t = task([new RateLimitError('limited', delay)]);
   const final = await t.run();
@@ -106,6 +125,53 @@ it.each([0, 25_000, 59_999, 60_000])('recovers on the same model with the comple
   expect(t.callTimes[2] - t.callTimes[1]).toBeGreaterThanOrEqual(delay);
   expect(JSON.stringify(t.contexts[2])).toContain('saved-receipt-1');
   expect(JSON.stringify(t.contexts[2])).not.toContain('Interrupted draft.');
+});
+
+it.each([
+  [503, { headers: { 'Retry-After': '10' } }, 10_000],
+  [502, { response: { headers: { 'retry-after-ms': '2300' } } }, 2300],
+  [500, { retryAfterMs: 0 }, 0],
+  [504, { retry_after_ms: 60_000 }, 60_000],
+] as const)('honors the service delay after a partial HTTP %s response', async (status, hint, delay) => {
+  const t = task([Object.assign(new Error('interrupted'), { status }, hint)]);
+  expect((await t.run()).result.text).toBe('Completed summary.');
+  expect(t.events.filter(e => e.type === 'retry')).toMatchObject([{ waitMs: delay, resetDraft: true }]);
+  expect(t.callTimes[2] - t.callTimes[1]).toBeGreaterThanOrEqual(delay);
+  expect(JSON.stringify(t.contexts[2])).toContain('saved-receipt-1');
+  expect(JSON.stringify(t.contexts[2])).not.toContain('Interrupted draft.');
+});
+
+it('waits until the supplied HTTP date, including after an earlier retry', async () => {
+  vi.setSystemTime(new Date('2026-12-17T08:00:00Z'));
+  const t = task([
+    Object.assign(new Error('overloaded'), { status: 503, retryAfterMs: 10_000 }),
+    Object.assign(new Error('busy'), { status: 502, headers: { 'retry-after': 'Thu, 17 Dec 2026 08:00:30 GMT' } }),
+  ]);
+  expect((await t.run()).result.text).toBe('Completed summary.');
+  expect(t.events.filter(e => e.type === 'retry')).toMatchObject([{ waitMs: 10_000 }, { waitMs: 20_000 }]);
+});
+
+it('preserves the HTTP error without retrying early when the first hint exceeds the budget', async () => {
+  const t = task([Object.assign(new Error('interrupted'), { status: 503, retryAfterMs: 60_001 })]);
+  expect((await t.run()).result.meta.error).toMatchObject({ statusCode: 503, message: 'interrupted' });
+  expect(t.events.some(e => e.type === 'retry')).toBe(false);
+  expect(t.counts().calls).toBe(2);
+});
+
+it('stops on the original service error when its wait exceeds the remaining budget', async () => {
+  const t = task([new RateLimitError('limited', 35_000),
+    Object.assign(new Error('interrupted'), { status: 503, retryAfterMs: 25_001 })]);
+  const final = await t.run();
+  expect(t.counts().calls).toBe(3);
+  expect(t.events.filter(e => e.type === 'retry')).toMatchObject([{ waitMs: 35_000 }]);
+  expect(final.result.meta.error?.statusCode).toBe(503);
+});
+
+it('does not retry a permanent rejection just because it carries a delay', async () => {
+  const t = task([Object.assign(new Error('invalid'), { status: 400, retryAfterMs: 3000 })]);
+  expect((await t.run()).result.meta.error?.statusCode).toBe(400);
+  expect(t.events.some(e => e.type === 'retry')).toBe(false);
+  expect(t.counts().calls).toBe(2);
 });
 
 it('rearms the recovery allowance only after a completed model round', async () => {
@@ -169,9 +235,10 @@ it('cancels during recovery without dispatching another model request', async ()
   expect(t.counts().calls).toBe(2);
 });
 
-it('interrupts an already pending recovery wait', async () => {
+it.each([new RateLimitError('limited', 30_000), Object.assign(new Error('unavailable'), { status: 503, retryAfterMs: 30_000 })])
+('interrupts an already pending recovery wait for %s', async error => {
   const controller = new AbortController();
-  const t = task([new RateLimitError('limited', 30_000)], {
+  const t = task([error], {
     signal: controller.signal, onRetry: () => { setTimeout(() => controller.abort(new Error('user stopped')), 5000); },
   });
   expect((await t.run()).result.meta.aborted).toBe(true);
@@ -240,7 +307,10 @@ it('keeps the same model after a retry is throttled before producing its first d
   expect(calls).toBe(3); expect(fallbacks).toBe(0);
 });
 
-it('recovers a real SDK stream using the retained SSE retry delay', async () => {
+it.each([
+  { code: 'rate_limit_exceeded', retry_after_ms: 25_000 },
+  { code: 'service_unavailable', status: 503, retry_after_ms: 25_000 },
+])('recovers a real SDK stream using the retained SSE retry delay for $code', async error => {
   let calls = 0;
   vi.stubGlobal('fetch', vi.fn(async () => {
     calls++;
@@ -248,7 +318,7 @@ it('recovers a real SDK stream using the retained SSE retry delay', async () => 
       choices: [{ index: 0, delta: { content: text }, finish_reason: done ? 'stop' : null }],
     }) + '\n\n';
     const body = calls === 1
-      ? delta('partial') + 'data: ' + JSON.stringify({ error: { code: 'rate_limit_exceeded', retry_after_ms: 25_000 } }) + '\n\n'
+      ? delta('partial') + 'data: ' + JSON.stringify({ error }) + '\n\n'
       : delta('recovered', true) + 'data: [DONE]\n\n';
     return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
   }));
@@ -270,4 +340,42 @@ it('recovers a real SDK stream using the retained SSE retry delay', async () => 
   expect(events.at(-1)).toMatchObject({ type: 'done', result: { text: 'recovered' } });
   expect(events.filter(event => event.type === 'retry')).toMatchObject([{ waitMs: 25_000 }]);
   expect(calls).toBe(2);
+});
+
+
+it.each([new ProviderError('unavailable', 'fixture', 503),
+  Object.assign(new Error('connection lost'), { code: 'ECONNRESET' })])(
+  'recovers an interrupted draft on the same model and requests a silent reset', async error => {
+    const t = task([error]);
+    expect((await t.run()).result.text).toBe('Completed summary.');
+    expect(t.counts()).toEqual({ calls: 3, writes: 1, fallbacks: 0 });
+    expect(t.events.filter(e => e.type === 'retry')).toMatchObject([{ resetDraft: true }]);
+    expect(JSON.stringify(t.contexts[2])).toContain('saved-receipt-1');
+    expect(JSON.stringify(t.contexts[2])).not.toContain('Interrupted draft.');
+  });
+
+it('does not restart the managed Server retry chain after SDK error flattening', async () => {
+  const fetch = vi.fn(async () => new Response('data: ' + JSON.stringify({
+    error: { code: 'upstream_error', orkas_retry_exhausted: true },
+  }) + '\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } }));
+  vi.stubGlobal('fetch', fetch);
+  const rotating = createRotatingProvider({ providerId: 'custom', candidates: [{
+    profileId: 'managed-exhaustion', providerId: 'custom', modelId: 'fixture-model',
+    contextWindow: 128_000, maxTokens: 4096,
+    build: async () => createPiProvider({ provider: 'custom', apiKey: 'fixture', customModel: {
+      id: 'fixture-model', name: 'Fixture', provider: 'custom', api: 'openai-completions', baseUrl: 'https://fixture.invalid/v1',
+      reasoning: false, input: ['text'], contextWindow: 128_000, maxTokens: 4096,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    } }),
+  }] });
+  const registry = new ProviderRegistry(); registry.registerFactory('custom', () => rotating);
+  const runner = new AgentRunner({ config: createConfig({ agent: { defaultProvider: 'custom', defaultModel: 'fixture-model', maxRetries: 9 } }),
+    providers: registry, tools: [], evolution: { enabled: false } });
+  const events: AgentRunEvent[] = [];
+  await driveFixtureTimers((async () => {
+    for await (const event of runner.runStream({ message: 'Report the result.' })) events.push(event);
+  })());
+  expect(fetch).toHaveBeenCalledOnce();
+  expect(events.some(e => e.type === 'retry')).toBe(false);
+  expect(events.at(-1)).toMatchObject({ type: 'done', result: { meta: { error: { code: 'PROVIDER_RETRIES_EXHAUSTED' } } } });
 });

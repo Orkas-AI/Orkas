@@ -56,10 +56,11 @@ import { providerCredentialFailure, providerErrorFacts, providerRetryAfterMs as 
 import type { CompletionParams, CompletionResult, LLMProvider, ToolDefinition } from "./base.js";
 
 import { createResponsesTerminalReasoning } from './responses-terminal-reasoning.js';
+import { createStreamProgressDiagnostics } from './stream-progress-diagnostics.js';
 import { prepareChatReasoningReplay } from './chat-reasoning-replay.js';
 import { createResponsesStatusDiagnostics } from './responses-status-diagnostics.js';
 import { createRequestDiagnostics, type ProviderFailureSource } from "./request-diagnostics.js";
-import { createProviderErrorCapture } from "./provider-error-capture.js";
+import { createProviderErrorCapture, type ContextRejectionEvidence } from "./provider-error-capture.js";
 import { codexSseFetch } from "./codex-sse-fetch.js";
 import { ToolInputDiagnostics } from "./tool-input-diagnostics.js";
 
@@ -286,7 +287,7 @@ type RuntimePiContext = PiContext & { hostMessageIndexes: number[]; foreignRespo
  * ordering in `transform-messages`, one image trailer per contiguous tool-result
  * batch in `openai-completions`). Bump only after re-checking those rules against
  * the new release; `providers.test.ts` pins the installed package to this value. */
-export const MIRRORED_PI_AI_SERIALIZER_VERSION = "1.8.0";
+export const MIRRORED_PI_AI_SERIALIZER_VERSION = "1.11.0";
 
 /** pi-ai's portable history has no developer role. Responses has one, so
  * restore explicitly typed host messages at the native serialization boundary.
@@ -646,12 +647,48 @@ function providerTerminationCategory(
   return "unknown";
 }
 
+// pi-ai normalizes absent cache counts to zero. Keep just the presence of an
+// explicit zero at the same snapshot boundary, never the response or its text.
+function cacheReadEvidence(api: Api) {
+  type ChatUsage = { prompt_tokens_details?: { cached_tokens?: number }; prompt_cache_hit_tokens?: number;
+    cached_tokens?: number; cache_read_input_tokens?: number };
+  let explicitZero = false;
+  return {
+    observe(value: unknown) {
+      if (!value || typeof value !== 'object') return;
+      const event = value as {
+        type?: string;
+        usage?: ChatUsage;
+        choices?: { usage?: ChatUsage }[];
+        message?: { usage?: { cache_read_input_tokens?: number } };
+        response?: { usage?: { input_tokens_details?: { cached_tokens?: number } } };
+        usageMetadata?: { cachedContentTokenCount?: number };
+      };
+      if (api === 'openai-completions') {
+        const usage = event.usage ?? event.choices?.[0]?.usage;
+        if (usage) explicitZero = (usage.prompt_tokens_details?.cached_tokens
+          ?? usage.prompt_cache_hit_tokens ?? usage.cached_tokens) === 0;
+      } else if (api === 'anthropic-messages') {
+        if (event.type === 'message_start') explicitZero = event.message?.usage?.cache_read_input_tokens === 0;
+        if (event.type === 'message_delta' && event.usage?.cache_read_input_tokens != null) {
+          explicitZero = event.usage.cache_read_input_tokens === 0;
+        }
+      } else if (api === 'google-generative-ai' || api === 'google-vertex') {
+        if (event.usageMetadata) explicitZero = event.usageMetadata.cachedContentTokenCount === 0;
+      } else if (event.type === 'response.completed' || event.type === 'response.incomplete') {
+        explicitZero = event.response?.usage?.input_tokens_details?.cached_tokens === 0;
+      }
+    },
+    get explicitZero() { return explicitZero; },
+  };
+}
+
 /** Convert pi-ai Usage to our Usage. */
-function mapUsage(u: PiAssistantMessage["usage"]): Usage {
+function mapUsage(u: PiAssistantMessage["usage"], explicitZero: boolean): Usage {
   return {
     inputTokens: u.input,
     outputTokens: u.output,
-    cacheReadTokens: u.cacheRead || undefined,
+    cacheReadTokens: u.cacheRead || (explicitZero ? 0 : undefined),
     cacheWriteTokens: u.cacheWrite || undefined,
     totalTokens: u.totalTokens,
   };
@@ -825,6 +862,17 @@ function assistantTextPhaseFromSignature(
 }
 
 export const assistantTextPhaseFromSignatureForTest = assistantTextPhaseFromSignature;
+
+/** Select the explicit final answer for consumers of a machine-readable reply.
+ * Providers without phase metadata keep their original concatenated text. */
+export function selectFinalAssistantText(content: readonly MessageContent[]): string | undefined {
+  const blocks = content.flatMap(block => block.type === "text"
+    ? [{ text: block.text, phase: assistantTextPhaseFromSignature(block.textSignature) }]
+    : []);
+  if (blocks.every(block => block.phase === undefined)) return blocks.map(block => block.text).join("");
+  const final = blocks.filter(block => block.phase === "final_answer");
+  return final.length ? final.map(block => block.text).join("") : undefined;
+}
 
 /** The visible terminal reply keeps unphased text in the terminal round and
  * removes only blocks explicitly marked as commentary by the provider. */
@@ -1244,10 +1292,18 @@ export function createPiProvider(config: {
       const reasoning = effectiveReasoning(params.reasoning);
       const sessionId = cacheSafeSessionId(params.sessionId);
       const terminalReasoning = createResponsesTerminalReasoning(model.api, params.signal);
-      const onProviderStreamEvent = terminalReasoning ? (event: unknown) => {
+      const progress = createStreamProgressDiagnostics({ api: model.api, model: model.id,
+        signal: params.signal, sequence: requestDiagnostics.sequence,
+        agentAttempt: params.retryContext?.agentAttempt,
+        candidateIndex: (params.requestMetadata?.contextBudgetDiagnostics as { candidate_index?: unknown })?.candidate_index });
+      const cache = cacheReadEvidence(model.api);
+      const onProviderStreamEvent = (event: unknown) => {
+        cache.observe(event);
+        if (!terminalReasoning) return;
+        try { progress.provider(event); } catch { /* Diagnostic-only observer. */ }
         terminalReasoning.observe(event);
         if (model.api === 'openai-codex-responses') requestDiagnostics.observeProviderStreamEvent(event);
-      } : undefined;
+      };
       const useOfficialReasoningDefaults = model.reasoning === true
         && ((params.reasoning === undefined && config.defaultReasoning === undefined)
           || (params.reasoning === "off" && (model.thinkingLevelMap as { off?: string | null })?.off === null));
@@ -1301,6 +1357,7 @@ export function createPiProvider(config: {
         turnRouting?.observe(response);
         responseErrorStatus = response.status >= 400 ? response.status : undefined;
         requestDiagnostics.onResponse(response);
+        progress.headers(response.status);
       };
       const transportFetch = withUserCacheAffinity(
         errorCapture.wrapFetch(codexSseFetch(
@@ -1308,16 +1365,21 @@ export function createPiProvider(config: {
         model, cacheKey, Boolean(cacheKey), suppliedHeaders,
       );
       const requestFetch: typeof globalThis.fetch = async (input, init) => {
+        progress.dispatch();
         const response = await transportFetch(input, init);
         onResponse(response);
         return response;
       };
       const reportFailure = (error: unknown, aborted = false, boundary: ProviderFailureSource = 'exception') => {
         const rejected = errorCapture.rejectedInput ?? requestDiagnostics.rejectedInput;
-        const failure = requestDiagnostics.report(error, aborted, boundary, aborted || params.signal?.aborted ? undefined : statusDiagnostics?.failure(rejected?.index, rejected?.field));
+        const failure = requestDiagnostics.report(error, aborted, boundary,
+          aborted || params.signal?.aborted ? undefined : statusDiagnostics?.failure(rejected?.index, rejected?.field),
+          errorCapture.streamState);
+        progress.failure(failure);
         try { if (failure && !requestDiagnostics.observed) log.warn("provider complete failed", { ...failure }); } catch { /* Best-effort diagnostics. */ }
       };
-      let contextRejectionMessage: string | undefined;
+      let contextRejectionMessage: ContextRejectionEvidence | undefined;
+      let progressResult: Parameters<typeof progress.finish>[0] = 'closed';
       try {
         let result: PiAssistantMessage;
 
@@ -1327,7 +1389,7 @@ export function createPiProvider(config: {
           for await (const event of streamGoogleNativeSearch(model, context, {
             apiKey, headers, signal: params.signal, maxTokens: params.maxTokens,
             temperature: params.temperature, reasoning: googleNativeReasoning(reasoning),
-            onPayload: onPayload ?? ((payload) => payload),
+            onPayload: onPayload ?? ((payload) => payload), onProviderStreamEvent,
           })) {
             if (event.type === 'done') completed = event.message;
             else if (event.type === 'error') completed = event.error;
@@ -1388,6 +1450,7 @@ export function createPiProvider(config: {
         const completedContent = terminalReasoning?.apply(result) ?? result.content;
         statusDiagnostics?.output(completedContent, result.rawStopReason);
         const stopReason = mapStopReason(result.stopReason);
+        progressResult = stopReason === 'max_tokens' ? 'incomplete' : 'completed';
         return {
           ...mapCompletionContent(
             completedContent,
@@ -1399,12 +1462,15 @@ export function createPiProvider(config: {
             input => requestDiagnostics.observeInvalidToolArguments(input, model.api, stopReason),
           ),
           stopReason,
-          usage: mapUsage(result.usage),
+          usage: mapUsage(result.usage, cache.explicitZero),
           model: resolvedResponseModel(result, model.id),
         };
       } catch (err) {
+        progressResult = 'failed';
         reportFailure(err);
         throw wrapError(err, providerId, contextRejectionMessage);
+      } finally {
+        progress.finish(progressResult);
       }
     },
 
@@ -1421,10 +1487,18 @@ export function createPiProvider(config: {
       const reasoning = effectiveReasoning(params.reasoning);
       const sessionId = cacheSafeSessionId(params.sessionId);
       const terminalReasoning = createResponsesTerminalReasoning(model.api, params.signal);
-      const onProviderStreamEvent = terminalReasoning ? (event: unknown) => {
+      const progress = createStreamProgressDiagnostics({ api: model.api, model: model.id,
+        signal: params.signal, sequence: requestDiagnostics.sequence,
+        agentAttempt: params.retryContext?.agentAttempt,
+        candidateIndex: (params.requestMetadata?.contextBudgetDiagnostics as { candidate_index?: unknown })?.candidate_index });
+      const cache = cacheReadEvidence(model.api);
+      const onProviderStreamEvent = (event: unknown) => {
+        cache.observe(event);
+        if (!terminalReasoning) return;
+        try { progress.provider(event); } catch { /* Diagnostic-only observer. */ }
         terminalReasoning.observe(event);
         if (model.api === 'openai-codex-responses') requestDiagnostics.observeProviderStreamEvent(event);
-      } : undefined;
+      };
       const useOfficialReasoningDefaults = model.reasoning === true
         && ((params.reasoning === undefined && config.defaultReasoning === undefined)
           || (params.reasoning === "off" && (model.thinkingLevelMap as { off?: string | null })?.off === null));
@@ -1440,6 +1514,7 @@ export function createPiProvider(config: {
         turnRouting?.observe(response);
         responseErrorStatus = response.status >= 400 ? response.status : undefined;
         requestDiagnostics.onResponse(response);
+        progress.headers(response.status);
       };
       const transportFetch = withUserCacheAffinity(
         errorCapture.wrapFetch(codexSseFetch(
@@ -1447,13 +1522,17 @@ export function createPiProvider(config: {
         model, cacheKey, Boolean(cacheKey), suppliedHeaders,
       );
       const requestFetch: typeof globalThis.fetch = async (input, init) => {
+        progress.dispatch();
         const response = await transportFetch(input, init);
         onResponse(response);
         return response;
       };
       const reportFailure = (error: unknown, aborted = false, boundary: ProviderFailureSource = 'exception') => {
         const rejected = errorCapture.rejectedInput ?? requestDiagnostics.rejectedInput;
-        const failure = requestDiagnostics.report(error, aborted, boundary, aborted || params.signal?.aborted ? undefined : statusDiagnostics?.failure(rejected?.index, rejected?.field));
+        const failure = requestDiagnostics.report(error, aborted, boundary,
+          aborted || params.signal?.aborted ? undefined : statusDiagnostics?.failure(rejected?.index, rejected?.field),
+          errorCapture.streamState);
+        progress.failure(failure);
         try { if (failure && !requestDiagnostics.observed) log.warn("provider stream failed", { ...failure }); } catch { /* Best-effort diagnostics. */ }
       };
       let effectiveMaxTokens: number | undefined;
@@ -1486,6 +1565,7 @@ export function createPiProvider(config: {
 
       log.debug(`stream ${providerId}/${model.id}`);
 
+      let progressResult: Parameters<typeof progress.finish>[0] = 'closed';
       try {
         const leadingThinkFilter = config.normalizeLiteralLeadingThinkText === true
           ? createLeadingThinkTextFilter()
@@ -1505,7 +1585,7 @@ export function createPiProvider(config: {
         const eventStream = useGoogleNativeTransport(model, params, origin)
           ? (await import('./google-native-search.js')).streamGoogleNativeSearch(model, context, {
               apiKey, headers, signal: params.signal, maxTokens: params.maxTokens,
-              temperature: params.temperature, reasoning: googleNativeReasoning(reasoning), onPayload,
+              temperature: params.temperature, reasoning: googleNativeReasoning(reasoning), onPayload, onProviderStreamEvent,
             })
           : usesSimpleThinkingRequest(model, params.reasoning, reasoning)
           ? piStreamSimple(model, context, {
@@ -1547,6 +1627,7 @@ export function createPiProvider(config: {
         const toolInputs = new ToolInputDiagnostics(model.api === 'openai-completions');
         for await (const event of eventStream) {
           requestDiagnostics.observeEvent(event.type);
+          progress.sdk(event);
           switch (event.type) {
             case "start":
               yield { type: "message_start" };
@@ -1615,10 +1696,11 @@ export function createPiProvider(config: {
               }
               const serverFallbackReason = serverFallbackReasonFromResponseId(event.message.responseId);
               const stopReason = mapStopReason(event.reason);
+              progressResult = stopReason === 'max_tokens' ? 'incomplete' : 'completed';
               yield {
                 type: "message_end",
                 stopReason,
-                usage: mapUsage(event.message.usage),
+                usage: mapUsage(event.message.usage, cache.explicitZero),
                 ...mapCompletionContent(
                   completedContent,
                   stopReason,
@@ -1644,6 +1726,7 @@ export function createPiProvider(config: {
               };
               break;
             case "error":
+              progressResult = 'failed';
               {
                 const text = leadingThinkFilter?.finish() || "";
                 yield* takeLeadingThinkEvents();
@@ -1666,8 +1749,11 @@ export function createPiProvider(config: {
           }
         }
       } catch (err) {
+        progressResult = 'failed';
         reportFailure(err);
         throw wrapError(err, providerId);
+      } finally {
+        progress.finish(progressResult);
       }
     },
 
@@ -1768,10 +1854,14 @@ const CONTEXT_TOKEN_OVERRUN_MESSAGES = [
 ];
 const RATE_LIMIT_MESSAGE = /\brate[ _-]?limit\b|\btoo many requests\b|\bthrottl\w*\b|\b(?:tokens|requests)\s+per\s+min(?:ute)?\b|\b(?:TPM|RPM)\b/i;
 
-function isCustomEndpointWordedOverflow(err: unknown, providerId: string, codes: string[], message?: string): boolean {
-  // Evidence is supplied only from the captured HTTP error body for a 400/413.
-  if (providerId !== 'custom' || !message || isProviderSafetyError(err)) return false;
+function isCustomEndpointWordedOverflow(err: unknown, providerId: string, codes: string[], evidence?: ContextRejectionEvidence): boolean {
+  if (providerId !== 'custom' || !evidence || isProviderSafetyError(err)) return false;
   if (codes.some(code => !GENERIC_CONTEXT_REJECTION_CODES.has(code.toLowerCase()))) return false;
+  if (typeof evidence !== 'string') {
+    return 'initialPromptExceedsWindow' in evidence
+      || (evidence.windowTokens > 0 && evidence.keepTokens > evidence.windowTokens);
+  }
+  const message = evidence;
   return !RATE_LIMIT_MESSAGE.test(message) && CONTEXT_TOKEN_OVERRUN_MESSAGES.some(pattern => pattern.test(message));
 }
 
@@ -1784,7 +1874,7 @@ function isCustomEndpointWordedOverflow(err: unknown, providerId: string, codes:
  * etc don't have dedicated status fields. Without the cause link, the
  * status signal would be dropped and classification would be forced to
  * fall back on fragile message-pattern matching alone. */
-function wrapError(err: unknown, providerId: string, contextRejectionMessage?: string): Error {
+function wrapError(err: unknown, providerId: string, contextRejectionMessage?: ContextRejectionEvidence): Error {
   if (err instanceof StorageFullError) return err;
 
   const original = err instanceof Error ? err : err && typeof err === 'object'

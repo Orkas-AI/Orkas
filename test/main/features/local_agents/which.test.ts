@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { syncBuiltinESMExports } from 'node:module';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -27,6 +28,30 @@ describe('local_agents/which › whichBin', () => {
 
   it('returns null for empty name', async () => {
     expect(await whichBin('')).toBeNull();
+  });
+
+  it('retains earlier supplemental hits and stops issuing stats when a mount stalls', async () => {
+    const name = 'fixture';
+    const ext = isWindows ? '.EXE' : '';
+    if (isWindows) process.env.PATHEXT = ext;
+    const hit = path.join(tmpDir, name + ext);
+    fs.writeFileSync(hit, '', { mode: 0o755 });
+    const onlyDirs = [tmpDir, path.join(tmpDir, 'stalled'), path.join(tmpDir, 'later')];
+    let resume!: () => void;
+    const stat = vi.spyOn(fs.promises, 'stat')
+      .mockResolvedValueOnce(fs.statSync(hit))
+      .mockImplementationOnce(() => new Promise((_, reject) => { resume = () => reject(new Error('offline')); }));
+    syncBuiltinESMExports();
+    try {
+      const found = await whichBins(name, { onlyDirs, deadline: performance.now() + 100 });
+      expect(found).toEqual([hit]);
+      resume();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(stat).toHaveBeenCalledTimes(2);
+    } finally {
+      stat.mockRestore();
+      syncBuiltinESMExports();
+    }
   });
 
   it('returns null when PATH is empty', async () => {

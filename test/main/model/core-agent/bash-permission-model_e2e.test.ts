@@ -389,7 +389,9 @@ describe('bash permission journey — deterministic native execution', () => {
   // flows (policy: only a removal target gates interactive_cli.start), so the
   // redirection rows above do not apply. Removal targets stay behind the gate.
   it.runIf(process.platform !== 'win32')('gates removal targets before any cleanup through interactive_cli', async () => {
-    expectedMainWarnings.push('bash filesystem mutation scope reject', 'interactive_cli_start risk denied');
+    // A refused start also leaves the content-free start_rejected diagnostic (warn level).
+    expectedMainWarnings.push('bash filesystem mutation scope reject', 'interactive_cli_start risk denied',
+      'interactive CLI diagnostic');
     const { createLocalTools } = await import('../../../../src/main/model/core-agent/local-tools');
     const interactive = createLocalTools({ userId: UID, cid: 'permission-journey', agentId: 'model-eval' })
       .find(candidate => candidate.name === 'interactive_cli')!;
@@ -1273,6 +1275,62 @@ describe('bash permission journey — deterministic native execution', () => {
     expect(requests).toHaveLength(3);
     expect(fs.readFileSync(path.join(workspace, 'second.txt'), 'utf8').replace(/\r\n/g, '\n')).toBe('alpha\nbeta\n');
     expect(fs.readFileSync(path.join(workspace, 'runs.txt'), 'utf8').replace(/\r\n/g, '\n')).toBe('once\nonce\n');
+  });
+
+  it('keeps approval time on its own call through parallel decisions, cancellation and persisted tool results', async () => {
+    const { mapCoreAgentEvents } = await import('../../../../src/main/model/core-agent/event-mapper');
+    const events: any[] = [];
+    let now = 100;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    bp._setBroadcastForTest((channel, payload) => {
+      if (channel === 'bash:permission') requests.push(payload as typeof requests[number]);
+      return true;
+    });
+    function invoke(id: string, output: string) {
+      events.push({ type: 'tool_start', id, name: 'bash', input: {} });
+      return bash.execute({ command: commandFor(output) }, {
+        ...context(), emitProgress: (p: any) => events.push({ type: 'tool_progress', id, name: 'bash', ...p }),
+      });
+    }
+    try {
+      const first = invoke('one', 'report.txt');
+      await vi.waitFor(() => expect(requests).toHaveLength(1));
+      now = 600;
+      const second = invoke('two', 'second.txt');
+      await vi.waitFor(() => expect(requests).toHaveLength(2));
+      now = 2100;
+      bp.respond(requests[1].request_id, 'deny');
+      const denied = await second;
+      expect(denied.isError).toBe(true);
+      events.push({ type: 'tool_end', id: 'two', name: 'bash', result: denied.content, isError: true, durationMs: 1550 });
+      now = 5100;
+      bp.cancelForCid('permission-journey');
+      expect((await first).isError).toBe(true);
+      events.push({ type: 'tool_end', id: 'one', name: 'bash', result: '', isError: true, durationMs: 5020 });
+      expect(fs.existsSync(path.join(workspace, 'runs.txt'))).toBe(false);
+      expect(bp.respond(requests[0].request_id, 'allow_once')).toBe(false);
+    } finally { clock.mockRestore(); }
+    const approved = invoke('three', 'report.txt');
+    await vi.waitFor(() => expect(requests).toHaveLength(3));
+    bp.respond(requests[2].request_id, 'allow_once');
+    const receipt = await approved;
+    assertOutput();
+    expect(receipt.observations?.execution?.status).toBe('succeeded');
+    events.push({ type: 'tool_end', id: 'three', name: 'bash', result: receipt.content, durationMs: 30000,
+      execution: receipt.observations?.execution });
+    const ends: Record<string, any> = {};
+    const raw = (async function* () { yield* events; })();
+    for await (const ev of mapCoreAgentEvents(raw, { failureTrackingScope: {}, nowMs: () => 0 })) {
+      if (ev.type === 'event' && ev.event.stream === 'tool') {
+        const data = ev.event.data as any;
+        if (data.phase === 'end') ends[data.id] = JSON.parse(JSON.stringify(data));
+      }
+    }
+    expect(ends.one.tool_timing).toEqual({ total_ms: 5020, approval_ms: 5000 });
+    expect(ends.two.tool_timing).toEqual({ total_ms: 1550, approval_ms: 1500 });
+    expect(ends.three.tool_timing).toEqual({
+      total_ms: 30000, approval_ms: expect.any(Number), command_execution_ms: receipt.observations?.execution?.durationMs,
+    });
   });
 
   it('cancellation invalidates the pending response and a later explicit retry needs a fresh approval', async () => {

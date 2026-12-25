@@ -89,6 +89,97 @@ describe('task_board › planned split note (D29)', () => {
       expect(rows.find(row => row.task_id === downstream.task_id)?.after).toEqual([original.task_id]);
     });
 
+  it('follows alternating retries and transfers without accepting a stray or unsubmitted result', async () => {
+    const tb = await board();
+    const uid = TEST_UID, cid = TEST_CID;
+    const create = (assignee: string, retryOfTaskId?: string) => tb.createTask(uid, cid, {
+      assignee, instruction: 'Verify the total', createdBy: 'user', retryOfTaskId,
+    });
+    const root = await create('commander');
+    const child = await tb.createTask(uid, cid, { assignee: 'writer', instruction: 'Summarize',
+      createdBy: 'user', after: [root.task_id] });
+    const manual = await tb.createTask(uid, cid, { assignee: 'designer', instruction: 'Prepare slides',
+      createdBy: 'user', after: [root.task_id] });
+    const blocked = [child.task_id, manual.task_id];
+    const release = (completed: string) => tb.releaseBlockedTasks(uid, cid, { completed, blocked });
+    await tb.claimTask(uid, cid, root.task_id);
+    await tb.finishTask(uid, cid, root.task_id, 'failed');
+    for (const id of blocked) await tb.markBlocked(uid, cid, id);
+    let owner = root;
+    for (const assignee of ['researcher', 'analyst']) {
+      const retry = await create(owner.assignee, owner.task_id);
+      expect((await tb.claimTask(uid, cid, retry.task_id)).running?.handoff_required).toBe(true);
+      owner = await tb.createTask(uid, cid, { assignee, instruction: 'Check the figures',
+        createdBy: 'commander', parentTaskId: retry.task_id });
+      await tb.bindDependencyCompletion(uid, cid, retry.task_id, owner.task_id);
+      await tb.finishTask(uid, cid, retry.task_id, 'done');
+      await tb.claimTask(uid, cid, owner.task_id);
+      await tb.finishTask(uid, cid, owner.task_id, 'failed');
+    }
+    const unrelated = await create('other', owner.task_id);
+    expect((await tb.claimTask(uid, cid, unrelated.task_id)).running?.handoff_required).toBeUndefined();
+    await tb.finishTask(uid, cid, unrelated.task_id, 'done', { resultMsgId: 'unrelated' });
+    const omitted = await create(owner.assignee, owner.task_id);
+    await tb.claimTask(uid, cid, omitted.task_id);
+    await tb.finishTask(uid, cid, omitted.task_id, 'done', { resultMsgId: 'no-receipt' });
+    expect(tb.completedDependencyIds(child, await tb.listTasks(uid, cid))).toBeNull();
+    expect(await tb.releaseBlockedTasks(uid, cid, { manual: manual.task_id })).toMatchObject([
+      { predecessors: [], skipped: [root.task_id] },
+    ]);
+    const last = await create(owner.assignee, owner.task_id);
+    expect((await tb.claimTask(uid, cid, last.task_id)).running?.handoff_required).toBe(true);
+    await tb.finishTask(uid, cid, last.task_id, 'done', { resultMsgId: 'verified', handoff: { summary: '731', files: [] } });
+    const rows = await tb.listTasks(uid, cid);
+    // Older builds could finish the nested retry without ever offering the tool.
+    expect(tb.completedDependencyIds(child, rows.map(row => row.task_id === last.task_id
+      ? { ...row, handoff_required: undefined, handoff: undefined } : row))).toBeNull();
+    // A pending Commander continuation still owns the outcome, even after a worker retry.
+    const pending = rows.map(row => row.dependency_completion?.task_id === owner.task_id
+      ? { ...row, dependency_completion: { task_id: owner.task_id, resume_id: 'pending' } } : row);
+    expect(tb.hasDependencyConsumer(last.task_id, pending)).toBe(false);
+    expect(tb.completedDependencyIds(child, pending)).toBeNull();
+    const cycle = rows.map(row => row.task_id === last.task_id
+      ? { ...row, dependency_completion: { task_id: root.task_id } } : row);
+    expect(tb.completedDependencyIds(child, cycle)).toBeNull();
+    expect(await release(unrelated.task_id)).toEqual([]);
+    expect(await release(last.task_id)).toMatchObject([{ task: { task_id: child.task_id, after: [root.task_id] },
+      predecessors: [last.task_id], skipped: [] }]);
+    expect(await release(last.task_id)).toEqual([]);
+    expect((await tb.listTasks(uid, cid)).find(row => row.task_id === manual.task_id)?.after).toBeUndefined();
+  });
+
+  it('releases live children once for the latest matching retry when the final independent input arrives', async () => {
+    const tb = await board();
+    const uid = TEST_UID, cid = TEST_CID;
+    const work = { createdBy: 'user' as const, running: true, assignee: 'researcher', instruction: 'Check totals' };
+    const original = await tb.createTask(uid, cid, work);
+    const pending = await tb.createTask(uid, cid, { ...work, assignee: 'writer' });
+    const after = [original.task_id, pending.task_id];
+    const blocked: string[] = [];
+    await tb.finishTask(uid, cid, original.task_id, 'failed');
+    for (const assignee of ['editor', 'designer']) {
+      const child = await tb.createTask(uid, cid, { createdBy: 'user', assignee, instruction: 'Prepare report', after });
+      await tb.markBlocked(uid, cid, child.task_id);
+      blocked.push(child.task_id);
+    }
+    const release = (completed: string) => tb.releaseBlockedTasks(uid, cid, { completed, blocked });
+    const retry = async (assignee: string) => {
+      const row = await tb.createTask(uid, cid, { ...work, assignee, retryOfTaskId: original.task_id });
+      await tb.finishTask(uid, cid, row.task_id, 'done', { resultMsgId: row.task_id });
+      expect(await release(row.task_id)).toEqual([]);
+      return row.task_id;
+    };
+    await retry(work.assignee);
+    const latest = await retry(work.assignee);
+    const foreign = await retry('other');
+    await tb.finishTask(uid, cid, pending.task_id, 'done', { resultMsgId: 'written' });
+    expect(await release(foreign)).toEqual([]);
+    expect(await release(pending.task_id)).toMatchObject(blocked.map(task_id => ({
+      task: { task_id, status: 'queued', after }, predecessors: [latest, pending.task_id], skipped: [],
+    })));
+    expect(await release(pending.task_id)).toEqual([]);
+  });
+
   it('requeues only the original unstarted child after a successful retry by its predecessor’s assignee', async () => {
     const tb = await board();
     const start = { assignee: 'writer', instruction: 'Write intro', createdBy: 'user' as const,
@@ -137,7 +228,7 @@ describe('task_board › planned split note (D29)', () => {
     await tb.finishTask(uid, cid, parent.task_id, 'done');
     await tb.claimTask(uid, cid, worker.task_id);
     expect(tb.completedDependencyIds(dependent, await tb.listTasks(uid, cid))).toBeNull();
-    await tb.finishTask(uid, cid, worker.task_id, 'done', { resultMsgId: 'worker-delivery' });
+    await tb.finishTask(uid, cid, worker.task_id, 'done', { resultMsgId: 'worker-delivery', handoff: { summary: 'Revenue verified', files: [] } });
     let provider = worker.task_id;
     if (resume) {
       expect(tb.completedDependencyIds(dependent, await tb.listTasks(uid, cid))).toBeNull();
@@ -146,7 +237,7 @@ describe('task_board › planned split note (D29)', () => {
       expect(await tb.bindDependencyCompletion(uid, cid, parent.task_id, continued.task_id, undefined, token)).not.toBeNull();
       expect(tb.completedDependencyIds(dependent, await tb.listTasks(uid, cid))).toBeNull();
       await tb.claimTask(uid, cid, continued.task_id);
-      await tb.finishTask(uid, cid, continued.task_id, 'done', { resultMsgId: 'verified-delivery' });
+      await tb.finishTask(uid, cid, continued.task_id, 'done', { resultMsgId: 'verified-delivery', handoff: { summary: 'Revenue verified', files: [] } });
       provider = continued.task_id;
     }
     // Unrelated completed tasks may be pruned, but the real provider is still
@@ -609,6 +700,42 @@ describe('task_board › restart reconcile and compatible reader', () => {
     expect(byId.get('t5')?.status).toBe('cancelled');
   });
 
+  it('persists this device’s interrupted work when the board is next read after a restart', async () => {
+    // Persist the local recovery even if no new task ever touches this board.
+    const tb = await board();
+    const running = await tb.createTask(TEST_UID, TEST_CID, { assignee: 'a', instruction: 'long job', createdBy: 'user', running: true });
+    const queued = await tb.createTask(TEST_UID, TEST_CID, { assignee: 'a', instruction: 'next', createdBy: 'user' });
+    const before = new Map((await readSnapshot()).map((t) => [t.task_id, t]));
+    expect(before.get(running.task_id).status).toBe('running');
+    tb._resetForTest(); // Process restart: no execution survives in memory.
+
+    await tb.listTasks(TEST_UID, TEST_CID);
+
+    const after = new Map((await readSnapshot()).map((t) => [t.task_id, t]));
+    for (const id of [running.task_id, queued.task_id]) {
+      expect(after.get(id)).toMatchObject({ status: 'cancelled', _sync_device_id: before.get(id)._sync_device_id });
+      expect(after.get(id).ended_at).toBeTruthy();
+      // A recovered cancellation is a new revision.
+      expect(after.get(id)._sync_rev).toBeGreaterThan(before.get(id)._sync_rev);
+    }
+  });
+
+  it('reading a board with nothing to reconcile leaves its file alone', async () => {
+    const recently = new Date(Date.now() - 60_000).toISOString();
+    const text = JSON.stringify([
+      { task_id: 'parked', cid: TEST_CID, assignee: 'b', instruction: 'ask', status: 'waiting_input', created_by: 'user',
+        created_at: recently, started_at: recently, updated_at: recently },
+      { task_id: 'done', cid: TEST_CID, assignee: 'a', instruction: 'finished', status: 'done', created_by: 'user',
+        created_at: recently },
+    ], null, 1);
+    fs.mkdirSync(path.dirname(tasksFilePath()), { recursive: true });
+    fs.writeFileSync(tasksFilePath(), text);
+    const tb = await board();
+    expect((await tb.listTasks(TEST_UID, TEST_CID)).map((t) => t.status)).toEqual(['waiting_input', 'done']);
+    await tb.flushBoards();
+    expect(fs.readFileSync(tasksFilePath(), 'utf8')).toBe(text);
+  });
+
   it('tolerates unknown fields, skips invalid rows, and maps unknown status to cancelled', async () => {
     const file = tasksFilePath();
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -675,7 +802,7 @@ describe('task_board › restart reconcile and compatible reader', () => {
 });
 
 describe('task_board › prune', () => {
-  it.each(['direct-retry', 'transferred-retry', 'pending-transfer'] as const)(
+  it.each(['direct-retry', 'transferred-retry', 'pending-transfer', 'delegate-retry'] as const)(
     'preserves the selected retry and recoverable task across the cap (%s)', async scenario => {
       const tb = await board();
       const recovery = await import('../../../../src/main/features/group_chat/queued-message-recovery');
@@ -710,7 +837,13 @@ describe('task_board › prune', () => {
         expect(await tb.bindDependencyCompletion(uid, cid, selected.task_id, delivery.task_id)).not.toBeNull();
         await tb.finishTask(uid, cid, selected.task_id, 'done');
         await tb.claimTask(uid, cid, delivery.task_id);
-        if (scenario !== 'pending-transfer') await tb.finishTask(uid, cid, delivery.task_id, 'done', { resultMsgId: 'actual-delivery' });
+        if (scenario === 'delegate-retry') {
+          await tb.finishTask(uid, cid, delivery.task_id, 'failed');
+          delivery = await tb.createTask(uid, cid, { assignee: delivery.assignee, instruction: 'Retry the introduction',
+            createdBy: 'user', retryOfTaskId: delivery.task_id });
+          await tb.claimTask(uid, cid, delivery.task_id);
+        }
+        if (scenario !== 'pending-transfer') await tb.finishTask(uid, cid, delivery.task_id, 'done', { resultMsgId: 'actual-delivery', handoff: { summary: 'Revenue verified', files: [] } });
       }
       // A later unresolved input must not prevent protecting the successful
       // input, or the transferred retry that is still producing its result.
@@ -733,7 +866,7 @@ describe('task_board › prune', () => {
       expect(rows.some(row => row.task_id === foreign.task_id)).toBe(false);
       expect(rows.some(row => row.task_id === previous.task_id)).toBe(scenario === 'pending-transfer');
       if (scenario === 'pending-transfer') {
-        await tb.finishTask(uid, cid, delivery.task_id, 'done', { resultMsgId: 'actual-delivery' });
+        await tb.finishTask(uid, cid, delivery.task_id, 'done', { resultMsgId: 'actual-delivery', handoff: { summary: 'Revenue verified', files: [] } });
         await fillTo(202);
         expect((await tb.listTasks(uid, cid)).some(row => row.task_id === previous.task_id)).toBe(false);
       }
@@ -860,6 +993,102 @@ describe('task_board › after dependencies (§4.8, D29)', () => {
     expect((await tb.cancelPending(TEST_UID, TEST_CID, b.task_id))?.status).toBe('cancelled');
   });
 
+  it('preserves an unsubmitted terminal across restart and releases only on the actual retry owner', async () => {
+    const tb = await board();
+    const uid = TEST_UID, cid = TEST_CID;
+    const a = await tb.createTask(uid, cid, { assignee: 'commander', instruction: 'Research', createdBy: 'user' });
+    const b = await tb.createTask(uid, cid, { assignee: 'writer', instruction: 'Draft', createdBy: 'user',
+      sourceMsgId: 'source', turnId: 'turn', assignmentContext: 'Use verified research.', after: [a.task_id] });
+    await tb.claimTask(uid, cid, a.task_id);
+    await tb.finishTask(uid, cid, a.task_id, 'done', { resultMsgId: 'interim-reply' });
+    await readSnapshot();
+    tb._resetForTest();
+    expect(tb.completedDependencyIds(b, await tb.listTasks(uid, cid))).toBeNull();
+    const retry = await tb.createTask(uid, cid, { assignee: 'commander', instruction: 'Retry', createdBy: 'user', retryOfTaskId: a.task_id });
+    expect((await tb.claimTask(uid, cid, retry.task_id)).running?.handoff_required).toBe(true);
+    const child = await tb.createTask(uid, cid, { assignee: 'researcher', instruction: 'Research', createdBy: 'commander', parentTaskId: retry.task_id });
+    await tb.bindDependencyCompletion(uid, cid, retry.task_id, child.task_id);
+    await tb.finishTask(uid, cid, retry.task_id, 'done');
+    expect((await tb.claimTask(uid, cid, child.task_id)).running?.handoff_required).toBe(true);
+    await tb.finishTask(uid, cid, child.task_id, 'done', { resultMsgId: 'receipt', handoff: { summary: 'Completed research', files: [] } });
+    expect(tb.completedDependencyIds(b, await tb.listTasks(uid, cid))).toEqual([child.task_id]);
+  });
+
+  it('publishes why a row is blocked only for a successful predecessor without its receipt, until the row leaves blocked', async () => {
+    const tb = await board();
+    const uid = TEST_UID, cid = TEST_CID;
+    const work = (assignee: string, after?: string[]) =>
+      tb.createTask(uid, cid, { assignee, instruction: 'Prepare ' + assignee, createdBy: 'user', after });
+    const omitted = await work('writer');
+    const failed = await work('analyst');
+    const delivered = await work('researcher');
+    const legacy = await work('designer');
+    const merge = await work('commander', [omitted.task_id, failed.task_id, delivered.task_id]);
+    const onlyFailed = await work('editor', [failed.task_id]);
+    const cancelled = await work('reviewer', [omitted.task_id]);
+    for (const row of [omitted, failed, delivered]) await tb.claimTask(uid, cid, row.task_id);
+    // Settled before any consumer existed, so no receipt was ever required.
+    await tb.finishTask(uid, cid, legacy.task_id, 'done', { resultMsgId: 'legacy-reply' });
+    const afterLegacy = await work('translator', [legacy.task_id]);
+    await tb.finishTask(uid, cid, omitted.task_id, 'done', { resultMsgId: 'public-reply' });
+    await tb.finishTask(uid, cid, failed.task_id, 'failed', { resultMsgId: 'error-reply' });
+    await tb.finishTask(uid, cid, delivered.task_id, 'done', { resultMsgId: 'receipt', handoff: { summary: 'Totals', files: [] } });
+
+    const reason = { kind: 'missing_handoff', task_ids: [omitted.task_id] };
+    expect((await tb.markBlocked(uid, cid, merge.task_id))?.blocked_reason).toEqual(reason);
+    expect((await tb.markBlocked(uid, cid, onlyFailed.task_id))?.blocked_reason).toBeUndefined();
+    expect((await tb.markBlocked(uid, cid, afterLegacy.task_id))?.blocked_reason).toBeUndefined();
+    expect((await tb.markBlocked(uid, cid, cancelled.task_id))?.blocked_reason).toEqual(reason);
+    const rows = await tb.listTasks(uid, cid);
+    expect(tb.missingHandoffDelivery(omitted.task_id, rows)?.task_id).toBe(omitted.task_id);
+    for (const id of [failed.task_id, delivered.task_id, legacy.task_id]) expect(tb.missingHandoffDelivery(id, rows)).toBeUndefined();
+
+    // A sync refresh keeps a live row's reason and drops a malformed one.
+    await readSnapshot();
+    tb.dropBoard(uid, cid, { persistPending: false });
+    const synced = JSON.parse(fs.readFileSync(tasksFilePath(), 'utf8')).map((row: any) => row.task_id === cancelled.task_id
+      ? { ...row, blocked_reason: { kind: 'missing_handoff', task_ids: ['../outside', 42] } }
+      : row.task_id === delivered.task_id ? { ...row, blocked_reason: reason } : row);
+    fs.writeFileSync(tasksFilePath(), JSON.stringify(synced));
+    const refreshed = new Map((await tb.listTasks(uid, cid)).map(row => [row.task_id, row]));
+    expect(refreshed.get(merge.task_id)?.blocked_reason).toEqual(reason);
+    expect(refreshed.get(cancelled.task_id)?.status).toBe('blocked');
+    expect(refreshed.get(cancelled.task_id)?.blocked_reason).toBeUndefined();
+    expect(refreshed.get(delivered.task_id)?.blocked_reason).toBeUndefined();
+
+    const requeued = await tb.requeueBlocked(uid, cid, merge.task_id);
+    expect(requeued).toMatchObject({ status: 'queued', after: [delivered.task_id] });
+    expect(requeued?.blocked_reason).toBeUndefined();
+    await tb.markBlocked(uid, cid, merge.task_id);
+    expect((await tb.cancelPending(uid, cid, merge.task_id))?.blocked_reason).toBeUndefined();
+    const persisted = await readSnapshot();
+    expect(persisted.filter((row: any) => row.blocked_reason).map((row: any) => row.task_id)).toEqual([]);
+  });
+
+  it('names the actual owner of a transferred or retried predecessor that finished without its receipt', async () => {
+    const tb = await board();
+    const uid = TEST_UID, cid = TEST_CID;
+    const lead = await tb.createTask(uid, cid, { assignee: 'commander', instruction: 'Research', createdBy: 'user' });
+    const first = await tb.createTask(uid, cid, { assignee: 'writer', instruction: 'Draft', createdBy: 'user' });
+    const child = await tb.createTask(uid, cid, { assignee: 'designer', instruction: 'Slides', createdBy: 'user',
+      after: [lead.task_id, first.task_id] });
+    await tb.claimTask(uid, cid, lead.task_id);
+    const delegate = await tb.createTask(uid, cid, { assignee: 'researcher', instruction: 'Find sources',
+      createdBy: 'commander', parentTaskId: lead.task_id });
+    await tb.bindDependencyCompletion(uid, cid, lead.task_id, delegate.task_id);
+    await tb.finishTask(uid, cid, lead.task_id, 'done', { resultMsgId: 'transfer-ack' });
+    await tb.claimTask(uid, cid, delegate.task_id);
+    await tb.finishTask(uid, cid, delegate.task_id, 'done', { resultMsgId: 'delegate-reply' });
+    await tb.claimTask(uid, cid, first.task_id);
+    await tb.finishTask(uid, cid, first.task_id, 'failed');
+    const retry = await tb.createTask(uid, cid, { assignee: 'writer', instruction: 'Draft again', createdBy: 'user',
+      retryOfTaskId: first.task_id });
+    await tb.claimTask(uid, cid, retry.task_id);
+    await tb.finishTask(uid, cid, retry.task_id, 'done', { resultMsgId: 'retry-reply' });
+    expect((await tb.markBlocked(uid, cid, child.task_id))?.blocked_reason)
+      .toEqual({ kind: 'missing_handoff', task_ids: [delegate.task_id, retry.task_id] });
+  });
+
   it('run anyway keeps predecessors that are done or still pending and drops the ones that ended without done', async () => {
     const tb = await board();
     const failed = await tb.createTask(TEST_UID, TEST_CID, { assignee: 'x', instruction: 'research', createdBy: 'user' });
@@ -872,7 +1101,7 @@ describe('task_board › after dependencies (§4.8, D29)', () => {
     await tb.claimTask(TEST_UID, TEST_CID, failed.task_id);
     await tb.finishTask(TEST_UID, TEST_CID, failed.task_id, 'failed');
     await tb.claimTask(TEST_UID, TEST_CID, done.task_id);
-    await tb.finishTask(TEST_UID, TEST_CID, done.task_id, 'done');
+    await tb.finishTask(TEST_UID, TEST_CID, done.task_id, 'done', { resultMsgId: 'outline', handoff: { summary: 'Outline', files: [] } });
     await tb.markBlocked(TEST_UID, TEST_CID, merge.task_id);
 
     const requeued = await tb.requeueBlocked(TEST_UID, TEST_CID, merge.task_id);

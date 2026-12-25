@@ -607,8 +607,14 @@ describe('configured-service preflight without hosted billing',()=>{
  it.each(['two shots', [{kind:'music'}]])('refuses an invalid plan without checking a service (%j)',async(planned)=>{
   quote.args=[];const result=await request(planned);expect(body(result)).toMatchObject({ok:false,errorCode:'E_BUDGET_PLAN'});expect(quote.args).toEqual([]);
  });
- it('excludes count zero and bounds the expanded batch',async()=>{
-  quote.next=quoted();await request([{kind:'video',count:40,duration:5},{kind:'image',count:0}]);expect(quote.args[0]).toHaveLength(20);expect((quote.args[0]as any[]).every(row=>row.kind==='video')).toBe(true);
+ it('refuses an over-limit count before checking any service, and skips standalone zero rows', async () => {
+   const oversized = await request([{ kind: 'video', count: 21, duration: 5 }, { kind: 'image', count: 0 }]);
+   expect(body(oversized)).toMatchObject({ errorCode: 'E_BUDGET_PLAN' });
+   expect(quote.args).toEqual([]);
+   quote.next = quoted();
+   await request([{ kind: 'video', count: 20, duration: 5 }, { kind: 'image', count: 0 }]);
+   expect(quote.args[0]).toHaveLength(20);
+   expect((quote.args[0] as any[]).every(row => row.kind === 'video')).toBe(true);
  });
  it('leaves a failed check usable without exposing credentials or declaring a price',async()=>{
   quote.fails=Object.assign(new Error('Controlled service failure token=private-fixture-value'),{code:'E_SERVICE_CHECK_FAILED'});
@@ -1172,7 +1178,7 @@ describe('video.status and the operations carried over', () => {
     const tool = await makeTool(legacy);
     const reply = body(await tool.execute({ op: 'video.generate', production_dir: 'ad' }, ctx()));
     expect(reply).toMatchObject({ ok: false, errorCode: 'E_VIDEO_OP_UNKNOWN' });
-    expect(reply.message).toBe('op must be one of: video.status, video.import, video.request_budget, video.check, video.sheet, video.render, video.ship, reference.inspect, product.capture, speech.capabilities, speech.transcribe');
+    expect(reply.message).toBe('op must be one of: video.status, video.import, video.request_budget, blender.prepare, stock.search, stock.import, video.check, video.sheet, video.render, video.ship, reference.inspect, product.capture, speech.capabilities, speech.transcribe, speech.review');
     expect(legacy).not.toHaveBeenCalled();
   });
 
@@ -1188,7 +1194,7 @@ describe('video.status and the operations carried over', () => {
     };
     expect(await said('generate_speech')).toBe('generate_speech is a tool of its own, not a video_studio op. Call generate_speech with these fields.');
     expect(await said('generate_video')).toBe('generate_video is a tool of its own, not a video_studio op. Call generate_video with these fields.');
-    expect(await said('video_studio')).toBe('op names the operation, not this tool. It is one of: video.status, video.import, video.request_budget, video.check, video.sheet, video.render, video.ship, reference.inspect, product.capture, speech.capabilities, speech.transcribe');
+    expect(await said('video_studio')).toBe('op names the operation, not this tool. It is one of: video.status, video.import, video.request_budget, blender.prepare, stock.search, stock.import, video.check, video.sheet, video.render, video.ship, reference.inspect, product.capture, speech.capabilities, speech.transcribe, speech.review');
     expect(await said('request_budget')).toBe('There is no op request_budget; it is video.request_budget. Run it again with that name.');
     expect(await said('transcribe')).toBe('There is no op transcribe; it is speech.transcribe. Run it again with that name.');
     expect(legacy).not.toHaveBeenCalled();
@@ -1317,15 +1323,24 @@ describe('an installed Agent from another release', () => {
   });
 
   it('asks for the App to be updated when the Agent is newer', async () => {
-    await installAgent({ version: '9.0.0', video_studio_contract: 4 });
+    await installAgent({ version: '9.0.0', video_studio_contract: 5 });
     const reply = body(await (await makeTool()).execute({ op: 'video.status' }, ctx()));
     expect(reply).toMatchObject({ ok: false, errorCode: 'E_VIDEO_STUDIO_HOST_OUTDATED' });
+  });
+
+  it.each([
+    { version: '2.0.150' },
+    { version: '2.0.150', video_studio_contract: '3' },
+  ])('does not infer a protocol from version or string metadata: %o', async entry => {
+    await installAgent(entry);
+    const result = body(await (await makeTool()).execute({ op: 'video.status' }, ctx()));
+    expect(result).toMatchObject({ ok: false, errorCode: 'E_VIDEO_STUDIO_SKILL_OUTDATED' });
   });
 
   it('works with the Agent this release ships, and with none installed', async () => {
     const tool = await makeTool();
     expect(body(await tool.execute({ op: 'video.status' }, ctx())).ok).toBe(true);
-    await installAgent({ version: '2.0.0', video_studio_contract: 3 });
+    await installAgent({ version: '2.0.0', video_studio_contract: 4 });
     expect(body(await tool.execute({ op: 'video.status' }, ctx())).ok).toBe(true);
   });
 });

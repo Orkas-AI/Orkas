@@ -38,6 +38,7 @@ import {
   mp4VideoEncoderArgs,
   normalizeAudioInPlace,
   normalizeCapturedFrame,
+  pageUsesBundledThree,
   PHONE_TEXT_MIN_PX,
   probeMedia,
   pruneSegmentCache,
@@ -50,7 +51,7 @@ import {
   settleCompositionPaint,
   shouldNormalizeLoudness,
   startRawFrameEncoder,
-  usesSoftwareCompositionPresentation,
+  waitsForCompositionPresentation,
   VIDEO_TRACK_REMUX_TIMEOUT_MS,
   videoStudioErrorCode,
   videoStudioReferencedVisualAssetSignature,
@@ -465,11 +466,13 @@ async function readTimelineSource(paths: { productionDirAbs: string; videoDirAbs
 
 const NO_LINKED_PAGE_RESOURCES = crypto.createHash('sha256').update('[]').digest('hex');
 
-async function linkedPageResourceHash(paths: { productionDirAbs: string; videoDirAbs: string }, page: string): Promise<string | null> {
+async function linkedPageResourceHash(
+  paths: { productionDirAbs: string; videoDirAbs: string }, page: string, files?: Set<string>,
+): Promise<string | null> {
   const file = path.join(paths.videoDirAbs, 'index.html');
   if (!isPathAllowed(file, [paths.productionDirAbs])) return null;
   try {
-    return await videoStudioReferencedVisualAssetSignature(paths.videoDirAbs, page, [paths.videoDirAbs]);
+    return await videoStudioReferencedVisualAssetSignature(paths.videoDirAbs, page, [paths.videoDirAbs], files);
   } catch {
     return null;
   }
@@ -484,17 +487,28 @@ export function videoTimelineSourceHash(source: { manifest: string; page: string
   return `${prefix}${hash.update(quotedFacts(manifest, product)).update('\0').digest('hex')}`;
 }
 
+/** Whether every file is as it was at a time. A moved or restored file counts as written then. */
+async function unwrittenSince(files: Iterable<string>, time: number): Promise<boolean> {
+  const stats = await Promise.all([...files].map((file) => fs.stat(file).catch(() => null)));
+  return stats.every((stat) => !!stat?.isFile() && Math.max(stat.mtimeMs, stat.ctimeMs) <= time);
+}
+
 /** Whether a recorded hash still describes the timeline, in the form it was recorded in. One in
- *  no form a release wrote counts as changed. */
-async function timelineUnchanged(recorded: unknown, paths: { productionDirAbs: string; videoDirAbs: string }, linked: unknown): Promise<boolean> {
+ *  no form a release wrote counts as changed. `recordedAt` is when the record was made, if known. */
+async function timelineUnchanged(
+  recorded: unknown, paths: { productionDirAbs: string; videoDirAbs: string }, linked: unknown, recordedAt?: number,
+): Promise<boolean> {
   if (typeof recorded !== 'string') return false;
   const form = recorded.startsWith(PARSED_SCENES_HASH) ? 'parsed' : recorded.startsWith(QUOTED_FACTS_HASH) ? 'facts' : null;
   if (!form) return false;
   const source = await readTimelineSource(paths);
   if (recorded !== videoTimelineSourceHash(source, form)) return false;
-  const current = await linkedPageResourceHash(paths, source.page);
-  // Old records can still establish freshness when the page has no linked resources.
-  return current !== null && current === (linked === undefined ? NO_LINKED_PAGE_RESOURCES : linked);
+  const files = new Set<string>();
+  const current = await linkedPageResourceHash(paths, source.page, files);
+  if (current === null || linked !== undefined) return current !== null && current === linked;
+  // A record from before 2026-11-27 names no linked files. It still holds for a page that has none,
+  // or whose files nobody wrote since.
+  return current === NO_LINKED_PAGE_RESOURCES || (recordedAt !== undefined && await unwrittenSince(files, recordedAt));
 }
 
 /** The recorded source if this file is the video's last render and the timeline changed. Bytes
@@ -529,6 +543,8 @@ type LastRender = {
   audio_sources_sha256?: string;
   /** The timeline the latest delivered version shows. */
   delivered_source_sha256?: string;
+  /** Includes PC scene notes that intentionally do not invalidate cached frames. */
+  delivered_edit_sha256?: string;
   delivered_linked_page_sha256?: string | null;
   /** Null marks a delivery without a timeline render to verify. */
   delivered_audio_sources_sha256?: string | null;
@@ -541,7 +557,7 @@ type LastRender = {
   visual_render?: { output_sha256: string; review: VideoVisualReview };
 };
 
-export type DeliveryTimelineSnapshot = Pick<LastRender, 'delivered_source_sha256' | 'delivered_linked_page_sha256' | 'delivered_facts'>;
+export type DeliveryTimelineSnapshot = Pick<LastRender, 'delivered_edit_sha256' | 'delivered_source_sha256' | 'delivered_linked_page_sha256' | 'delivered_facts'>;
 
 /** Advisory measurements of sampled page frames, never an approval of the film. */
 export type VideoVisualReview = {
@@ -688,24 +704,46 @@ export async function renderedVisualReview(videoDirAbs: string | undefined, sha2
   return parseVisualReview(rendered.review) ?? visualReview('unavailable');
 }
 
+/** Whether this version is the last delivery and was made from today's manifest, page and product
+ *  text. Files linked from the page are not hashed, so this only selects thumbnails. Updates and
+ *  delivery use `timelineAheadOfDelivery`. */
+export async function deliveredFromCurrentText(
+  paths: { productionDirAbs: string; videoDirAbs: string }, versionId: string,
+): Promise<boolean> {
+  const record = await readLastRender(paths.videoDirAbs);
+  const recorded = record?.delivered_source_sha256;
+  if (record?.delivered_version_id !== versionId || typeof recorded !== 'string') return false;
+  const form = recorded.startsWith(PARSED_SCENES_HASH) ? 'parsed' : recorded.startsWith(QUOTED_FACTS_HASH) ? 'facts' : null;
+  return !!form && recorded === videoTimelineSourceHash(await readTimelineSource(paths), form);
+}
+
 /** Whether the timeline is ahead of what was last delivered: changed since, or rendered and
- *  never delivered. With nothing on record, as for an upgraded video, nothing has changed. */
+ *  never delivered. With nothing on record, as for an upgraded video, nothing has changed.
+ *  Records from before 2026-11-27 leave out the linked files and the sound. Given the video's
+ *  latest version, those count as unchanged when nobody wrote them since it went out. */
 export async function timelineAheadOfDelivery(
   paths: { productionDirAbs: string; videoDirAbs: string }, allowedRoots: readonly string[] = [paths.productionDirAbs],
+  latest?: { id: string; shipped_at: string },
 ): Promise<boolean> {
   const record = await readLastRender(paths.videoDirAbs);
   if (!record?.output && !record?.delivered_source_sha256) return false;
-  if (!await timelineUnchanged(record.delivered_source_sha256, paths, record.delivered_linked_page_sha256)) return true;
+  const shippedAt = latest && (record.delivered_version_id ?? latest.id) === latest.id ? Date.parse(latest.shipped_at) : NaN;
+  const recordedAt = Number.isFinite(shippedAt) ? shippedAt : undefined;
+  if (!await timelineUnchanged(record.delivered_source_sha256, paths, record.delivered_linked_page_sha256, recordedAt)) return true;
   const deliveredAudio = record.delivered_audio_sources_sha256;
   if (deliveredAudio === null || deliveredAudio === NO_AUDIO_SOURCES_SHA256 || (deliveredAudio === undefined && !record.output)) return false;
+  if (deliveredAudio === undefined && recordedAt !== undefined) {
+    const sources = await audioSourceFiles({ ...paths, allowedRoots });
+    return !sources || !await unwrittenSince(sources.map(([, file]) => file), recordedAt);
+  }
   return await matchingAudioDigest({ ...paths, allowedRoots }, deliveredAudio) === false;
 }
 
 /** The product's facts as they read now. A file that cannot be read has none. */
-async function productFactsNow(productionDirAbs: string): Promise<ProductFact[]> {
+async function productFactsNow(productionDirAbs: string, read: (file: string) => Promise<string | null> = readOptionalText): Promise<ProductFact[]> {
   const file = path.join(productionDirAbs, 'product.json');
   if (!isPathAllowed(file, [productionDirAbs])) return [];
-  return productFactsFromText(await readOptionalText(file).catch(() => null));
+  return productFactsFromText(await read(file).catch(() => null));
 }
 
 function productFactsFromText(raw: string | null): ProductFact[] {
@@ -720,8 +758,14 @@ function productFactsFromText(raw: string | null): ProductFact[] {
 
 export async function snapshotTimelineForDelivery(paths: { productionDirAbs: string; videoDirAbs: string }): Promise<DeliveryTimelineSnapshot> {
   const source = await readTimelineSource(paths);
+  let edit: Pick<DeliveryTimelineSnapshot, 'delivered_edit_sha256'> = {};
+  try {
+    const cut = JSON.parse(source.manifest);
+    if (cut?.schema_version === 4) edit = { delivered_edit_sha256: crypto.createHash('sha256').update(JSON.stringify(cut)).digest('hex') };
+  } catch { /* A missing or unreadable timeline cannot identify a desktop export. */ }
   return {
     delivered_source_sha256: videoTimelineSourceHash(source, 'parsed'),
+    ...edit,
     delivered_linked_page_sha256: await linkedPageResourceHash(paths, source.page),
     delivered_facts: productFactsFromText(source.product),
   };
@@ -759,6 +803,7 @@ export async function markTimelineDelivered(
     ...delivered,
     delivered_audio_sources_sha256: audioSourcesSha256 ?? null,
     delivered_version_id: versionId,
+    delivered_edit_sha256: delivered.delivered_edit_sha256,
     delivered_facts: delivered.delivered_facts ?? (previous && previous.delivered_version_id === versionId ? previous.delivered_facts : undefined) ?? [],
   });
 }
@@ -766,10 +811,15 @@ export async function markTimelineDelivered(
 /** The product facts whose words changed since the latest delivery, as they read then and now.
  *  A fact noted since was not in the video, and one taken out has nothing to change to. With
  *  nothing on record, as for a video delivered before deliveries kept them, nothing changed. */
-export async function productChangesSinceDelivery(paths: { productionDirAbs: string; videoDirAbs: string }): Promise<Array<{ before: string; after: string }>> {
+export async function productChangesSinceDelivery(paths: {
+  productionDirAbs: string;
+  videoDirAbs: string;
+  /** The caller's already loaded `product.json` text (a canvas read loads it once). */
+  readProduct?: (file: string) => Promise<string>;
+}): Promise<Array<{ before: string; after: string }>> {
   const record = await readLastRender(paths.videoDirAbs);
   if (!Array.isArray(record?.delivered_facts)) return [];
-  const now = new Map((await productFactsNow(paths.productionDirAbs)).map((fact) => [fact.id, fact.text]));
+  const now = new Map((await productFactsNow(paths.productionDirAbs, paths.readProduct)).map((fact) => [fact.id, fact.text]));
   return factsOf(record.delivered_facts).flatMap((fact) => {
     const after = now.get(fact.id);
     return after !== undefined && after !== fact.text ? [{ before: fact.text, after }] : [];
@@ -791,6 +841,21 @@ function audioSourceIds(manifest: VideoManifestV3): string[] {
   return [...new Set(tracks.map(track => track.absPath))].sort();
 }
 
+/** The file of each sound the timeline plays, by asset id. Null when one cannot be found. */
+async function audioSourceFiles(paths: VideoProjectPaths): Promise<Array<readonly [string, string]> | null> {
+  const project = await loadVideoProject(paths).catch(() => null);
+  if (!project?.manifest) return null;
+  const byId = new Map<string, VideoAssetRecord>(project.assets.map(asset => [asset.id, asset]));
+  const files: Array<readonly [string, string]> = [];
+  for (const id of audioSourceIds(project.manifest)) {
+    const asset = byId.get(id);
+    const abs = asset && path.resolve(paths.productionDirAbs, asset.path);
+    if (!abs || !isPathAllowed(abs, paths.allowedRoots)) return null;
+    files.push([id, abs]);
+  }
+  return files;
+}
+
 function audioSourcesDigest(sources: Array<readonly [string, string]>): string {
   return crypto.createHash('sha256').update(JSON.stringify(sources)).digest('hex');
 }
@@ -804,21 +869,15 @@ function assetStamp(stat: Stats): string {
 /** Check the referenced bytes in the current ledger. A legacy audio render
  * must render once to establish its baseline; legacy silent renders still ship. */
 async function matchingAudioDigest(paths: VideoProjectPaths, recorded: string | undefined, signal?: AbortSignal): Promise<string | false> {
-  const project = await loadVideoProject(paths).catch(() => null);
-  if (!project?.manifest) return false;
-  const ids = audioSourceIds(project.manifest);
-  if (!ids.length) return recorded === undefined || recorded === NO_AUDIO_SOURCES_SHA256 ? NO_AUDIO_SOURCES_SHA256 : false;
+  const files = await audioSourceFiles(paths);
+  if (!files) return false;
+  if (!files.length) return recorded === undefined || recorded === NO_AUDIO_SOURCES_SHA256 ? NO_AUDIO_SOURCES_SHA256 : false;
   if (!recorded || recorded === NO_AUDIO_SOURCES_SHA256) return false;
 
-  const byId = new Map<string, VideoAssetRecord>(project.assets.map(asset => [asset.id, asset]));
   const byPath = new Map<string, string>();
   const sources: Array<readonly [string, string]> = [];
-  for (const id of ids) {
+  for (const [id, abs] of files) {
     if (signal?.aborted) return false;
-    const asset = byId.get(id);
-    if (!asset) return false;
-    const abs = path.resolve(paths.productionDirAbs, asset.path);
-    if (!isPathAllowed(abs, paths.allowedRoots)) return false;
     let sha256 = byPath.get(abs);
     if (!sha256) {
       const before = await fs.stat(abs).catch(() => null);
@@ -1238,7 +1297,7 @@ async function captureTimelineFrame(input: TimelineFrame & {
   jump: boolean;
   signal?: AbortSignal;
 }): Promise<NativeImage> {
-  if (usesSoftwareCompositionPresentation(input.win)) {
+  if (waitsForCompositionPresentation(input.win)) {
     return capturePresentedCompositionFrame({ ...input, render: () => applyTimelineFrame(input) });
   }
   if (input.jump) return showAndCaptureJump(input);
@@ -1280,6 +1339,7 @@ type SceneJob = {
   entryDirAbs: string;
   cues: CaptionFrameCue[];
   cached: boolean;
+  captureTimeout?: { frame: number; repeated: boolean };
 };
 
 async function publishSceneSegment(job: SceneJob, fps: number, stagingDirAbs: string): Promise<void> {
@@ -1300,21 +1360,52 @@ class PageContractError extends Error {
  *  reorder and never renders here at all. */
 async function assertPageTimelines(win: ElectronBrowserWindow, manifest: VideoManifestV3): Promise<void> {
   if (manifest.upgraded_from) return;
-  const keys = await win.webContents.executeJavaScript('window.__ORKAS_VIDEO__.timelineKeys()', true) as string[];
   const sceneIds = new Set(manifest.scenes.map((scene) => scene.id));
-  let stray = (Array.isArray(keys) ? keys : []).filter((key) => !sceneIds.has(key));
-  if (stray.length) {
-    // A scene taken off the timeline keeps its section and its motion in the page.
-    const sections = await win.webContents.executeJavaScript(
-      `Array.from(document.querySelectorAll('[data-scene-id]')).map((section) => section.getAttribute('data-scene-id'))`,
-      true,
-    ) as string[];
-    stray = stray.filter((key) => !sections.includes(key));
-  }
-  if (stray.length) {
+  let sections: string[] | null = null;
+  const strayKeys = async (script: string): Promise<string[]> => {
+    const keys = await win.webContents.executeJavaScript(script, true) as string[];
+    let stray = (Array.isArray(keys) ? keys : []).filter((key) => !sceneIds.has(key));
+    if (stray.length) {
+      // A scene taken off the timeline keeps its section and its motion in the page.
+      sections ??= await win.webContents.executeJavaScript(
+        `Array.from(document.querySelectorAll('[data-scene-id]')).map((section) => section.getAttribute('data-scene-id'))`,
+        true,
+      ) as string[];
+      const onPage = sections;
+      stray = stray.filter((key) => !onPage.includes(key));
+    }
+    return stray;
+  };
+  const names = (keys: string[]) => `${keys.map((key) => `"${key}"`).join(', ')}, which ${keys.length > 1 ? 'are not scenes' : 'is not a scene'}`;
+  const timelines = await strayKeys('window.__ORKAS_VIDEO__.timelineKeys()');
+  if (timelines.length) {
     throw new PageContractError(
       'E_PAGE_TIMELINE_NOT_PER_SCENE',
-      `window.__timelines has ${stray.map((key) => `"${key}"`).join(', ')}, which ${stray.length > 1 ? 'are not scenes' : 'is not a scene'}. Give each scene its own paused timeline in scene-local seconds, under its scene id.`,
+      `window.__timelines has ${names(timelines)}. Give each scene its own paused timeline in scene-local seconds, under its scene id.`,
+    );
+  }
+  const frames = await strayKeys('window.__ORKAS_VIDEO__.frameKeys()');
+  if (frames.length) {
+    throw new PageContractError(
+      'E_PAGE_TIMELINE_NOT_PER_SCENE',
+      `window.__sceneFrames has ${names(frames)}, so it never draws. Register each scene's frame function under its scene id; it is called with scene-local seconds.`,
+    );
+  }
+}
+
+/** three.js draws through WebGL, which a computer without usable graphics acceleration
+ *  cannot give the render window. Say so, rather than leave the error three.js throws. */
+async function assertWebGlForThree(win: ElectronBrowserWindow, html: string): Promise<void> {
+  if (!pageUsesBundledThree(html)) return;
+  const available = await win.webContents.executeJavaScript(`(() => {
+  const gl = document.createElement('canvas').getContext('webgl2') || document.createElement('canvas').getContext('webgl');
+  if (gl) gl.getExtension('WEBGL_lose_context')?.loseContext();
+  return !!gl;
+})()`, true);
+  if (available === false) {
+    throw new PageContractError(
+      'E_WEBGL_UNAVAILABLE',
+      'This computer cannot give the render window WebGL, so the page\'s three.js scenes cannot be drawn here. Make those scenes with HTML, CSS, SVG or a 2D canvas instead.',
     );
   }
 }
@@ -1353,8 +1444,9 @@ async function renderSceneIntoCache(input: {
     ...(p.quality ? { quality: p.quality } : {}),
     ...(p.signal ? { signal: p.signal } : {}),
   });
+  let frame = 0;
   try {
-    for (let frame = 0; frame < scene.frameCount; frame += 1) {
+    for (; frame < scene.frameCount; frame += 1) {
       if (p.signal?.aborted) throw new Error('render aborted');
       const shown: TimelineFrame = {
         win,
@@ -1387,6 +1479,9 @@ async function renderSceneIntoCache(input: {
       throw new Error(`segment encode failed (code ${encoded.code}).`);
     }
   } catch (err) {
+    if (videoStudioErrorCode(err, '') === 'E_RENDER_CAPTURE_TIMEOUT') {
+      job.captureTimeout = { frame, repeated: job.captureTimeout?.frame === frame };
+    }
     encoder.cancel();
     await encoder.wait().catch(() => null);
     throw err;
@@ -1501,10 +1596,13 @@ async function audioTracksFor(
     resolve: (assetId) => prepared.facts.get(assetId)?.absPath ?? '',
   });
   const result: AudioTrack[] = [];
-  for (const [index, { loop, ...track }] of tracks.entries()) {
+  for (const [index, { loop, bed, ...track }] of tracks.entries()) {
     const declared = track.durSec ?? byPath.get(track.absPath)?.durationSec;
     const remainingSec = timeline.durationSec - track.startSec;
-    if (loop && !(declared !== undefined && declared >= remainingSec)) {
+    // Surf or rain under the whole video stops short once a shot is added (2026-12-23). A sound
+    // that is over sooner is an effect and plays once.
+    const goesOn = loop || (bed && declared !== undefined && declared >= remainingSec / 2);
+    if (goesOn && !(declared !== undefined && declared >= remainingSec)) {
       // Drain the repeating input before mixing. A looping demuxer in the mix
       // can stall FFmpeg even when the output/filter duration is bounded.
       const filledAbsPath = path.join(workDirAbs, `music-${index}.wav`);
@@ -1524,8 +1622,19 @@ async function audioTracksFor(
   return result;
 }
 
-export function renderVideoTimeline(p: VideoRenderOptions): Promise<VideoStudioResult> {
-  return withActiveSegmentCache(p.segmentCacheDirAbs, async () => {
+/** One line per render with its scene counts: a slow redo shows here whether unchanged scenes were
+ *  reused. A cloud host's render reports back to the Worker, whose line carries the run id. */
+function logSceneCounts(result: VideoStudioResult, startedAt: number): VideoStudioResult {
+  const { total, rendered, reused, failed = 0 } = (result.scene_segments ?? {}) as Record<string, unknown>;
+  if ([total, rendered, reused, failed].every((count) => typeof count === 'number')) {
+    log.info('render scenes', { ok: result.ok, total, rendered, reused, failed, ms: Date.now() - startedAt });
+  }
+  return result;
+}
+
+export async function renderVideoTimeline(p: VideoRenderOptions): Promise<VideoStudioResult> {
+  const startedAt = Date.now();
+  return logSceneCounts(await withActiveSegmentCache(p.segmentCacheDirAbs, async () => {
     try {
       p.signal?.throwIfAborted();
       return await renderTimeline(p);
@@ -1533,7 +1642,7 @@ export function renderVideoTimeline(p: VideoRenderOptions): Promise<VideoStudioR
       if (!p.signal?.aborted) throw error;
       return { ok: false, op: 'video.render', errorCode: 'E_RENDER_ABORTED', message: 'render aborted.' };
     }
-  });
+  }), startedAt);
 }
 
 async function renderTimeline(p: VideoRenderOptions): Promise<VideoStudioResult> {
@@ -1551,7 +1660,7 @@ async function renderTimeline(p: VideoRenderOptions): Promise<VideoStudioResult>
     ...(p.signal ? { signal: p.signal } : {}),
   });
   // A narrated video that would go silent is fixed before the Agent renders it, as check reports it.
-  const blocking = prepared && p.requireSound ? [...issues, ...silentSceneIssues(prepared.project.manifest)] : issues;
+  const blocking = prepared && p.requireSound ? [...issues, ...silentSceneIssues(prepared.project.manifest, undefined, prepared.project.assets)] : issues;
   if (!prepared || hasErrors(blocking)) return blockedResult(op, blocking);
   // Preparation can provision bundled scripts before the page is used.
   const linkedPageSha256 = await linkedPageResourceHash(p, prepared.project.html ?? '');
@@ -1639,13 +1748,20 @@ async function renderTimeline(p: VideoRenderOptions): Promise<VideoStudioResult>
   const pageErrors: string[] = [];
   let renderedCount = 0;
   let stage = 'segment_render';
+  const recovery = () => {
+    const stuck = jobs.flatMap(({ scene, captureTimeout }) => captureTimeout?.repeated
+      ? [`"${scene.id}" at frame ${captureTimeout.frame + 1}`] : []);
+    return stuck.length
+      ? `Capture timed out twice at the same frame in ${stuck.join(', ')}. Inspect and repair only the affected scenes before rendering again.`
+      : 'Render again with unchanged inputs to finish only what is missing.';
+  };
   const incomplete = (err: unknown): VideoStudioResult => ({
     ok: false,
     op,
     errorCode: 'E_SEGMENT_ASSEMBLY_INCOMPLETE',
     message: `${failedScenes.length
       ? `${failedScenes.length} of ${jobs.length} scene(s) failed to render after a retry`
-      : `the render failed during ${stage} (${videoStudioErrorCode(err, 'E_RENDER_FAILED')}: ${String((err as Error)?.message || err).slice(0, 300)})`}. ${reusedCount + renderedCount} of ${jobs.length} scene(s) are rendered and cached; render again with unchanged inputs to finish only what is missing.`,
+      : `the render failed during ${stage} (${videoStudioErrorCode(err, 'E_RENDER_FAILED')}: ${String((err as Error)?.message || err).slice(0, 300)})`}. ${reusedCount + renderedCount} of ${jobs.length} scene(s) are rendered and cached. ${recovery()}`,
     failed_stage: stage,
     render_profile: renderProfile,
     scene_segments: {
@@ -1723,6 +1839,7 @@ async function renderTimeline(p: VideoRenderOptions): Promise<VideoStudioResult>
             { compositionDirAbs: p.videoDirAbs },
             async (win) => {
               sessionEntered = true;
+              await assertWebGlForThree(win, compiled.html);
               await assertPageTimelines(win, manifest);
               const uncaught = uncaughtPageErrors(pageErrors);
               if (uncaught.length) throw new PageContractError('E_PAGE_SCRIPT_ERROR', `The page raised an error while loading: ${uncaught[0]}`);
@@ -1839,7 +1956,7 @@ async function renderTimeline(p: VideoRenderOptions): Promise<VideoStudioResult>
         loudness = { before, decision };
         if (decision.normalize) {
           // Its own measurement drives the pass, so the render is at the delivery loudness.
-          loudness.normalize = await normalizeAudioInPlace(ffmpeg, tempOutputAbs, p.signal, before);
+          loudness.normalize = await normalizeAudioInPlace(ffmpeg, tempOutputAbs, p.signal, before, timeline.durationSec);
           probe = await probeMedia(ffprobe, tempOutputAbs, p.signal);
         }
       }
@@ -2036,6 +2153,7 @@ async function sheetTimeline(p: VideoSheetOptions): Promise<VideoStudioResult> {
       compositionMeta({ htmlPath: compiledHtmlPath, html: prepared.compiled.html, manifest, durationSec: timeline.durationSec }),
       { compositionDirAbs: p.videoDirAbs },
       async (win) => {
+        await assertWebGlForThree(win, prepared.compiled.html);
         await assertPageTimelines(win, manifest);
         const out: Array<{ label: string; time_seconds: number; scene_id: string; path: string; hash: string; brightness: number; contrast: number }> = [];
         for (const request of requests) {
@@ -2248,7 +2366,7 @@ async function checkTimeline(p: VideoCheckOptions): Promise<VideoStudioResult> {
       assets: prepared.project.assets,
       videoDirAbs: p.videoDirAbs,
       productionDirAbs: p.productionDirAbs,
-    })), ...silentSceneIssues(prepared.project.manifest)]
+    })), ...silentSceneIssues(prepared.project.manifest, undefined, prepared.project.assets)]
     : prepareIssues;
   // Lines of words found on a marked product, in the order the scenes play.
   const wordsOnProduct: Array<{ text: string; sceneId: string }> = [];
@@ -2315,6 +2433,7 @@ async function checkTimeline(p: VideoCheckOptions): Promise<VideoStudioResult> {
     await fs.writeFile(compiledHtmlPath, prepared.compiled.html, 'utf8');
     const meta = compositionMeta({ htmlPath: compiledHtmlPath, html: prepared.compiled.html, manifest, durationSec: timeline.durationSec });
     await withCompositionWindow(meta, { compositionDirAbs: p.videoDirAbs }, async (win) => {
+      await assertWebGlForThree(win, prepared.compiled.html);
       await assertPageTimelines(win, manifest);
       const screens = await screenAssetIds(prepared.facts, timeline, p.productionDirAbs).catch(() => new Set<string>());
       if (screens.size) {

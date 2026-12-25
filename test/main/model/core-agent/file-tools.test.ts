@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
+import AdmZip from 'adm-zip';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -91,7 +92,7 @@ beforeEach(async () => {
   users.activateUser(UID);
 });
 
-afterEach(() => {
+afterEach(async () => {
   vi.doUnmock('../../../../src/main/features/file_indexer');
   vi.restoreAllMocks();
   process.env.ORKAS_WORKSPACE_ROOT = prevWs;
@@ -101,7 +102,7 @@ afterEach(() => {
   else process.env.USERPROFILE = prevUserProfile;
   if (prevGuard === undefined) delete process.env.ORKAS_TCC_GUARD_FORCE;
   else process.env.ORKAS_TCC_GUARD_FORCE = prevGuard;
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  await fs.promises.rm(tmpDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
 });
 
 function attachmentDir(): string {
@@ -347,6 +348,117 @@ describe('file-tools › run_program source loader', () => {
 });
 
 describe('file-tools › working-directory-relative paths', () => {
+  it('identifies the missing paths array and recovers a guessed directory without changing scope', async () => {
+    const { tools, wsDir } = await buildTools();
+    const ctx = { workingDir: wsDir, state: {} };
+    const read = getTool(tools, 'read_files');
+    const rejected = await read.execute({ path: 'private.csv' }, ctx);
+    expect(rejected.isError).toBe(true);
+    expect(JSON.parse(rejected.content)).toMatchObject({ code: 'E_BAD_INPUT', issues: [{ field: 'paths' }] });
+    expect(rejected.content).not.toContain('private.csv');
+    const root = path.join(wsDir, 'guessed');
+    const file = 'permit.csv';
+    fs.writeFileSync(path.join(wsDir, file), 'correct-location');
+    const miss = await read.execute({ paths: [{ path: path.join(root, file) }], raw_text: true }, ctx);
+    expect(miss.isError).toBe(true);
+    expect(miss.content).toMatch(/inferred.*relative.*working directory/i);
+    const searchFiles = getTool(tools, 'search_files');
+    expect((searchFiles.inputSchema as any).properties.root.description).toMatch(/omit.*never guess/i);
+    const search = await searchFiles.execute({ root, query: file }, ctx);
+    expect(search.isError).toBe(true);
+    expect(search.content).toMatch(/inferred.*omit.*root/i);
+    expect(search.content).not.toContain('correct-location');
+    const recovered = await searchFiles.execute({ query: file }, ctx);
+    expect(recovered.isError).toBeFalsy();
+    expect(recovered.content).toContain(file);
+    const result = await read.execute({ paths: [{ path: file }] }, ctx);
+    expect(result.content).toContain('correct-location');
+  });
+
+  it.each([false, true])('scopes missing-file lookup to required inputs alongside an uncreated output (absolute=%s)', async absolute => {
+    const { tools, wsDir } = await buildTools();
+    const reader = getTool(tools, 'read_files');
+    const output = path.join(wsDir, 'totals.csv');
+    fs.writeFileSync(path.join(wsDir, 'entries.csv'), 'count\n4\n');
+    const result = await reader.execute({ raw_text: true, paths: [{ path: 'entries.csv' }, { path: absolute ? output : 'totals.csv' }] },
+      { workingDir: wsDir, state: {} });
+    const [input, missing] = JSON.parse(result.content).files;
+    expect(input.content).toContain('count\n4');
+    expect(missing.error).toContain('E_NOT_FOUND');
+    expect(fs.existsSync(output)).toBe(false);
+    expect(reader.description).toMatch(/existing files/i);
+    expect(missing.error).toMatch(/only for required inputs[\s\S]*search_files/i);
+  });
+
+  it.each([false, true])('keeps a successful read and guides recovery of only the missing relative file (raw_text=%s)', async rawText => {
+    const { tools, wsDir, attDir } = await buildTools();
+    const workingDir = path.join(wsDir, 'conversation');
+    fs.mkdirSync(workingDir);
+    fs.writeFileSync(path.join(workingDir, 'periods.csv'), 'current periods');
+    fs.writeFileSync(path.join(wsDir, 'periods.csv'), 'other periods');
+    fs.writeFileSync(path.join(wsDir, 'policy.md'), 'workspace rules');
+    const ctx = { workingDir, state: {} };
+    const read = (...names: string[]) => getTool(tools, 'read_files').execute({
+      paths: names.map(path => ({ path })), raw_text: rawText,
+    }, ctx);
+    const partial = await read('periods.csv', 'policy.md');
+    expect(partial.isError).toBeFalsy();
+    expect(partial.content).toContain('current periods');
+    expect(partial.content).not.toMatch(/other periods|workspace rules/);
+    expect(partial.observations?.fileReadBatch?.failures).toEqual([{ index: 1, code: 'E_NOT_FOUND' }]);
+    const failure = rawText ? JSON.parse(partial.content).files[1].error : partial.content;
+    expect(failure).toMatch(/search_files.*only this missing file/i);
+    expect(failure).toMatch(/read_path.*unambiguous/i);
+    expect(failure).not.toContain('If the user supplied this exact path');
+
+    const findPolicy = async () => searchResults((await getTool(tools, 'search_files')
+      .execute({ query: 'policy.md' }, ctx)).content).files;
+    const found = await findPolicy();
+    expect(found).toHaveLength(1);
+    expect((await read(found[0].read_path)).content).toContain('workspace rules');
+
+    fs.writeFileSync(path.join(attDir, 'policy.md'), 'attachment rules');
+    expect(new Set((await findPolicy()).map(file => file.read_path)).size).toBe(2);
+    const ambiguous = await read('policy.md');
+    expect(ambiguous.isError).toBe(true);
+    expect(ambiguous.content).toMatch(/ask.*ambiguous/i);
+    expect(ambiguous.content).not.toMatch(/workspace rules|attachment rules/);
+  });
+
+  it.each(['conversation', 'workspace'])('keeps supporting material with the target in the %s directory', async (location) => {
+    const { tools, wsDir } = await buildTools();
+    const workingDir = path.join(wsDir, 'conversation');
+    fs.mkdirSync(workingDir);
+    const ctx = { workingDir, state: {} };
+    const targetDir = location === 'conversation' ? workingDir : wsDir;
+    const otherDir = targetDir === workingDir ? wsDir : workingDir;
+    fs.writeFileSync(path.join(targetDir, 'records.tsv'), 'source record');
+    fs.writeFileSync(path.join(targetDir, 'format.txt'), 'use five columns');
+    fs.writeFileSync(path.join(otherDir, 'format.txt'), 'different format');
+    fs.writeFileSync(path.join(targetDir, 'unrelated.txt'), 'unrelated content');
+
+    const read = getTool(tools, 'read_files');
+    const direct = await read.execute({ paths: [{ path: 'records.tsv' }] }, ctx);
+    let target = 'records.tsv';
+    if (location === 'workspace') {
+      expect(direct.content).toContain('E_NOT_FOUND');
+      const search = await getTool(tools, 'search_files').execute({ root: wsDir, query: target }, ctx);
+      const { files } = searchResults(search.content);
+      expect(files).toHaveLength(1);
+      target = files[0].read_path;
+    } else {
+      expect(direct.content).toContain('source record');
+    }
+    const dir = path.dirname(target);
+    const listing = await getTool(tools, 'list_files').execute({ path: dir }, ctx);
+    expect(listing.content).toContain('format.txt');
+    expect(listing.content).not.toMatch(/use five columns|different format|unrelated content/);
+    const result = await read.execute({ paths: [{ path: target }, { path: path.join(dir, 'format.txt') }] }, ctx);
+    expect(result.content).toContain('source record');
+    expect(result.content).toContain('use five columns');
+    expect(result.content).not.toMatch(/different format|unrelated content/);
+  });
+
   it('advertises and resolves relative locations consistently across workspace readers', async () => {
     const { tools, wsDir } = await buildTools();
     const recordsDir = path.join(wsDir, 'inputs', 'records');
@@ -396,6 +508,77 @@ describe('file-tools › working-directory-relative paths', () => {
 });
 
 describe('file-tools › list_files', () => {
+  it('lets a caller follow a parent listing to the right copy without guessing the working directory', async () => {
+    const { tools, wsDir } = await buildTools();
+    const cwd = path.join(wsDir, 'conversation');
+    const nested = path.join(cwd, 'inputs');
+    fs.mkdirSync(nested, { recursive: true });
+    const name = 'same name.txt';
+    for (const [dir, text] of [[wsDir, 'parent'], [cwd, 'current'], [nested, 'nested']])
+      fs.writeFileSync(path.join(dir, name), text);
+    const ctx = { workingDir: cwd, state: {} } as any;
+    const list = getTool(tools, 'list_files');
+    const address = (result: string, label: string) => {
+      const row = result.split('\n').find(line => line.startsWith(label + '\tread_path='));
+      expect(row, label).toBeDefined();
+      return JSON.parse(row!.split('\tread_path=')[1]);
+    };
+    const parent = await list.execute({ path: '..' }, ctx);
+    const here = address(parent.content, 'd conversation');
+    expect(here).toBe('.');
+    const direct = await list.execute({ path: here }, ctx);
+    expect(direct.content.split('\n')).toContain('f ' + name);
+    const child = await list.execute({ path: 'inputs' }, ctx);
+    const outside = address(parent.content, 'f ' + name);
+    const inside = address(child.content, 'f ' + name);
+    expect(outside).toBe(path.join(wsDir, name));
+    expect(inside).toBe(path.join('inputs', name));
+    for (const [file, text] of [[outside, 'parent'], [inside, 'nested']]) {
+      const read = await getTool(tools, 'read_files').execute({ paths: [{ path: file }] }, ctx);
+      expect(read.content).toContain(text);
+      expect(read.content).not.toContain('current');
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('escapes a name that could forge a second listing row', async () => {
+    const { tools, wsDir } = await buildTools();
+    const name = 'note\t"x"\nf false.txt';
+    fs.writeFileSync(path.join(wsDir, name), 'original');
+    const ctx = { workingDir: wsDir, state: {} } as any;
+    const listed = await getTool(tools, 'list_files').execute({ path: '.' }, ctx);
+    expect(listed.content.split('\n')).toHaveLength(1);
+    expect(JSON.parse(listed.content.split('\tread_path=')[1])).toBe(name);
+  });
+
+  it('limits empty listings and searches to their requested scope when the workspace has matches elsewhere', async () => {
+    const { tools, wsDir } = await buildTools();
+    const empty = path.join(wsDir, 'new-draft-directory');
+    fs.mkdirSync(empty);
+    fs.writeFileSync(path.join(wsDir, 'report.py'), 'scope-marker');
+    const ctx = { workingDir: empty, state: {} } as any;
+    const list = getTool(tools, 'list_files');
+    const search = getTool(tools, 'search_files');
+    const grep = getTool(tools, 'grep_files');
+
+    const checks = [
+      [await list.execute({ path: '.' }, ctx), 'No direct children in the requested directory.'],
+      [await search.execute({ root: '.' }, ctx), 'No files found in the searched scope.\ncomplete=true'],
+      [await search.execute({ root: '.', query: '*.py' }, ctx), 'No matches for "*.py" in the searched scope.\ncomplete=true'],
+      [await grep.execute({ root: '.', pattern: 'scope-marker', include_glob: ['*.py'] }, ctx), 'No files matched glob filters in the searched scope.'],
+      [await grep.execute({ root: '.', pattern: 'scope-marker' }, ctx), 'in the searched scope.'],
+    ] as const;
+    for (const [result, message] of checks) {
+      expect.soft(result.isError).toBeFalsy();
+      expect.soft(result.content).toContain(message);
+      expect.soft(result.content).not.toContain(empty);
+    }
+    expect(checks[3][0].content).toContain('complete=true');
+    expect(checks[4][0].content).toContain('complete=true');
+    expect((await list.execute({ path: '..' }, ctx)).content).toContain('f report.py');
+    expect((await search.execute({ root: '..', query: '*.py' }, ctx)).content).toContain('report.py');
+    expect((await grep.execute({ root: '..', pattern: 'scope-marker' }, ctx)).content).toContain('report.py');
+  });
+
   it('advertises the existing nonempty path requirement while dot lists the current directory', async () => {
     const { tools, wsDir } = await buildTools();
     fs.writeFileSync(path.join(wsDir, 'accounts.csv'), 'customer,value\nAster,1500\n');
@@ -1022,7 +1205,7 @@ describe('file-tools › read_files (rich documents prepare on first read)', () 
     fs.writeFileSync(p, makeMinimalXlsx({ rows: [['Name'], ['Ada']] }));
     const r = await run(getTool(tools, 'read_file'), { path: p });
     expect(r.isError).toBeFalsy();
-    expect(r.content).toContain('Row 2: Ada');
+    expect(r.content).toContain('\nA2=Ada');
   });
 
   it('reads pdf after stat_file', async () => {
@@ -1041,6 +1224,34 @@ describe('file-tools › read_files (rich documents prepare on first read)', () 
     expect(r.content).toContain(`covered="0-${total}"`);
     expect(r.content).toContain('Alpha');
     expect(r.content).toContain('Bravo');
+  });
+
+  it('reads and searches only the ODT body, preserving inline text, tables and read-only source bytes', async () => {
+    const { tools, wsDir } = await buildTools();
+    const zip = new (nodeRequire('adm-zip'))();
+    zip.addFile('mimetype', Buffer.from('application/vnd.oasis.opendocument.text'));
+    zip.addFile('content.xml', Buffer.from(`<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+      xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">
+      <office:body><office:text><text:h>Seaside</text:h><text:p>海岸 <text:span>Cliffs</text:span> &amp; sea</text:p>
+      <table:table><table:table-row><table:table-cell><text:p>001</text:p></table:table-cell>
+      <table:table-cell table:number-columns-repeated="2"><text:p>Dock</text:p></table:table-cell></table:table-row></table:table>
+      <text:p>Appendix<text:s text:c="2"/>A</text:p></office:text></office:body></office:document-content>`));
+    zip.addFile('meta.xml', Buffer.from('PrivateMetadata'));
+    const file = path.join(wsDir, 'article.ODT'), bytes = zip.toBuffer();
+    fs.writeFileSync(file, bytes);
+    const read = getTool(tools, 'read_files');
+    const result = await run(read, { paths: [{ path: file }] });
+    expect(result.content).toContain('kind="odt"');
+    expect(result.content).toContain('Seaside\n2\t海岸 Cliffs & sea\n3\t001\tDock\tDock\n4\tAppendix  A');
+    expect(result.content).not.toMatch(/PrivateMetadata|UTF-8|content\.xml/);
+    const raw = await run(read, { paths: [{ path: file }], raw_text: true });
+    expect(raw.content).toContain('E_RAW_TEXT_UNSUPPORTED');
+    for (const root of [wsDir, file]) {
+      const hit = await run(getTool(tools, 'grep_files'), { root, pattern: 'Cliffs' });
+      expect(hit.content).toContain('article.ODT');
+      expect(hit.content).toContain('海岸 Cliffs');
+    }
+    expect(fs.readFileSync(file)).toEqual(bytes);
   });
 
   it('reads docx after stat_file', async () => {
@@ -1063,8 +1274,10 @@ describe('file-tools › read_files (rich documents prepare on first read)', () 
 
     const r = await run(getTool(tools, 'read_file'), { path: p });
     expect(r.isError).toBeFalsy();
-    expect(r.content).toContain('Row 1: Name\tScore');
-    expect(r.content).toContain('Row 2: Ada\t99');
+    expect(r.content).toContain('## Scores');
+    expect(r.content).toContain('[Formula cells 0]');
+    expect(r.content).toContain('\nA1=Name | B1=Score');
+    expect(r.content).toContain('\nA2=Ada | B2=99');
   });
 
   it('reads pptx after stat_file', async () => {
@@ -1104,6 +1317,142 @@ describe('file-tools › read_files (rich documents prepare on first read)', () 
   });
 });
 
+describe('file-tools › ZIP attachments', () => {
+  it('lists the supplied archive, then reads only the selected sources without extracting or enabling edits', async () => {
+    const { tools, attDir, wsDir } = await buildTools();
+    const file = path.join(attDir, '资料.ZIP');
+    const zip = new AdmZip();
+    zip.addFile('创建/说明.txt', Buffer.from('first\nsecond\nthird'));
+    zip.addFile('旧版/说明.txt', Buffer.from('wrong version'));
+    zip.addFile('创建/规格.json', Buffer.from('{"name":"Researcher"}'));
+    zip.addFile('script.py', Buffer.from('raise Exception("unexpected")'));
+    const original = zip.toBuffer();
+    fs.writeFileSync(file, original);
+    const read = getTool(tools, 'read_files');
+    const ctx = { workingDir: wsDir, state: { readFileState: new Map() } };
+    const directory = await read.execute({ paths: [{ path: file }] }, ctx);
+    expect(directory.content).toContain('kind="archive"');
+    expect(directory.content).toContain('创建/说明.txt');
+    expect(directory.content).toContain('旧版/说明.txt');
+    expect(directory.content).toContain('script.py');
+    expect(directory.content).toContain('archive_entry');
+    expect(directory.content).not.toMatch(/Researcher|unexpected|encoding-recovery/);
+    const selected = { path: file, archive_entry: '创建/说明.txt' };
+    const result = await read.execute({ paths: [
+      { ...selected, range: { unit: 'line', start: 2, end: 2 } },
+      { path: file, archive_entry: '创建/规格.json' },
+      { path: file, archive_entry: 'missing.txt' },
+    ] }, ctx);
+    expect(result.content).toContain('errors="1"');
+    expect(result.content).toContain('archive_entry="创建/说明.txt"');
+    expect(result.content).toContain('second');
+    expect(result.content).toContain('{"name":"Researcher"}');
+    expect(result.content).toContain('E_ZIP_ENTRY_NOT_FOUND');
+    expect(result.content).toContain('requested_archive_entry="missing.txt"');
+    expect(result.content).not.toMatch(/first|third|wrong version|revision="|file_hash="/);
+    expect(result.observations.fileReads).toEqual([]);
+    const raw = await read.execute({ paths: [{ ...selected, include_revision: true }], raw_text: true }, ctx);
+    const [item] = JSON.parse(raw.content).files;
+    expect(item).toMatchObject({ ok: true, archive_entry: selected.archive_entry, content: 'first\nsecond\nthird' });
+    expect(item).not.toHaveProperty('revision');
+    expect(ctx.state.readFileState.has(file)).toBe(false);
+    expect(fs.readdirSync(attDir)).toEqual([path.basename(file)]);
+    expect(fs.readdirSync(wsDir)).toEqual([]);
+    expect(fs.readFileSync(file)).toEqual(original);
+  });
+
+  it('supports document and image members, keeps metadata body-free and paginates the same entry', async () => {
+    const { tools, wsDir } = await buildTools();
+    const file = path.join(wsDir, 'work.zip');
+    const zip = new AdmZip();
+    const { default: sharp } = await import('sharp');
+    zip.addFile('a.png', await sharp({ create: { width: 24, height: 15, channels: 3, background: 'blue' } }).png().toBuffer());
+    zip.addFile('note.docx', makeMinimalDocx({ paragraphs: ['Word in archive'] }));
+    zip.addFile('plan.pdf', makeMinimalPdf(['PDF in archive', '']));
+    zip.addFile('prices.xlsx', makeMinimalXlsx({ rows: [['Item'], ['Orange']] }));
+    zip.addFile('large.txt', Buffer.from('a'.repeat(25000) + 'THE END'));
+    zip.addFile('legacy.txt', Buffer.from([0xd6, 0xd0, 0xce, 0xc4]));
+    fs.writeFileSync(file, zip.toBuffer());
+    const read = getTool(tools, 'read_files');
+    const paths = ['a.png', 'note.docx', 'plan.pdf', 'prices.xlsx'].map(archive_entry => ({ path: file, archive_entry }));
+    const meta = await run(read, { paths, metadata_only: true });
+    expect(meta.content).toContain('kind="docx"');
+    expect(meta.content).toContain('no_text_pages="2"');
+    expect(meta.content).not.toMatch(/Word in archive|Orange|PDF in archive/);
+    expect(meta.images).toBeUndefined();
+    const shown = await run(read, { paths });
+    expect(shown.content).toContain('Word in archive');
+    expect(shown.content).toContain('PDF in archive');
+    expect(shown.content).toContain('no_text_pages="2"');
+    expect(shown.content).not.toContain('visual_tool="pdf_render"');
+    expect(shown.content).toContain('Orange');
+    expect(shown.images).toHaveLength(1);
+    expect(shown.content).toContain('source_dimensions="24x15"');
+    const page = { path: file, archive_entry: 'large.txt' };
+    const first = await run(read, { paths: [page] });
+    expect(first.content).not.toContain('THE END');
+    const range = first.content.match(/next_range="char:(\d+)-(\d+)"/);
+    expect(range).toBeTruthy();
+    const next = await run(read, { paths: [
+      { ...page, range: { unit: 'char', start: Number(range![1]), end: Number(range![2]) } },
+      { path: file, archive_entry: 'legacy.txt', encoding: 'gb18030' },
+    ] });
+    expect(next.content).toContain('THE END');
+    expect(next.content).toContain('中文');
+  });
+
+  it('reads the current local ZIP member after the archive is replaced', async () => {
+    const { tools, wsDir } = await buildTools();
+    const file = path.join(wsDir, 'current.zip');
+    const read = getTool(tools, 'read_files');
+    const ctx = { workingDir: wsDir, state: {} };
+    const paths = [{ path: file, archive_entry: 'notes.txt' }];
+    const put = (content: string) => {
+      const zip = new AdmZip();
+      zip.addFile('notes.txt', Buffer.from(content));
+      fs.writeFileSync(file + '.next', zip.toBuffer());
+      fs.renameSync(file + '.next', file);
+    };
+
+    put('original notes');
+    expect((await read.execute({ paths }, ctx)).content).toContain('original notes');
+    put('revised notes on the same path');
+    const latest = await read.execute({ paths }, ctx);
+    expect(latest.content).toContain('revised notes on the same path');
+    expect(latest.content).not.toContain('original notes');
+  });
+
+  it('checks scope before archive access and rejects invalid targets without reading another source', async () => {
+    const perm = await import('../../../../src/main/features/permissions');
+    perm.setLocalExecMode('workspace_approval');
+    const { tools, wsDir } = await buildTools();
+    const read = getTool(tools, 'read_files');
+    const outside = path.join(tmpDir, 'private.zip');
+    const plain = path.join(wsDir, 'normal.txt');
+    const broken = path.join(wsDir, 'broken.zip');
+    const zip = new AdmZip();
+    zip.addFile('entry.txt', Buffer.from('private body'));
+    zip.addFile('inner.zip', Buffer.from('nested bytes'));
+    fs.writeFileSync(outside, zip.toBuffer());
+    fs.writeFileSync(plain, 'unselected body');
+    fs.writeFileSync(broken, 'corrupt archive');
+    const local = path.join(wsDir, 'local.zip');
+    fs.copyFileSync(outside, local);
+    const res = await run(read, { paths: [
+      { path: outside, archive_entry: 'entry.txt' }, { path: plain, archive_entry: 'entry.txt' },
+      { path: broken }, { path: local, archive_entry: 'inner.zip' }, { path: local, archive_entry: 3 },
+    ] });
+    expect(res.isError).toBe(true);
+    expect(res.content).toContain('E_PATH_OUT_OF_SCOPE');
+    expect(res.content).toContain('E_BAD_INPUT');
+    expect(res.content).toContain('E_ZIP_INVALID');
+    expect(res.content).toContain('E_ZIP_UNSUPPORTED');
+    expect(res.content).not.toMatch(/private body|unselected body|corrupt archive|nested bytes/);
+    const raw = await run(read, { paths: [{ path: local }], raw_text: true });
+    expect(raw.content).toContain('E_RAW_TEXT_UNSUPPORTED');
+  });
+});
+
 describe('file-tools › reference media reads', () => {
   it('reports video metadata but never treats a referenced MP4 as observed text', async () => {
     const { wsDir } = await buildTools();
@@ -1124,6 +1473,8 @@ describe('file-tools › reference media reads', () => {
     const mixed = await run(read, { paths: [{ path: video }, { path: note }] });
     expect(mixed.content).toContain('errors="1"');
     expect(mixed.content).toContain('E_NO_TEXT');
+    expect(read.description).toMatch(/audio.*video.*metadata_only/i);
+    expect(mixed.content).toContain('metadata_only');
     expect(mixed.content).toContain('Target product facts');
     expect(mixed.content).not.toContain('binary-media-sentinel');
     expect(mixed.observations?.fileReads?.some((item: any) => item.path === video)).toBeFalsy();
@@ -1142,10 +1493,20 @@ describe('file-tools › read_file (image)', () => {
     const original = await sharp({ create: { width: 1200, height: 1500, channels: 3, background: '#324c69' } })
       .png().toBuffer();
     fs.writeFileSync(file, original);
-    const result = await run(getTool(tools, 'read_files'), { paths: [{ path: file }] });
+    const read = getTool(tools, 'read_files');
+    const { toToolDefinition } = await import('../../../../src/core-agent/src/tools');
+    const metadataHelp = (toToolDefinition(read).inputSchema as any).properties.metadata_only.description;
+    expect(metadataHelp).toMatch(/omit.*source_dimensions.*preview_dimensions/i);
+    const result = await run(read, { paths: [{ path: file }] });
     expect(result.isError).toBeFalsy();
     expect(result.content).toContain('source_dimensions="1200x1500"');
     expect(result.content).toContain('preview_dimensions="819x1024"');
+    const hash = (await import('node:crypto')).createHash('sha256').update(original).digest('hex');
+    expect(result.observations.imageReads).toEqual([{ path: file, hash }]);
+    expect(result.content).not.toContain(hash);
+    const metadata = await run(read, { paths: [{ path: file }], metadata_only: true });
+    expect(metadata).not.toHaveProperty('observations.imageReads');
+    expect(metadata.content).not.toMatch(/source_dimensions|preview_dimensions/);
     expect(result.images).toHaveLength(1);
     expect(await sharp(Buffer.from(result.images[0].data, 'base64')).metadata()).toMatchObject({ width: 819, height: 1024 });
     expect(fs.readFileSync(file)).toEqual(original);
@@ -1357,6 +1718,14 @@ describe('file-tools › read_file scope guards', () => {
     const p = path.join(attDir, 'project-note.md');
     fs.writeFileSync(p, 'project attachment body');
 
+    const batch = getTool(tools, 'read_files');
+    const byName = await run(batch, { paths: [{ path: path.basename(p) }] });
+    expect(byName.isError).toBe(true);
+    expect(byName.content).toContain('E_NOT_FOUND');
+    const byPath = await run(batch, { paths: [{ path: p }] });
+    expect(byPath.isError).toBeFalsy();
+    expect(byPath.content).toContain('project attachment body');
+
     const read = await run(getTool(tools, 'read_file'), { path: p });
     expect(read.isError).toBeFalsy();
     expect(read.content).toContain('project attachment body');
@@ -1566,6 +1935,10 @@ describe('file-tools › read_file scope guards', () => {
     expect(stat.isError).toBeFalsy();
     expect(stat.content).toContain('path="@skill/bundle/references/facts.md"');
     expect(list.content).toContain('f facts.md');
+    expect(list.content).toContain('read_path="@skill/bundle/references/facts.md"');
+    expect(list.content).not.toContain(skillRoot);
+    expect(bareList.content).toContain('read_path="@skill/bundle/references"');
+    expect(bareList.content).not.toContain(skillRoot);
     expect(bareList.isError).toBeFalsy();
     expect(bareList.content).toContain('f SKILL.md');
     expect(bareList.content).toContain('d references');
@@ -3464,7 +3837,7 @@ describe('file-tools › read_files metadata_only', () => {
     expect(result.content).toContain('kind="spreadsheet"');
     expect(result.content.match(/total_chars="\d+"/g)).toHaveLength(2);
     expect(result.content).not.toContain('Prepared PDF');
-    expect(result.content).not.toContain('Row 2: Ada');
+    expect(result.content).not.toContain('Ada');
   });
 
   it('limits rich-document extraction to two concurrent jobs across one batch', async () => {
@@ -3923,7 +4296,7 @@ describe('file-tools › search_files', () => {
       expect(result.content).not.toContain('outside.txt');
     }
     const empty = await run(getTool(tools, 'search_files'), { root, query: 'missing' });
-    expect(empty.content).toContain('No matches for "missing".');
+    expect(empty.content).toContain('No matches for "missing" in the searched scope.');
     expect(empty.content).toContain('complete=true');
   });
 
@@ -4041,6 +4414,34 @@ describe('file-tools › search_files', () => {
     const missing = await run(getTool(tools, 'search_files'), { query: 'missing/**/*.ts' });
     expect(missing.content).toContain('No matches');
     expect(missing.content).toContain('complete=true');
+  });
+
+  it('keeps attachments and grants searchable while reserving catalog roots for explicit lookup', async () => {
+    const { wsDir, attDir } = await buildTools();
+    const { createFileTools } = await import('../../../../src/main/model/core-agent/file-tools');
+    const extra = path.join(tmpDir, 'conflict');
+    const reference = path.join(tmpDir, 'referenced');
+    const skill = path.join(tmpDir, 'bound-skill');
+    for (const dir of [wsDir, attDir, extra, reference, skill]) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'data.txt'), 'body');
+    }
+    const options = {
+      userId: UID, cid: CID, extraRoots: [extra], readOnlyExtraRoots: [reference, skill],
+      skillRuntimeBindings: new Map([['guide', { id: 'guide', name: 'guide', root: skill,
+        entry: path.join(skill, 'SKILL.md'), source: 'custom' as const }]]),
+    };
+    const search = getTool(createFileTools({ ...options, explicitSearchRoots: new Set([skill]) }), 'search_files');
+    const unscoped = await run(search, { query: '*', max_results: 4 });
+    expect(unscoped.content).toContain('complete=true');
+    const files = searchResults(unscoped.content);
+    expect(files.roots.sort()).toEqual([wsDir, attDir, extra, reference].sort());
+    expect(files.files.map(f => f.source).sort()).toEqual(['attachment', 'extra', 'extra', 'workspace']);
+    const direct = await run(search, { root: '@skill/guide', query: 'data.txt' });
+    expect(direct.content).toContain('@skill/guide/data.txt');
+    expect(direct.content).not.toContain(skill);
+    const legacy = await run(getTool(createFileTools(options), 'search_files'), { query: 'data.txt' });
+    expect(searchResults(legacy.content).files).toHaveLength(5);
   });
 
   it('scans extraRoots in addition to workspace + attachment dir', async () => {
@@ -4535,7 +4936,29 @@ describe('file-tools › grep_files', () => {
       root: path.join(wsDir, 'a.md'),
     });
     expect(r.isError).toBeFalsy();
+    expect(r.content).toContain('scanned=1 extracted=0');
+    expect(r.content).toContain('extracted counts rich documents only');
+    expect(r.content).toContain('complete=true');
+    expect(r.content).not.toContain(wsDir);
     expect(r.content).not.toContain('E_NOT_DIRECTORY');
+  });
+
+  it('explains JavaScript case flags without echoing or rewriting an invalid expression', async () => {
+    const { tools, wsDir } = await buildTools();
+    const grep = getTool(tools, 'grep_files');
+    const root = path.join(wsDir, 'fruit.txt');
+    fs.writeFileSync(root, 'Orange');
+    expect(JSON.stringify(grep.inputSchema)).toContain('JavaScript');
+    const bad = await run(grep, { root, pattern: '(?i)orange', regex: true });
+    expect(bad.isError).toBe(true);
+    expect(bad.content).toContain('case_sensitive=false');
+    expect(bad.content).not.toContain('orange');
+    expect((await run(grep, { root, pattern: 'orange', regex: true })).content).toContain('1 match(es)');
+    for (const params of [{ pattern: '(?i)orange' }, { pattern: 'orange', regex: true, case_sensitive: true }]) {
+      const miss = await run(grep, { root, ...params });
+      expect(miss.isError).toBeFalsy();
+      expect(miss.content).toContain('scanned=1 extracted=0');
+    }
   });
 
   it('rejects invalid regex under regex=true', async () => {

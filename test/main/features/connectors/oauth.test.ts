@@ -725,7 +725,7 @@ describe('features/connectors/oauth', () => {
     const fetchMock = vi.fn(async () => ({
       ok: false,
       status: 400,
-      text: async () => '{"code":1,"msg":"oauth_code_invalid"}',
+      text: async () => '{"code":1,"msg":"oauth_code_invalid","detail":"private-message-canary"}',
     }));
     vi.stubGlobal('fetch', fetchMock);
 
@@ -737,8 +737,22 @@ describe('features/connectors/oauth', () => {
     const pending = oauth.startOAuth('u1', entry!);
     await oauth.handleCallbackUrl('orkas://connectors/oauth/callback?exchange_code=exchange-1');
 
-    await expect(pending).rejects.toMatchObject({ code: 'exchange_http_4xx' });
+    await expect(pending).rejects.toMatchObject({ code: 'exchange_http_4xx', message: expect.not.stringContaining('private-') });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [403, JSON.stringify({ code: 1, error: { code: 'connector_reconnect_required', message: 'private-detail' } }), 'exchange_http_4xx', 'connector_reconnect_required'],
+    [200, 'private-invalid-json', 'exchange_failed', 'exchange'],
+  ] as const)('keeps only safe rejection details for HTTP %s', async (status, text, code, marker) => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(text, { status })));
+    const oauth = await import('../../../../src/main/features/connectors/oauth');
+    const catalog = await import('../../../../src/main/features/connectors/catalog');
+    const pending = oauth.startOAuth('u1', catalog.findCatalogEntry('bing-webmaster')!);
+    const failed = expect(pending).rejects.toMatchObject({ code, message: expect.not.stringContaining('private-') });
+    await oauth.handleCallbackUrl('orkas://connectors/oauth/callback?exchange_code=fixture');
+    await failed;
+    await expect(pending).rejects.toThrow(marker);
   });
 
   // The renderer keys `result:'cancelled'` off these codes now, not off English substrings.
@@ -861,5 +875,43 @@ describe('server-managed Bing grants', () => {
     });
     expect(result).toMatchObject({ access_token: 'new-access', refresh_token: null, server_grant_id: 'bing-grant' });
     expect(JSON.parse(String(request.mock.calls[0]?.[1]?.body))).toMatchObject({ provider: 'bing', grant_id: 'bing-grant', device_id: 'device-1' });
+  });
+});
+
+
+describe('Composio exchange refusal diagnosis', () => {
+  const body = (msg: unknown, code: unknown = 1) => JSON.stringify({ code, msg,
+    exchange_code: 'private-exchange-canary', device_id: 'private-device-canary',
+    access_token: 'private-token-canary', account_label: 'private-label-canary' });
+  it.each([
+    [400, body('param_missing'), 'param_missing'],
+    [400, body('exchange_code_missing'), 'exchange_code_missing'],
+    [400, body('exchange_code_expired'), 'exchange_code_expired'],
+    [400, body('exchange_code_expired private-message-canary'), 'unknown'],
+    [400, body('private-message-canary'), 'unknown'],
+    [400, body('exchange_code_expired', 0), 'unknown'],
+    [400, body('exchange_code_expired', '1'), 'unknown'],
+    [400, '{invalid private-message-canary', 'unknown'],
+    [400, JSON.stringify({ code: 1, error: { message: 'exchange_code_expired' } }), 'unknown'],
+    [400, body('exchange_code_expired') + ' '.repeat(4096), 'unknown'],
+    [403, body('exchange_code_expired'), 'unknown'],
+  ] as const)('retains only a closed reason for HTTP%s without retry or private values [case %#]', async (status, text, reason) => {
+    const fetchMock = vi.fn(async (url: string) => String(url).endsWith('/composio/start')
+      ? new Response(JSON.stringify({ code: 0, redirect_url: 'https://connect.test/oauth' }))
+      : new Response(text, { status, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const oauth = await import('../../../../src/main/features/connectors/oauth');
+    const catalog = await import('../../../../src/main/features/connectors/catalog');
+    const { shell } = await import('electron');
+    const pending = oauth.startComposioConnect(catalog.findCatalogEntry('gmail')!);
+    await vi.waitFor(() => expect(shell.openExternal).toHaveBeenCalled());
+    const failed = expect(pending).rejects.toMatchObject({ code: 'exchange_http_4xx', message: expect.not.stringContaining('private-') });
+    await oauth.handleCallbackUrl('orkas://connectors/oauth/callback?exchange_code=private-exchange-canary');
+    await failed;
+    expect(logWarn).toHaveBeenCalledWith('connector OAuth exchange failed', expect.objectContaining({
+      exchange_http: { kind: 'composio', http_status: status, reason },
+    }));
+    expect(JSON.stringify(logWarn.mock.calls)).not.toMatch(/private-/);
+    expect(fetchMock).toHaveBeenCalledTimes(2); // Start plus one rejected redemption.
   });
 });

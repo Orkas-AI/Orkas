@@ -386,12 +386,33 @@ describe('group_chat state › scheduled Agent hand-off admission', () => {
     const state = await import('../../../../src/main/features/group_chat/state');
     await state.beginAgentHandoff(TEST_UID, TEST_CID, {
       ownerAgentId: 'agent-a', claimFloor: true, userGoal: 'goal', handoffMessage: 'task',
+      resumeInstruction: 'Continue after the Agent.',
     });
     const origin = (await state.readState(TEST_UID, TEST_CID)).active_recipient_choice_revision;
     expect(await state.claimFloorForWaitingTask(TEST_UID, TEST_CID, 'agent-a', 'task-a', origin)).toBe(true);
     expect((await state.readState(TEST_UID, TEST_CID)).active_recipient_handoff_id).toBe(state.waitingFloorBinding('task-a'));
     expect(await state.releaseWaitingFloor(TEST_UID, TEST_CID, 'agent-a', 'task-b')).toBe(false);
     expect(await state.releaseWaitingFloor(TEST_UID, TEST_CID, 'agent-a', 'task-a')).toBe(true);
+    expect((await state.readState(TEST_UID, TEST_CID)).active_recipient).toBeUndefined();
+  });
+
+  it('keeps a hand-off without resume bound to its Agent when the Agent asks the user', async () => {
+    const state = await import('../../../../src/main/features/group_chat/state');
+    await state.beginAgentHandoff(TEST_UID, TEST_CID, {
+      ownerAgentId: 'agent-a', claimFloor: true, userGoal: 'goal', handoffMessage: 'task',
+    });
+    const before = await state.readState(TEST_UID, TEST_CID);
+    expect(state.holdsHandoffWithoutResume(before, 'agent-a')).toBe(true);
+    expect(state.holdsHandoffWithoutResume(before, 'agent-b')).toBe(false);
+    expect(await state.claimFloorForWaitingTask(TEST_UID, TEST_CID, 'agent-a', 'task-a',
+      before.active_recipient_choice_revision)).toBe(false);
+    const after = await state.readState(TEST_UID, TEST_CID);
+    expect(after.active_recipient).toBe('agent-a');
+    expect(after.active_recipient_handoff_id).toBe(before.active_recipient_handoff_id);
+    expect(after.active_recipient_revision).toBe(before.active_recipient_revision);
+    // Finishing the question's task does not return it; the user's choice does.
+    expect(await state.releaseWaitingFloor(TEST_UID, TEST_CID, 'agent-a', 'task-a')).toBe(false);
+    await state.setActiveRecipient(TEST_UID, TEST_CID, 'commander', 'user_selection');
     expect((await state.readState(TEST_UID, TEST_CID)).active_recipient).toBeUndefined();
   });
 
@@ -614,6 +635,21 @@ describe('group_chat state › compact running registry', () => {
     const idle = JSON.parse(fs.readFileSync(
       paths.userRunningConversationsFile(TEST_UID), 'utf8'));
     expect(idle).toEqual({ version: 1, items: [] });
+  });
+
+  it('re-registers a persisted running conversation when a local run is admitted again', async () => {
+    const state = await import('../../../../src/main/features/group_chat/state');
+    await state.setStatus(TEST_UID, TEST_CID, 'running');
+    await state.untrackRunningConversation(TEST_UID, TEST_CID);
+    expect((await state.readRunningConversationRegistry(TEST_UID)).items).toEqual([]);
+
+    await state.transitionStatus(TEST_UID, TEST_CID, () => null);
+    expect((await state.readRunningConversationRegistry(TEST_UID)).items).toEqual([]);
+
+    await expect(state.transitionStatus(TEST_UID, TEST_CID, () => 'running')).resolves.toMatchObject({
+      changed: false, state: { status: 'running' },
+    });
+    expect((await state.readRunningConversationRegistry(TEST_UID)).items).toEqual([{ conversation_id: TEST_CID }]);
   });
 
   it('serialises concurrent conversation starts without losing entries', async () => {

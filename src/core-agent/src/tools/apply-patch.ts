@@ -663,14 +663,14 @@ NL: /\r\n|\r|\n/`,
       },
     },
     description:
-      "Apply one or more targeted edits in a single transactional patch. Read existing targets first; validation or conflicts leave every target unchanged.",
+      "Transactional edits. Read existing targets first. Validation failures or conflicts leave every target unchanged.",
     inputSchema: {
       type: "object",
       properties: {
         patch: {
           type: "string",
           description:
-            "*** Begin Patch / *** End Patch; *** Add File, *** Delete File, *** Update File (*** Move to). One operation per resolved path incl move destinations; multiple @@ hunks per update. Complete lines: space context, - remove, + add. Absolute or cwd-relative.",
+            "*** Begin Patch … *** End Patch. *** Add File: P / *** Delete File: P / *** Update File: P (*** Move to: P). Absolute or cwd-relative. One operation per resolved path incl move destinations. Multiple @@ hunks per update. Complete lines: space/-/+.",
         },
       },
       required: ["patch"],

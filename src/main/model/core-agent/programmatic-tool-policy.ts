@@ -4,6 +4,7 @@ import type {
   ToolContext,
 } from '#core-agent';
 
+import { connectorActionRisk } from '../../features/connectors/action_policy';
 import { resolveVisibleConnectors } from '../../features/connectors/tools-adapter';
 import { isRestrictedNetworkAddress } from '../../util/restricted-network-address';
 import { getToolCatalogEntry } from './tool-catalog';
@@ -92,10 +93,24 @@ async function authorizeConnectorRead(
       `Connector action "${toolName}" is not visible to this run.`,
     );
   }
-  if (action.annotations?.readOnlyHint !== true || action.annotations.destructiveHint === true) {
+  // Use the Host classification that direct calls are approved by. It wins
+  // over the provider's self-description: a reviewed read is allowed even
+  // when its server declares no hints (Search Console and Bing Webmaster run
+  // through local stdio adapters without annotations, so batch queries were
+  // refused), and a reviewed write, send or delete stays a direct call even
+  // if its server labels it read-only. Provider hints decide only actions
+  // the Host has not classified.
+  const args = input.args && typeof input.args === 'object' && !Array.isArray(input.args)
+    ? input.args as Record<string, unknown>
+    : {};
+  const hostRisk = connectorActionRisk(match.instance, action, args);
+  const hostUnclassified = hostRisk.risk === 'H' && hostRisk.sensitive_operation === 'unclassified';
+  const declaredReadOnly = action.annotations?.readOnlyHint === true
+    && action.annotations.destructiveHint !== true;
+  if (hostRisk.risk !== 'R' && !(hostUnclassified && declaredReadOnly)) {
     return deny(
       'E_PROGRAM_CONNECTOR_NOT_READ_ONLY',
-      'This connector action has not been explicitly declared non-destructive and read-only; use a direct tool call.',
+      'This connector action is not classified as read-only by Orkas or declared non-destructive and read-only by its provider; use a direct tool call.',
     );
   }
   return ALLOW;

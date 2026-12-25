@@ -79,6 +79,27 @@ async function createLibrary(projectId?: string) {
   return createLibraryTool({ userId: TEST_UID, ...(projectId ? { projectId } : {}) });
 }
 
+describe('Library scope validation', () => {
+  it.each([undefined, 'active-project'])('never widens an explicit scope (project %s)', async projectId => {
+    await seedFiles();
+    const library = await createLibrary(projectId);
+    for (const request of [{ action: 'list' }, { action: 'search', query: 'alpha' }, { action: 'read', path: 'notes/a.md' }]) {
+      for (const scope of ['', null, 1, ['global'], 'globla', ...(projectId ? [] : ['project', 'all'])]) {
+        const result = await library.execute({ ...request, scope }, ctxFor());
+        expect(result.isError).toBe(true);
+        expect(JSON.parse(result.content)).toMatchObject({
+          code: 'E_BAD_INPUT', issues: [{ field: 'scope', reason: 'invalid_value' }],
+        });
+        expect(result.content).toContain('global');
+        expect(result.content).not.toContain('alpha content');
+      }
+    }
+    expect(embedQueryMock).not.toHaveBeenCalled();
+    const recovered = await library.execute({ action: 'read', path: 'notes/a.md', scope: 'global' }, ctxFor());
+    expect(recovered.content).toContain('alpha content');
+  });
+});
+
 describe('kb-tools › library(search)', () => {
   it('explains list-only fields in a search and accepts the corrected search', async () => {
     await seedFiles();
@@ -212,6 +233,38 @@ describe('kb-tools › library(search)', () => {
 
     expect(r.isError).toBeFalsy();
     expect(r.content).toMatch(/midband-unrelated\.md/);
+  });
+
+  it('shows at most two chunks per file so one long document cannot crowd out other files', async () => {
+    const kb = await import('../../../../src/main/features/kb_vector');
+    const v = (a: number) => { const x = new Array(512).fill(0); x[0] = a; return x; };
+    await kb.upsertFile(TEST_UID, {
+      relPath: 'teardown.md', kind: 'text', bytes: 10, mtime: 1, sha1: 't',
+      chunks: [1, 0.98, 0.96, 0.94, 0.92, 0.9].map((a, i) => ({
+        title: `teardown ${i}`, content: `teardown chunk ${i}`, embedding: v(a),
+      })),
+    });
+    await kb.upsertFile(TEST_UID, {
+      relPath: 'own-report.md', kind: 'text', bytes: 10, mtime: 1, sha1: 'o',
+      chunks: [{ title: 'own', content: 'own measured report', embedding: v(0.8) }],
+    });
+    await kb.upsertFile(TEST_UID, {
+      relPath: 'review.md', kind: 'text', bytes: 10, mtime: 1, sha1: 'r',
+      chunks: [{ title: 'review', content: 'review of the plan', embedding: v(0.7) }],
+    });
+    const library = await createLibrary();
+
+    const r = await library.execute({ action: 'search', query: 'growth plan', k: 4 }, ctxFor());
+    expect(r.isError).toBeFalsy();
+    const paths = [...String(r.content).matchAll(/^- scope=\w+ path="([^"]+)"/gm)].map((m) => m[1]);
+    expect(paths).toEqual(['teardown.md', 'teardown.md', 'own-report.md', 'review.md']);
+    expect(r.content).toContain('At most 2 chunks per file are shown; more matching chunks were left out from scope=global path="teardown.md"');
+    expect(r.content).toContain('search again with that scope and path');
+
+    // An exact path search is one file already: no cap.
+    const inFile = await library.execute({ action: 'search', query: 'growth plan', path: 'teardown.md', k: 5 }, ctxFor());
+    expect([...String(inFile.content).matchAll(/^- scope=/gm)]).toHaveLength(5);
+    expect(inFile.content).not.toContain('At most 2 chunks per file');
   });
 
   it('answers an empty Library without materialising one', async () => {

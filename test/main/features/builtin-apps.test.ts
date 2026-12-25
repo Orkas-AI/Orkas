@@ -31,6 +31,27 @@ afterEach(() => {
   fs.rmSync(root,{recursive:true,force:true});vi.restoreAllMocks();
 });
 describe('built-in app installation', () => {
+  it('keeps the readable built-in app visible during a sibling metadata failure', async () => {
+    const apps = await import('../../../src/main/features/builtin_apps');
+    await apps.syncBuiltinApps(uid);
+    const otherId = 'builtin-test-other';
+    const sibling = path.join(path.dirname(installed()), otherId);
+    fs.mkdirSync(sibling);
+    const meta = path.join(sibling, '__orkas-meta.json');
+    const original = JSON.stringify({ version: '1.0.0', title: 'Other app', entry: 'index.html' });
+    fs.writeFileSync(meta, original);
+    fs.writeFileSync(path.join(sibling, 'index.html'), '<h1>Other app</h1>');
+    expect(apps.listBuiltinApps(uid)).toHaveLength(2);
+    fs.writeFileSync(meta, '{');
+    const unavailable: string[] = [];
+    expect(apps.listBuiltinApps(uid, appId => unavailable.push(appId))).toMatchObject([{ id, title: 'Pomodoro' }]);
+    expect(unavailable).toEqual([otherId]);
+    expect(() => apps.listBuiltinApps(uid)).toThrow(SyntaxError);
+    expect(fs.readFileSync(meta, 'utf8')).toBe('{');
+    fs.writeFileSync(meta, original);
+    expect(apps.listBuiltinApps(uid)).toHaveLength(2);
+  });
+
   it('ships a self-contained Commerce creator and refreshes it when the shared Content package advances',async()=>{
     const source=path.join(root,'builtin/apps'),commerce=path.join(source,'builtin-product-listing'),content=path.join(source,'builtin-content-workbench');
     for(const dir of [commerce,content])fs.mkdirSync(dir,{recursive:true});
@@ -151,9 +172,12 @@ describe('built-in app installation', () => {
     const fsp=await import('node:fs/promises');
     const actual=await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
     await apps.syncBuiltinApps(uid);fixture('2.0.0','Updated');
-    let refused=false;
     vi.mocked(fsp.rename).mockImplementation(async(from,to)=>{
-      if(!refused&&String(to)===installed()){refused=true;throw Object.assign(new Error('activation refused'),{code:'EACCES'});}
+      // Keep refusing the staged candidate through Windows retries. The saved
+      // previous directory must still be able to return to the live path.
+      if (String(to) === installed() && !String(from).endsWith('.previous')) {
+        throw Object.assign(new Error('activation refused'), { code: 'EACCES' });
+      }
       return actual.rename(from,to);
     });
     await expect(apps.syncBuiltinApps(uid)).rejects.toThrow('activation refused');

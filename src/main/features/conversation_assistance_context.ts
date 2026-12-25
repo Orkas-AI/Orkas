@@ -402,7 +402,7 @@ export async function resolveConversationAssistanceForTurn(
   // A conversation an automation created stays its output throughout, so it
   // still gets no offer to save, schedule or file the work (2026-10-28).
   let runTaskId = '';
-  try { runTaskId = (await import('./auto_tasks')).activeRunTaskId(userId, cid); }
+  try { runTaskId = (await import('./auto_tasks')).activeRunTaskId(userId, cid, 'turn'); }
   catch (err) { log.warn('automation run state unavailable for turn guidance', { error: logErrorSummary(err) }); }
   const automationTaskId = runTaskId || conversation.origin_auto_task_id || '';
   // The actor delivering an automation run's result learns which run this

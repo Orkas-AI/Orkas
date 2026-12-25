@@ -3,10 +3,42 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   _setDispatchPlannerModelForTest,
   buildAssignmentContext,
+  dispatchModelFailure,
   planUserDispatch,
   validateDispatchPlan,
   type PlannerCandidate,
 } from '../../../../src/main/features/group_chat/dispatch_planner';
+describe('dispatch planner › bounded completion diagnosis', () => {
+  it('preserves only observed closed facts in the failure result', () => {
+    const result = dispatchModelFailure(Object.assign(new Error('PRIVATE_ERROR'), {
+      code: 'dispatch_output_incomplete',
+      completion: { stop_reason: 'max_tokens', output_block_types: 'text|thinking', content: 'PRIVATE_TEXT' },
+    }), 'failed');
+    expect(result).toMatchObject({ ok: false, reason: 'failed', requestError: {
+      code: 'model_output_incomplete', completion: { stop_reason: 'max_tokens', output_block_types: 'text|thinking' },
+    } });
+    expect(JSON.stringify(result)).not.toContain('PRIVATE');
+  });
+  it.each([
+    { stop_reason: 'PRIVATE_STOP', output_block_types: 'text|PRIVATE_TYPE' },
+    { stop_reason: { value: 'PRIVATE_STOP' }, output_block_types: Array(1000).fill('PRIVATE_TYPE') },
+  ])('closes untrusted completion values without content disclosure', completion => {
+    const result = dispatchModelFailure({ code: 'dispatch_output_incomplete', completion }, 'failed');
+    expect(result).toMatchObject({ requestError: { completion: { stop_reason: 'unknown', output_block_types: 'unknown' } } });
+    expect(JSON.stringify(result)).not.toContain('PRIVATE');
+  });
+  it('keeps legacy missing diagnostics absent', () => {
+    const result = dispatchModelFailure({ code: 'dispatch_output_incomplete' }, 'failed');
+    expect(result).toMatchObject({ requestError: { code: 'model_output_incomplete' } });
+    expect(result).not.toHaveProperty('requestError.completion');
+  });
+  it('normalizes order and duplicates so a block-type set has bounded cardinality', () => {
+    const result = dispatchModelFailure({ code: 'dispatch_output_incomplete', completion: {
+      stop_reason: 'end_turn', output_block_types: 'thinking|text|text',
+    } }, 'failed');
+    expect(result).toMatchObject({ requestError: { completion: { stop_reason: 'end_turn', output_block_types: 'text|thinking' } } });
+  });
+});
 
 // D29: the planner proposes, the host decides. These pin the deterministic
 // half — what a model reply must satisfy before any board row exists.

@@ -243,7 +243,7 @@ export function getCurrentLang(): Lang {
 // The host runner keeps it last in its base prompt; learned-Skill guidance and
 // repository instructions may be appended later by core-agent.
 
-export function buildLanguageDirective(lang: Lang = _current, options: { descriptionFields?: boolean } = {}): string {
+export function buildLanguageDirective(lang: Lang = getCurrentLang(), options: { descriptionFields?: boolean } = {}): string {
   const name = getLocaleMeta(lang).llmName;
   return buildLanguageDirectiveText(name, options);
 }
@@ -263,7 +263,7 @@ export function buildHostTurnLanguageDirective(lang: Lang, continuation = false)
  * target locale, e.g. per-user UIs if we ever support that).
  */
 export function t(key: string, vars?: Record<string, string | number>, lang?: Lang): string {
-  const primary = lang && isLang(lang) ? lang : _current;
+  const primary = lang && isLang(lang) ? lang : getCurrentLang();
   let raw: string | undefined;
   for (const candidate of fallbackChain(primary)) {
     raw = loadTable(candidate)[key];

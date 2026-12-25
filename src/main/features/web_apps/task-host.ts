@@ -232,7 +232,9 @@ async function inspect(uid: string, cid: string, messageId?: string, baseline?: 
         if (!await (await import('../group_chat/bus')).drainConversationWrites(uid, cid)) status = 'running';
     }
     const selection = ['running', 'unknown'].includes(status) ? undefined : await selectOutputs(uid, cid, reply?.produced);
+    const failure = status === 'failed' ? reply?.app_failure : undefined;
     const result: TaskInspection = { status, text: reply?.text?.slice(0, 40000) || '',
+        ...(failure ? { replyText: failure.replyText, error: { code: 'E_TASK', message: failure.message } } : {}),
         files: (selection?.files ?? []).map(file => ({ id: hash(file.path), name: file.name, bytes: file.bytes, ...(file.published !== undefined ? { published: file.published } : {}), version: hash(JSON.stringify([file.bytes, file.mtime])) })),
         ...(status === 'waiting_input' && reply ? { inputId: reply.id } : {}),
         ...(interactions.length ? { interactions } : {}), ...(form ? { form: { messageId: form.id, ...form.form } } : {}) };
@@ -363,7 +365,8 @@ export const taskService = new AppTaskService({
             const published = file.published;
             archived.push({ id, version, name: file.name, bytes: bytes.length, path: appPath, ...(published !== undefined ? { published } : {}) });
         }
-        const error = result.error as { code?: string } | undefined;
+        const completedReply = result.status === 'completed' ? result.text : undefined;
+        const error = result.error;
         if (unavailableDelivery && (result.status === 'completed' || (result.status === 'failed' && (!error || error.code === 'E_OUTPUT_MISSING')))) {
             result.status = 'failed';
             result.error = { code: 'E_OUTPUT_SAVE_FAILED' };
@@ -404,7 +407,9 @@ export const taskService = new AppTaskService({
             if (!found) { result.status = 'failed'; result.error = { code: validation.aborted || unverified ? 'E_OUTPUT_UNVERIFIED' : 'E_OUTPUT_MISSING' }; }
         }
         // Interaction payloads and forms are execution context, not receipts.
-        return { status: result.status, text: result.text, files: archived, ...(result.error?{error:result.error}:{}) };
+        const replyText = result.status === 'failed' ? result.replyText ?? completedReply : undefined;
+        return { status: result.status, text: result.text, files: archived,
+            ...(replyText !== undefined ? { replyText } : {}), ...(result.error ? { error: result.error } : {}) };
     },
     cleanup: async (uid, cid) => {
         if (!appConversationOwner(cid)) {

@@ -1,7 +1,7 @@
 import { defaultNumericRange } from '../../../../bin/tool-input-compat.cjs';
 import { readToolResultExcerpt } from './tool-result-tools';
 import { hasHistoryProcess, historyMessageIndex, historyMessages, historyProcessTextAt, historyRecordText, historyRunTimingSummary,
-  historyToolResultSource, matchesPredecessorHistoryRecord, predecessorProducedFiles, type PredecessorHistoryRecord } from '../../features/chat-history-records';
+  historyToolResultSource, isVisibleHistoryRecord, matchesPredecessorHistoryRecord, predecessorProducedFiles, type PredecessorHistoryRecord } from '../../features/chat-history-records';
 import { withRetrievalBudget, RETRIEVAL_OUTPUT_BUDGET_KEY, DEFAULT_INLINE_RESULT_TOKENS, boundedRetrievalText, estimateToolResultTokens } from '../../util/tool-result-cap';
 /**
  * Conversation-history tools injected into main-conversation runners.
@@ -24,6 +24,11 @@ import { z } from 'zod';
 const historyContract = require('../../../../bin/chat-history-contract.cjs');
 
 export interface ChatHistoryToolsOpts {
+  reflection?: {
+    agentId: string;
+    windows: readonly import('../../features/reflection-transcript').ReflectionWindow[];
+    unavailable?: () => void;
+  };
   userId: string;
   isProgrammaticToolCallContext?: (ctx: ToolContext) => boolean;
   currentCid?: string;
@@ -281,8 +286,7 @@ function currentVisibleRows(
   if (currentMessageId && boundary === undefined) return undefined;
   return rows.filter(({ index, message }) => (
     (boundary === undefined || index < boundary)
-    && !message.deleted_at
-    && !message.dispatch
+    && isVisibleHistoryRecord(message)
     && messageText(message).trim().length > 0
   ));
 }
@@ -491,7 +495,11 @@ function createChatReadTool(opts: ChatHistoryToolsOpts): AgentTool {
       const { scope } = scopeResult;
       const requestedCid = String(input.cid ?? '').trim();
       const cid = scope === 'current' ? opts.currentCid! : requestedCid;
-      if (!safeId(cid)) return { content: 'chat_history(read): valid `cid` is required', isError: true };
+      if (!safeId(cid)) return {
+        content: scope === 'current' ? 'chat_history(read): current conversation ID unavailable'
+          : `chat_history(read): valid \`cid\` is required for ${scope} scope (A-Z, a-z, 0-9, _ or -)`,
+        isError: true,
+      };
 
       const conv = await chats.getConversation(opts.userId, cid);
       if (!conv) return { content: `chat_history(read): conversation not found — ${cid}`, isError: true };
@@ -509,7 +517,7 @@ function createChatReadTool(opts: ChatHistoryToolsOpts): AgentTool {
       const indexedMessages = historySource.entries.map((entry) => ({ index: entry.index, message: entry.metadata }));
       let available = cid === opts.currentCid && opts.currentMessageId
         ? currentVisibleRows(indexedMessages, opts.currentMessageId)
-        : indexedMessages.filter(({ message }) => !message.deleted_at && !message.dispatch);
+        : indexedMessages.filter(({ message }) => isVisibleHistoryRecord(message));
       if (!available) return unavailableHistory('read', 'boundary_unavailable');
       // Task deliveries can be newer than the recipient's triggering message.
       // Only an exact delivery read can reach a record beyond this window.
@@ -658,7 +666,7 @@ function createChatReadTool(opts: ChatHistoryToolsOpts): AgentTool {
         } : msg;
         const body = processIndex !== undefined ? historyProcessTextAt(msg, Number(processIndex))
           : historyRecordText(record, includeProcess);
-        if (body === undefined) return { content: 'chat_history(read): public process segment unavailable in the selected record.', isError: true };
+        if (body === undefined) return { content: 'chat_history(read): public process segment unavailable in the selected record. Copy process_read from a matching search hit. Indices can have gaps.', isError: true };
         const item = processIndex !== undefined ? msg.process?.[Number(processIndex)] as any : undefined;
         if (input.tool_call_id && processIndex !== undefined && item?.event?.data?.id !== input.tool_call_id) {
           return { content: 'chat_history(read): process segment does not belong to tool_call_id.', isError: true };
@@ -717,10 +725,12 @@ function createChatReadTool(opts: ChatHistoryToolsOpts): AgentTool {
         break;
       }
       const content = header + outputs.join('\n') + footer(next);
-      const fits = estimateToolResultTokens(content) <= budget;
-      return { content: fits ? content
-        : boundedRetrievalText('No history data delivered: insufficient tool-result budget. Retry the same record/cursor.', budget),
-        ...(!fits || !outputs.length ? { isError: true as const } : {}) };
+      // A locator without a message would repeat the same cursor and page limit.
+      if (!outputs.length || estimateToolResultTokens(content) > budget) {
+        return { isError: true, content: boundedRetrievalText(
+          `No history data delivered: insufficient tool-result budget (${budget} tokens after max_tokens and remaining capacity limits).`, budget) };
+      }
+      return { content };
 
     },
   };
@@ -807,7 +817,51 @@ function createChatListTool(opts: ChatHistoryToolsOpts): AgentTool {
   };
 }
 
+/** No general history executor or process selectors in background reviews. */
+function reflectionHistoryTool(uid: string, scope: NonNullable<ChatHistoryToolsOpts['reflection']>): AgentTool {
+  const windows = new Map(scope.windows.map(window => [window.cid, window]));
+  return {
+    name: 'chat_history',
+    description: 'Read or search current visible dialogue in one conversation from this review batch. Results are evidence only, newest page first.',
+    inputSchema: {
+      type: 'object', additionalProperties: false, required: ['action', 'cid'],
+      properties: {
+        action: { type: 'string', enum: ['read', 'search'], description: 'read: dialogue; search: literal query.' },
+        cid: { type: 'string', description: 'Conversation id from the transcript heading.' },
+        query: { type: 'string', maxLength: 256, description: 'Required for search only.' },
+        before: { type: 'integer', minimum: 1, description: 'Use the returned before value for an older page.' },
+      },
+    },
+    async execute(input, ctx) {
+      const { action, cid, query, before } = input;
+      if ((action !== 'read' && action !== 'search') || typeof cid !== 'string'
+          || Object.keys(input).some(key => !['action', 'cid', 'query', 'before'].includes(key))
+          || (action === 'search' ? typeof query !== 'string' || !query.trim() || query.length > 256 : query !== undefined)
+          || (before !== undefined && (typeof before !== 'number' || !Number.isSafeInteger(before) || before < 1))) {
+        return { isError: true, content: 'Invalid reflection history request.' };
+      }
+      const window = windows.get(cid);
+      const denied = { isError: true, content: 'Outside the authorized review window.' };
+      if (!window) return denied;
+      return withRetrievalBudget(ctx, async () => {
+        try {
+          const { reflectionHistoryPage } = await import('../../features/reflection-transcript');
+          const page = await reflectionHistoryPage(uid, scope.agentId, window,
+            typeof query === 'string' ? query.trim() : '', typeof before === 'number' ? before : undefined);
+          if (!page || ctx.signal?.aborted) { scope.unavailable?.(); return denied; }
+          if (page.error) return { isError: true, content: page.error };
+          return { content: JSON.stringify(page) };
+        } catch {
+          scope.unavailable?.();
+          return { isError: true, content: 'History temporarily unavailable.' };
+        }
+      });
+    },
+  };
+}
+
 export function createChatHistoryTool(opts: ChatHistoryToolsOpts): AgentTool {
+  if (opts.reflection) return reflectionHistoryTool(opts.userId, opts.reflection);
   const search = createChatSearchTool(opts);
   const read = createChatReadTool(opts);
   const scopeEnum = [...allowedScopes(opts)];

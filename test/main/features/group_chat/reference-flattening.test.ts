@@ -43,6 +43,23 @@ afterEach(async () => {
 });
 
 describe('conversation send failure receipts', () => {
+  it.each([
+    ['E_USER_SEND_AGENT_DISABLED', 'agent_disabled'],
+    ['E_QUEUED_RECOVERY_WRITE_FAILED', 'recovery_write_failed'],
+    ['E_APP_SHUTTING_DOWN', 'app_shutting_down'],
+    ['E_CONVERSATION_TERMINATING', 'conversation_terminating'],
+  ])('reports the admission guard %s independently of its message', async (code, rejection_code) => {
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const enqueue = vi.spyOn(bus, 'enqueue').mockRejectedValueOnce(Object.assign(new Error('same text'), { code }));
+    try {
+      const group = await import('../../../../src/main/features/group_chat');
+      await expect(group.send({ userId: UID, cid: 'target-cid', text: 'Hello' }))
+        .resolves.toMatchObject({ ok: false, admission_rejected: true, rejection_code });
+    } finally {
+      enqueue.mockRestore();
+    }
+  });
+
   it('keeps an indeterminate storage failure private without labelling the send rejected', async () => {
     const logging = await import('../../../../src/main/logger');
     const create = logging.createLogger;
@@ -73,6 +90,27 @@ describe('conversation send failure receipts', () => {
 });
 
 describe('cross-task reference flattening', () => {
+  it('reads a forwarded local to-do at send time and rejects foreign and renderer-supplied card text', async () => {
+    const chats = await import('../../../../src/main/features/chats');
+    const todos = await import('../../../../src/main/features/project_tasks');
+    const groupChat = await import('../../../../src/main/features/group_chat');
+    const { conversation_id: cid } = await chats.createConversation(UID, { conversationId: 'target-cid', title: 'Target' });
+    const saved = await todos.createTask(UID, '', { content: 'Review the final plan', created_by: 'user' });
+    const foreign = await todos.createTask('another-account', '', { content: 'Private account task', created_by: 'user' });
+    if (!saved.ok || !foreign.ok) throw new Error('Could not build the task fixtures');
+    const received = await groupChat.send({ userId: UID, cid, text: 'Review this to-do',
+      todo_cards: [
+        { project_id: '', task_id: saved.task.id, content: 'Forged card body', status: 'done' },
+        { project_id: '', task_id: foreign.task.id },
+      ] });
+    expect(received.ok).toBe(true);
+    expect(received.msg?.todo_cards).toEqual([expect.objectContaining({
+      project_id: '', task_id: saved.task.id, content: 'Review the final plan', status: 'todo',
+    })]);
+    expect(JSON.stringify(received.msg)).not.toMatch(/Forged card body|Private account task/);
+    expect(await todos.getTask(UID, '', saved.task.id)).toMatchObject({ status: 'todo' });
+  });
+
   it('rejects missing or deleted quote locators as empty without renaming the target, then accepts a real quote', async () => {
     const chats = await import('../../../../src/main/features/chats');
     const groupChat = await import('../../../../src/main/features/group_chat');
@@ -91,7 +129,7 @@ describe('cross-task reference flattening', () => {
     for (const sourceMsgId of ['missing-msg', 'deleted-msg']) {
       expect(await groupChat.send({ userId: UID, cid: target.conversation_id, text: '@commander',
         references: [{ source_cid: source.conversation_id, source_msg_id: sourceMsgId }],
-      })).toEqual({ ok: false, error: 'empty message', admission_rejected: true });
+      })).toEqual({ ok: false, error: 'empty message', admission_rejected: true, rejection_code: 'empty_message' });
       expect((await chats.getConversation(UID, target.conversation_id))?.title).toBe('New Chat');
       expect(fs.readFileSync(targetHistory, 'utf8')).toBe(originalHistory);
       expect(modelInputs).toEqual([]);

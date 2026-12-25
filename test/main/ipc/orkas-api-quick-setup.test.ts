@@ -80,6 +80,14 @@ describe('ipc › Orkas API quick setup', () => {
           profileLabel: 'Orkas',
           profileAvailable: true,
         }),
+        expect.objectContaining({
+          provider: 'orkas-api',
+          model: 'orkas-llm-1.5-max',
+          modelName: 'Orkas-1.5 Max',
+          official: true,
+          profileLabel: 'Orkas',
+          profileAvailable: true,
+        }),
       ],
     });
 

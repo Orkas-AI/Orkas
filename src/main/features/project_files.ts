@@ -12,7 +12,7 @@ import { fileFailureKind, type FileFailureKind } from '../util/app-error';
 import type { BeforeLocalEntryDelete } from '../util/file-import';
 import * as fs from 'node:fs';
 import { isUtf8 } from 'node:buffer';
-import { MAX_TEXT_FILE_BYTES, MAX_PROJECT_TEXT_PROCESSING_BYTES } from '../util/file-size-limits';
+import { MAX_STANDARD_FILE_BYTES, MAX_PROJECT_TEXT_PROCESSING_BYTES } from '../util/file-size-limits';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -42,6 +42,8 @@ import {
 } from '../util/file-import';
 import { logErrorSummary, logPathRef, maskId } from '../util/log-redact';
 import { numberedWritePathCandidates } from '../util/uniquify-path';
+import { writeLibraryArchiveCopy, type LibraryArchiveConflict } from '../util/library-archive';
+import { isSameFileWithDifferentCase } from '../util/user-file-fs';
 
 const log = createLogger('project_files');
 
@@ -79,11 +81,6 @@ const IMAGE_MEDIA_TYPE: Record<string, string> = {
 };
 
 const MAX_BYTES_TEXT = MAX_PROJECT_TEXT_PROCESSING_BYTES;
-const MAX_BYTES_DOCX = 20 * 1024 * 1024;
-const MAX_BYTES_OFFICE = 50 * 1024 * 1024;
-const MAX_BYTES_IMAGE = 20 * 1024 * 1024;
-const MAX_BYTES_PDF = 100 * 1024 * 1024;
-const MAX_BYTES_VIDEO = 200 * 1024 * 1024;
 const MAX_FILENAME_LEN = 200;
 const PROJECT_TREE_CACHE_TTL_MS = 30_000;
 
@@ -187,16 +184,6 @@ function kindOfName(name: string): ProjectFileKind {
   if (IMAGE_EXTS.has(ext)) return 'image';
   if (VIDEO_EXTS.has(ext)) return 'video';
   return 'text';
-}
-
-function maxBytesFor(name: string): number {
-  const ext = path.extname(name).toLowerCase();
-  if (ext === PDF_EXT) return MAX_BYTES_PDF;
-  if (DOCX_EXTS.has(ext)) return MAX_BYTES_DOCX;
-  if (SPREADSHEET_EXTS.has(ext) || PRESENTATION_EXTS.has(ext)) return MAX_BYTES_OFFICE;
-  if (IMAGE_EXTS.has(ext)) return MAX_BYTES_IMAGE;
-  if (VIDEO_EXTS.has(ext)) return MAX_BYTES_VIDEO;
-  return MAX_TEXT_FILE_BYTES;
 }
 
 function uniqueTarget(dir: string, name: string): string {
@@ -409,7 +396,8 @@ export async function uploadProjectFile(
   projectId: string,
   name: string,
   raw: Buffer | Uint8Array | null | undefined,
-): Promise<Result<{ info: ProjectFileInfo }>> {
+  archive?: { keepBoth: boolean },
+): Promise<Result<{ info: ProjectFileInfo }> | LibraryArchiveConflict> {
   let safeName: string;
   let pid: string;
   let dir: string;
@@ -420,7 +408,7 @@ export async function uploadProjectFile(
   } catch (err) { return { ok: false, error: (err as Error).message }; }
 
   const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw || []);
-  const cap = maxBytesFor(safeName);
+  const cap = MAX_STANDARD_FILE_BYTES;
   if (buf.length > cap) {
     return { ok: false, error: t('errors.file_too_large_mb', { mb: Math.round(cap / 1024 / 1024) }) };
   }
@@ -431,13 +419,24 @@ export async function uploadProjectFile(
   }
 
   let requestedTarget: string;
-  try { requestedTarget = await resolveUnder(dir, safeName); }
+  try { requestedTarget = await resolveUnder(dir, safeName, !!archive); }
   catch (err) { return { ok: false, error: (err as Error).message }; }
   const targetDir = path.dirname(requestedTarget);
   try { fs.mkdirSync(targetDir, { recursive: true }); }
   catch (err) { return { ok: false, error: (err as Error).message }; }
-  const target = uniqueTarget(targetDir, path.basename(safeName));
-  try { writeBytesAtomicSync(target, buf); }
+  let target: string;
+  try {
+    if (archive) {
+      const saved = writeLibraryArchiveCopy(requestedTarget, buf,
+        archive.keepBoth ? numberedProjectPaths(requestedTarget, false) : null,
+        kindOfName(safeName) === 'text' ? MAX_BYTES_TEXT : 0);
+      if (saved.ok === false) return saved;
+      target = saved.path;
+    } else {
+      target = uniqueTarget(targetDir, path.basename(safeName));
+      writeBytesAtomicSync(target, buf);
+    }
+  }
   catch (err) { return { ok: false, error: (err as Error).message }; }
 
   const info = infoFor(target, dir);
@@ -472,7 +471,7 @@ export async function importProjectFileFromPath(
   } catch (err) { return { ok: false, error: (err as Error).message }; }
 
   try {
-    const source = await inspectLocalImportSource(sourceAbs, maxBytesFor(safeName));
+    const source = await inspectLocalImportSource(sourceAbs, MAX_STANDARD_FILE_BYTES);
     if (TEXT_EXTS.has(path.extname(safeName).toLowerCase())) {
       if (!await isUtf8File(sourceAbs)) {
         return { ok: false, error: t('errors.not_utf8') };
@@ -695,7 +694,7 @@ async function validateProjectCopySource(sourceAbs: string): Promise<Result<{ fi
     }
     if (!st.isFile()) return { ok: false, error: 'unsupported_destination' };
     const ext = path.extname(current).toLowerCase();
-    if (!ALLOWED_EXTENSIONS.has(ext) || st.size > maxBytesFor(current)) {
+    if (!ALLOWED_EXTENSIONS.has(ext) || st.size > MAX_STANDARD_FILE_BYTES) {
       return { ok: false, error: 'unsupported_destination' };
     }
     if (TEXT_EXTS.has(ext)) {
@@ -735,7 +734,7 @@ export function libraryFailureCode(error: unknown, sourceAbs?: string, targetNam
     try {
       const st = fs.lstatSync(sourceAbs);
       if (st.isFile() && !ALLOWED_EXTENSIONS.has(path.extname(sourceAbs).toLowerCase())) return 'unsupported_type';
-      if (st.isFile() && st.size > maxBytesFor(sourceAbs)) return 'file_too_large';
+      if (st.isFile() && st.size > MAX_STANDARD_FILE_BYTES) return 'file_too_large';
     } catch { /* keep the coarse code */ }
   }
   if (/^[a-z][a-z0-9_]{0,63}$/.test(text)) return text;
@@ -897,7 +896,7 @@ export async function replaceProjectFileFromPath(
     if (!fs.lstatSync(source).isFile() || fs.lstatSync(source).isSymbolicLink()) return { ok: false, error: 'source must be a regular file' };
     const checked = await validateProjectCopySource(source);
     if (checked.ok === false) return checked;
-    if (checked.bytes > maxBytesFor(safeName)) return { ok: false, error: 'file_too_large' };
+    if (checked.bytes > MAX_STANDARD_FILE_BYTES) return { ok: false, error: 'file_too_large' };
     temp = path.join(path.dirname(resolved.absPath), `.orkas-replace-${randomUUID()}.tmp`);
     fs.copyFileSync(source, temp, fs.constants.COPYFILE_EXCL);
     if (projectFileRevision(userId, projectId, safeName, resolved.absPath) !== expectedRevision) {
@@ -1029,7 +1028,6 @@ export async function renameProjectFile(
   let dst: string;
   try { dst = await resolveUnder(root, safeNext, numberConflicts); }
   catch (err) { return { ok: false, error: (err as Error).message }; }
-  if (!numberConflicts && fs.existsSync(dst)) return { ok: false, error: 'target_exists' };
   if (!fs.existsSync(path.dirname(dst))) return { ok: false, error: 'not_found' };
   const movedFiles = await filesUnderEntry(src, root);
   try {
@@ -1041,6 +1039,9 @@ export async function renameProjectFile(
       dst = moved;
       safeNext = relPathFor(root, moved);
     } else {
+      if (fs.existsSync(dst) && !isSameFileWithDifferentCase(src, dst)) {
+        return { ok: false, error: 'target_exists' };
+      }
       fs.renameSync(src, dst);
     }
   }

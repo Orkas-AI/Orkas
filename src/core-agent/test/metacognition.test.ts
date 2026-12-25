@@ -62,10 +62,11 @@ describe('buildReviewPrompt › Commander', () => {
     expect(commander({ agent: { name: 'Writer', id: 'a1b2c3' } })).not.toContain('You are Writer');
   });
 
-  it('has no Skill paragraph: Commander has no skill_manage', () => {
+  it('routes repeatable procedures to Commander skills without delete authority', () => {
     const prompt = commander();
-    expect(prompt).not.toContain('skill_manage');
-    expect(prompt).not.toContain('`description` field');
+    expect(prompt).toContain('skill_manage');
+    expect(prompt).not.toContain('create / patch / delete');
+    expect(prompt).toContain('`description` field');
   });
 });
 
@@ -135,10 +136,25 @@ describe('buildReviewPrompt › kept paragraphs', () => {
     expect(named()).toContain('(No new activity in the window.)');
   });
 
+  it('gives note updates one soft target without prompting a rewrite on quiet reviews', () => {
+    expect(REFLECTION_SYSTEM_PROMPT).toMatch(/experience note\. When updating it, aim for 6,000 characters or fewer/);
+    expect(REFLECTION_SYSTEM_PROMPT).toMatch(/merge duplicate lessons/i);
+    expect(REFLECTION_SYSTEM_PROMPT).toMatch(/trim redundant wording/i);
+    expect(REFLECTION_SYSTEM_PROMPT).toContain('preserving verified guidance');
+    expect(REFLECTION_SYSTEM_PROMPT).not.toContain('7,000');
+    const experience = 'x'.repeat(6500);
+    for (const build of [commander, named]) {
+      const prompt = build({ experience });
+      expect(prompt).toContain(experience);
+      expect(prompt).not.toContain('6,000');
+      expect(prompt).toContain('If nothing qualifies, call no tool');
+    }
+  });
+
   it('describes the reflection tool surface in the stable system role', () => {
     expect(REFLECTION_SYSTEM_PROMPT).toContain('metacognition replaces your experience note');
-    expect(REFLECTION_SYSTEM_PROMPT).toContain('cross_session_memory is supplied only when reflecting for Commander');
-    expect(REFLECTION_SYSTEM_PROMPT).toContain('skill_manage is supplied only when reflecting for a named Agent');
+    expect(REFLECTION_SYSTEM_PROMPT).toContain('Only Commander may write cross_session_memory');
+    expect(REFLECTION_SYSTEM_PROMPT).toContain('chat_history');
     expect(REFLECTION_SYSTEM_PROMPT).not.toMatch(/COMPETENCE|LEARNING_STRATEGIES/);
   });
 });

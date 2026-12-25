@@ -143,6 +143,31 @@ describe('marketplace update scheduling end to end', () => {
     expect(warnings).not.toHaveBeenCalled();
   });
 
+  it('recovers bundled identity after a temporary inventory read failure', async () => {
+    const id = '222222222222';
+    const builtinRoot = path.join(root, 'builtin');
+    fs.mkdirSync(builtinRoot);
+    vi.stubEnv('ORKAS_BUILTIN_ROOT', builtinRoot);
+    localAgent(id);
+    (await import('../../../src/main/features/users')).activateUser('u1');
+    const agents = await import('../../../src/main/features/agents');
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      const start = Date.now();
+      clock.mockReturnValue(start);
+      expect((await agents.listAgentSummaries()).find(row => row.agent_id === id)?.builtin).toBeUndefined();
+      fs.writeFileSync(path.join(builtinRoot, '_manifest.json'), JSON.stringify({
+        inventory: { marketplace_agents: [{ id }] },
+      }));
+      expect((await agents.getAgent(id))?.builtin).toBeUndefined();
+      clock.mockReturnValue(start + 2_001);
+      expect((await agents.listAgentSummaries()).find(row => row.agent_id === id)?.builtin).toBe(true);
+      expect((await agents.getAgent(id))?.builtin).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('bounds mixed update downloads and installs every selected resource', async () => {
     const agents = Array.from({ length: 12 }, (_, i) => `agent-${i}`);
     const skills = Array.from({ length: 32 }, (_, i) => `skill-${i}`);

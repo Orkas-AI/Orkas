@@ -99,7 +99,7 @@ describe('video auth profiles', () => {
       model: 'orkas-video',
       label: 'Orkas · Video',
     });
-    expect(options).toHaveLength(6);
+    expect(options).toHaveLength(7);
     expect(listVideoProviderOptions().map((option) => option.id)).toEqual(['orkas-api', 'doubao', 'minimax', 'vidu', 'kling', 'google', 'google-cloud', 'aliyun', 'runway']);
   });
 });
@@ -116,8 +116,8 @@ describe('video auth profiles', () => {
 
 describe('public BYO video capability parity', () => {
   const supported = [
- ['doubao','doubao-seedance-2-5-260628'],['doubao','doubao-seedance-2-5-flash'],['doubao','doubao-seedance-2-0-260128'],['doubao','doubao-seedance-2-0-fast-260128'],['doubao','doubao-seedance-2-0-mini'],
- ['minimax','MiniMax-H3'],['minimax','MiniMax-H3-Highspeed'],['minimax','MiniMax-H3-Lite'],['minimax','MiniMax-H3-Max'],['vidu','viduq3-pro'],['vidu','viduq3-turbo'],['kling','kling-v4-0'],['kling','kling-v4-0-flash'],['google','gemini-omni-1.1-flash'],['google-cloud','veo-3.1-generate-001'],['google-cloud','veo-3.1-fast-generate-001'],['google-cloud','veo-3.1-lite-generate-001'],['runway','gen4.5'],['aliyun','wan3.0-video'],['aliyun','wan3.0-video-prime'],
+ ['doubao','doubao-seedance-2-6-261215'],['doubao','doubao-seedance-2-5-260628'],['doubao','doubao-seedance-2-5-flash'],['doubao','doubao-seedance-2-0-260128'],['doubao','doubao-seedance-2-0-fast-260128'],['doubao','doubao-seedance-2-0-mini'],
+ ['minimax','MiniMax-H3'],['minimax','MiniMax-H3-Highspeed'],['minimax','MiniMax-H3-Lite'],['minimax','MiniMax-H3-Max'],['vidu','viduq3-pro'],['vidu','viduq3-turbo'],['kling','kling-v4-0'],['kling','kling-v4-0-flash'],['google','gemini-omni-1.1-flash'],['google-cloud','veo-3.1-generate-001'],['google-cloud','veo-3.1-fast-generate-001'],['google-cloud','veo-3.1-lite-generate-001'],['runway','gen4.5'],['aliyun','happywan'],['aliyun','happywan-prime'],['aliyun','wan3.0-video'],['aliyun','wan3.0-video-prime'],
  ];
   it.each(supported)('saves a selected %s model and returns its saved identity', (provider, model) => {
     const apiKey = provider === 'google-cloud' ? JSON.stringify({type:'service_account',project_id:'fixture-project',client_email:'video@fixture-project.iam.gserviceaccount.com',private_key:generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({type:'pkcs8',format:'pem'})}) : 'fixture-user-key';
@@ -131,7 +131,7 @@ describe('public BYO video capability parity', () => {
       ['orkas-api','orkas-video'], ...supported.filter(([provider])=>provider!=='aliyun'&&provider!=='runway'), ...supported.filter(([provider])=>provider==='aliyun'), ['runway','gen4.5'],
     ]);
     expect(choices.filter(p=>p.provider==='doubao').map(p=>p.id)).toEqual([
-      'doubao:doubao-seedance-2-5-260628','doubao:doubao-seedance-2-5-flash','doubao:doubao-seedance-2-0-260128','doubao:doubao-seedance-2-0-fast-260128','doubao:doubao-seedance-2-0-mini',
+      'doubao:doubao-seedance-2-6-261215','doubao:doubao-seedance-2-5-260628','doubao:doubao-seedance-2-5-flash','doubao:doubao-seedance-2-0-260128','doubao:doubao-seedance-2-0-fast-260128','doubao:doubao-seedance-2-0-mini',
     ]);
     expect(choices.some(p=>p.provider==='orkas-video')).toBe(false);
   });
@@ -157,17 +157,17 @@ it.each([
   });
 it('uses complete model names in the catalog and picker without changing option identities', () => {
     const expected = [
-      ['doubao', 'Seedance 2.5', 'Seedance 2.5 Flash', 'Doubao Seedance 2.0', 'Doubao Seedance 2.0 Fast', 'Doubao Seedance 2.0 Mini'],
+      ['doubao', 'Seedance 2.6', 'Seedance 2.5', 'Seedance 2.5 Flash', 'Doubao Seedance 2.0', 'Doubao Seedance 2.0 Fast', 'Doubao Seedance 2.0 Mini'],
       ['minimax', 'MiniMax H3', 'MiniMax H3 Highspeed', 'MiniMax H3 Lite', 'MiniMax H3 Max'],
       ['vidu', 'Vidu Q3 Pro', 'Vidu Q3 Turbo'],
       ['kling', 'Kling 4.0', 'Kling 4.0 Flash'],
       ['google', 'Gemini Omni 1.1 Flash'],
       ['google-cloud', 'Google Cloud Veo 3.1', 'Google Cloud Veo 3.1 Fast', 'Google Cloud Veo 3.1 Lite'],
       ['runway', 'Runway Gen-4.5'],
-      ['aliyun', 'Wan 3.0', 'Wan 3.0 Prime'],
+      ['aliyun', 'HappyWan', 'HappyWan Prime', 'Wan 3.0', 'Wan 3.0 Prime'],
     ];
     const options = flattenVideoProviderOptions(listVideoProviderOptions());
-    expect(options.filter(option => option.provider !== 'orkas-api')).toHaveLength(20);
+    expect(options.filter(option => option.provider !== 'orkas-api')).toHaveLength(23);
     for (const [provider, ...names] of expected) {
       const models = listVideoModelOptions(provider);
       expect(models.map(model => model.name)).toEqual(names);

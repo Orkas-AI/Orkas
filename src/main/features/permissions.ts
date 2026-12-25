@@ -1,7 +1,7 @@
 /**
  * Operation permission state.
  *
- * This is the account-level, cloud-synced posture for local machine access
+ * This is the account-level local posture for local machine access
  * and connector action approval.
  * The product has three modes:
  *
@@ -12,9 +12,9 @@
  *                            outside the workspace; sensitive operations
  *                            still require approval.
  *   - `all_files_auto`     — agents may access paths outside the workspace;
- *                            sensitive operations do not prompt.
+ *                            most sensitive operations skip confirmation.
  *
- * Stored in `<uid>/cloud/config/permissions.json` and synced across devices.
+ * Stored in the active account’s local permission file.
  * Corrupt / missing file falls back to `all_files_approval`.
  *
  * Back-compat: older builds stored `off | risk_prompt | allow_all` or
@@ -26,7 +26,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { userLocalConfigDir, userPermissionsFile } from '../paths';
-import { getActiveUserId } from './users';
+import { getActiveUserId, hasActiveUser } from './users';
 import { createLogger } from '../logger';
 
 const log = createLogger('permissions');
@@ -110,8 +110,8 @@ function readStoredAt(p: string): StoredState | null | undefined {
       return null;
     }
     return state;
-  } catch (err) {
-    log.warn(`${path.basename(p)} read failed, defaulting to ${DEFAULT_MODE}: ${(err as Error).message}`);
+  } catch {
+    log.warn(`Local access permission read failed, defaulting to ${DEFAULT_MODE}`);
     return null;
   }
 }
@@ -127,22 +127,17 @@ function readClock(p: string): number {
   }
 }
 
-function readStored(): StoredState {
-  const fallback: StoredState = { mode: DEFAULT_MODE };
+function readStored(purpose: 'normal' | 'diagnostic' = 'normal'): StoredState {
   const current = readStoredAt(filePath());
-  if (current === null) return fallback;
-  if (current) return current;
-
-  const legacy = readStoredAt(legacyFilePath());
-  if (legacy === null) return fallback;
-  if (legacy) {
-    writeStored(legacy);
+  const state = current === undefined ? readStoredAt(legacyFilePath()) : current;
+  if (state === null && purpose === 'diagnostic') throw new Error('Operation permissions unavailable');
+  if (!state) return { mode: DEFAULT_MODE };
+  if (current === undefined && purpose === 'normal') {
+    writeStored(state);
     try { fs.rmSync(legacyFilePath(), { force: true }); } catch { /* best effort */ }
-    log.info('migrated local access permission to cloud config');
-    return legacy;
+    log.info('migrated local access permission to current config');
   }
-
-  return fallback;
+  return state;
 }
 
 function writeStored(state: StoredState): void {
@@ -168,6 +163,14 @@ export function getLocalExecState(): LocalExecState {
 
 export function getLocalExecMode(): LocalExecMode {
   return readStored().mode;
+}
+
+/** Read-only diagnostics use the settings of the active local account. */
+export function inspectLocalExecMode(uid: string): LocalExecMode {
+  if (!hasActiveUser() || getActiveUserId() !== uid) {
+    throw new Error('Desktop permission context unavailable');
+  }
+  return readStored('diagnostic').mode;
 }
 
 export function localAccessAllowsOutsideWorkspace(mode: LocalExecMode = getLocalExecMode()): boolean {

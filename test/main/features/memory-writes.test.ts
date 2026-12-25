@@ -55,7 +55,46 @@ async function toolFor(scope: import('../../../src/main/features/memory').Memory
 const targetOf = (scope: import('../../../src/main/features/memory').MemoryScope) =>
   typeof scope === 'string' ? 'user' : 'project';
 
+it('reports memory search matches separately from returned hits and scope size', async () => {
+  const { memory } = await modules();
+  for (let index = 0; index < 12; index++) {
+    const marker = index === 0 ? ' Use ambermarker.' : '';
+    expect(memory.addEntry(runtime.uid, 'user', `Quarterclose record ${index + 1}.${marker}`).ok).toBe(true);
+  }
+  expect(memory.addEntry(runtime.uid, 'user', 'Keep weekly notes.').ok).toBe(true);
+  const tool = await toolFor('user');
+
+  for (const [query, totalMatched, returned] of [
+    ['absenttoken', 0, 0],
+    ['ambermarker', 1, 1],
+    ['quarterclose', 12, 10],
+  ] as const) {
+    const result = await tool.execute({ action: 'search', target: 'user', query }, { state: {} });
+    expect(result.isError).toBe(false);
+    const receipt = JSON.parse(result.content);
+    expect(receipt).toMatchObject({ ok: true, total: 13, total_matched: totalMatched });
+    expect(receipt.hits).toHaveLength(returned);
+  }
+});
+
 describe('memory writes: validation, account and cancellation boundaries', () => {
+  it('cancels both forms of background write with reflection disabled but keeps manual edits', async () => {
+    const { memory, writes } = await modules();
+    const owner = runtime.uid;
+    const scope = { project: 'disable-test' };
+    const options = { modelWriter: 'reflection' as const };
+    const revision = memory.listEntries(owner, scope).revision;
+    vi.stubEnv('ORKAS_METACOGNITION', '0');
+    try {
+      const cancellation = { ok: false, entries: [], error: 'memory write cancelled' };
+      expect(await writes.addMemoryEntry(owner, scope, 'stale entry', options)).toMatchObject(cancellation);
+      expect(await writes.batchMemoryEntries(owner, scope, revision,
+        [{ action: 'add', content: 'stale batch' }], options)).toMatchObject(cancellation);
+      expect(memory.listEntries(owner, scope).entries).toEqual([]);
+      expect(await writes.addMemoryEntry(owner, scope, 'manual edit')).toMatchObject({ ok: true });
+      expect(memory.listEntries(owner, scope).entries).toEqual(['manual edit']);
+    } finally { vi.unstubAllEnvs(); }
+  });
   it('cancels batches before activation without leaking old-account entries', async () => {
     const { memory, writes } = await modules();
     const scope = { agent: 'writer' };
@@ -144,7 +183,7 @@ describe('memory writes: validation, account and cancellation boundaries', () =>
     expect(moved.entries).toEqual(['second fact', 'first fact']);
   });
 
-  it.each(['abort', 'account-switch'] as const)('rechecks %s after a project memory edit waits for a reader', async reason => {
+  it.each(['abort', 'account-switch', 'disable-reflection'] as const)('rechecks %s after a project memory edit waits for a reader', async reason => {
     const { memory, writes } = await modules();
     const scope = { project: 'project-a' };
     memory.addEntry(runtime.uid, scope, 'Preserved fact.');
@@ -153,12 +192,14 @@ describe('memory writes: validation, account and cancellation boundaries', () =>
     const controller = new AbortController();
     const owner = runtime.uid;
     let result: Awaited<ReturnType<typeof writes.addMemoryEntry>> | undefined;
-    const pending = writes.addMemoryEntry(owner, scope, 'Obsolete fact.', { signal: controller.signal })
+    const pending = writes.addMemoryEntry(owner, scope, 'Obsolete fact.', { signal: controller.signal,
+      modelWriter: reason === 'disable-reflection' ? 'reflection' : undefined })
       .then(value => { result = value; });
     try {
       await new Promise<void>(resolve => setImmediate(resolve));
       expect(result).toBeUndefined();
       if (reason === 'abort') controller.abort();
+      else if (reason === 'disable-reflection') (await import('../../../src/main/features/config')).setMetacognitionEnabled(false);
       else runtime.uid = 'memory-other';
     } finally { release(); await pending; }
     expect(result).toMatchObject({ ok: false, error: 'memory write cancelled', entries: [] });
@@ -265,3 +306,44 @@ async function memoryFile(scope: import('../../../src/main/features/memory').Mem
   if (scope === 'memory') return paths.userMemoryFile(runtime.uid);
   return 'agent' in scope ? paths.agentMemoryFile(runtime.uid, scope.agent) : paths.projectMemoryFile(runtime.uid, scope.project);
 }
+
+it('rejects nested removal from a local project review batch without applying the preceding add', async () => {
+  const { memory } = await modules();
+  const uid = runtime.uid;
+  const scope = { project: 'project-a' };
+  const before = memory.addEntry(uid, scope, 'Keep this fact.');
+  expect(before.ok).toBe(true);
+  const disk = snapshotTree(root);
+  const result = memory.applyMemoryBatch(uid, scope, before.revision, [
+    { action: 'add', content: 'Never applied.' },
+    { action: 'remove', old_text: 'Keep this fact.' },
+  ], () => true, { author: 'reflection' });
+  expect(result.ok).toBe(false);
+  expect(memory.removeEntry(uid, scope, 'Keep this fact.', { author: 'reflection' }).ok).toBe(false);
+  expect(snapshotTree(root)).toEqual(disk);
+});
+
+it('asks reflection to skip a full local project store and preserves its contents', async () => {
+  const { memory } = await modules();
+  const { projectMemoryEntriesDir } = await import('../../../src/main/paths');
+  const store = await import('../../../src/main/features/memory-store');
+  const scope = { project: 'project-a' };
+  const uid = runtime.uid;
+  const dir = projectMemoryEntriesDir(uid, scope.project);
+  fs.mkdirSync(dir, { recursive: true });
+  for (let n = 0; n < store.STORE_FILE_LIMIT; n++) {
+    const text = 'Existing entry ' + n;
+    fs.writeFileSync(path.join(dir, store.entryId(text) + '.md'), '---\nupdatedAt: 1700000000000\n---\n' + text + '\n');
+  }
+  const before = memory.listEntries(uid, scope);
+  expect(before.entries).toHaveLength(store.STORE_FILE_LIMIT);
+  const disk = snapshotTree(root);
+  const meta = { author: 'reflection' } as const;
+  const refusal = { ok: false, error: 'Memory full. Skip the new entry.' };
+  expect(memory.addEntry(uid, scope, 'Overflow.', meta)).toMatchObject(refusal);
+  expect(memory.applyMemoryBatch(uid, scope, before.revision, [
+    { action: 'replace', old_text: 'Existing entry 0', content: 'Must not change.' },
+    { action: 'add', content: 'Overflow.' },
+  ], () => true, meta)).toMatchObject(refusal);
+  expect(snapshotTree(root)).toEqual(disk);
+});

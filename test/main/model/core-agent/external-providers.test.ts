@@ -97,6 +97,10 @@ describe('external-providers › custom Anthropic model', () => {
 
 describe('external-providers › Orkas API model', () => {
   it('uses the public chat endpoint and preserves the selected public model id', () => {
+    expect(buildOrkasApiModel('orkas-llm-1.5-max')).toMatchObject({
+      api: 'openai-completions', provider: 'orkas-api', id: 'orkas-llm-1.5-max',
+      baseUrl: 'https://orkas.ai/v1', contextWindow: 272_000, maxTokens: 32_000,
+    });
     expect(buildOrkasApiModel('orkas-llm-1.5-pro')).toMatchObject({
       api: 'openai-completions',
       provider: 'orkas-api',

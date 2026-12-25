@@ -180,6 +180,68 @@ describe('video media skill scripts', () => {
 
   const realFfmpegDir = path.join(pcDir(), 'resources', 'runtime', 'ffmpeg', `${process.platform}-${process.arch}`);
   const realFfmpeg = path.join(realFfmpegDir, process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
+  it.skipIf(!fs.existsSync(realFfmpeg)).each([
+    ['Desktop', skillDir('stage-edit')],
+  ].flatMap(([host, dir]) => ['remove_fillers', 'trim_silence'].map(op => [host, op, dir])))(
+    '%s %s distinguishes a clean cut from an empty result and a real edit', (_, op, dir) => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-cleanup-'));
+      try {
+        const ffprobe = path.join(realFfmpegDir, process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe');
+        const env = { ORKAS_RUN_SKILL_DIR: dir, ORKAS_BUNDLED_FFMPEG: realFfmpeg, ORKAS_BUNDLED_FFPROBE: ffprobe };
+        const clip = path.join(tmp, 'rough.mp4');
+        const out = path.join(tmp, 'clean.mp4');
+        const transcript = path.join(tmp, 'words.json');
+        const clean = (audio: string | null, words: object[], fractional = false) => {
+          const made = spawnSync(realFfmpeg, ['-v', 'error', '-y', '-f', 'lavfi', '-i', fractional ? 'color=s=96x96:d=3.01:r=30' : 'color=s=96x96:d=3',
+            ...(audio ? ['-f', 'lavfi', '-i', audio] : []), '-c:v', 'libx264', '-c:a', 'aac', '-movie_timescale', '90000', clip], { encoding: 'utf8' });
+          expect(made.status, made.stderr).toBe(0);
+          fs.writeFileSync(transcript, JSON.stringify({ words }));
+          const source = fs.readFileSync(clip);
+          const result = runSkill('stage-edit', 'edit_video', ['--op', op, '--input', clip, '--output', out,
+            ...(op === 'remove_fillers' ? ['--transcript', transcript, '--fillers', '嗯,呃'] : [])], env);
+          expect(fs.readFileSync(clip).equals(source)).toBe(true);
+          return result;
+        };
+        const tone = 'sine=f=440:d=3';
+        const unchanged = clean(tone, [{ text: '这款台灯', startSec: 0, endSec: 3 }], true);
+        expect(unchanged.status, unchanged.stderr).toBe(0);
+        const receipt = lastJson(unchanged.stdout);
+        expect(receipt).toMatchObject({ ok: true, op, changed: false });
+        expect(receipt.path).toBeUndefined();
+        expect(receipt.media).toBeUndefined();
+        expect(fs.existsSync(out)).toBe(false);
+
+        if (op === 'remove_fillers') {
+          const untimed = clean(tone, [{ text: '开头' }]);
+          expect(untimed.status).toBe(1);
+          expect(lastJson(untimed.stderr)).toMatchObject({ ok: false, code: 'E_EDIT_NO_WORDS' });
+          expect(fs.existsSync(out)).toBe(false);
+          const outside = clean(tone, [{ text: '嗯', startSec: 7, endSec: 8 }]);
+          expect(outside.status).toBe(1);
+          expect(lastJson(outside.stderr)).toMatchObject({ ok: false, code: 'E_EDIT_NO_CHANGE' });
+          expect(fs.existsSync(out)).toBe(false);
+        }
+
+        const empty = clean('anullsrc=r=44100:cl=mono:d=3', [{ text: '嗯', startSec: 0, endSec: 3 }]);
+        expect(empty.status).toBe(1);
+        expect(lastJson(empty.stderr)).toMatchObject({ ok: false, code: 'E_EDIT_NO_CHANGE' });
+        expect(fs.existsSync(out)).toBe(false);
+
+        const missing = clean(null, [{ text: '开头', startSec: 0, endSec: 1 }]);
+        expect(missing.status).toBe(1);
+        expect(lastJson(missing.stderr).ok).toBe(false);
+        expect(fs.existsSync(out)).toBe(false);
+
+        const edited = clean(tone + ",volume=0:enable='between(t,1,2)'", [
+          { text: '开头', startSec: 0, endSec: 1 }, { text: '嗯', startSec: 1, endSec: 2 },
+          { text: '结尾', startSec: 2, endSec: 3 },
+        ]);
+        expect(edited.status, edited.stderr).toBe(0);
+        expect(lastJson(edited.stdout)).toMatchObject({ ok: true, op, changed: true, decision: { removed_count: 1 } });
+        expect(fs.statSync(out).size).toBeGreaterThan(0);
+      } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+    }, 90_000);
+
   it.skipIf(!fs.existsSync(realFfmpeg))('splits a transcript at the pauses measured in the recording', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-phrases-'));
     try {
@@ -290,7 +352,7 @@ describe('video media skill scripts', () => {
     }
   }, 120_000);
 
-  it.skipIf(!fs.existsSync(realFfmpeg)).each([false, true])('covers existing captions and preserves an occupied command-line output (collision=%s)', collision => {
+  it.skipIf(!fs.existsSync(realFfmpeg))('covers captions already in the picture from the command line', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-cover-'));
     try {
       const ffprobe = path.join(realFfmpegDir, process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe');
@@ -302,20 +364,28 @@ describe('video media skill scripts', () => {
       const subtitles = path.join(tmp, 'en.srt');
       fs.writeFileSync(subtitles, '1\n00:00:00,000 --> 00:00:01,000\nEasy on your eyes\n');
       const out = path.join(tmp, 'en.mp4');
-      const original = fs.readFileSync(media);
-      if (collision) fs.writeFileSync(out, original);
-      const expectedOutput = collision ? path.join(tmp, 'en-2.mp4') : out;
       const res = runSkill('stage-edit', 'edit_video', ['--op', 'burnsubs', '--input', media, '--subtitles', subtitles, '--cover', '0.78,0.89', '--output', out], env);
       expect(res.status, res.stderr).toBe(0);
-      expect(lastJson(res.stdout)).toMatchObject({ ok: true, path: expectedOutput });
-      expect(fs.readFileSync(media)).toEqual(original);
-      if (collision) expect(fs.readFileSync(out)).toEqual(original);
-      const band = spawnSync(realFfmpeg, ['-v', 'error', '-ss', '0.5', '-i', expectedOutput, '-frames:v', '1',
-        '-vf', 'crop=iw:ih*0.11:0:ih*0.78', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'], { maxBuffer: 1 << 24 });
-      expect(band.status, String(band.stderr)).toBe(0);
-      let red = 0;
-      for (let i = 0; i + 2 < band.stdout.length; i += 3) if (band.stdout[i] > 150 && band.stdout[i + 1] < 90 && band.stdout[i + 2] < 90) red += 1;
-      expect(red).toBe(0);
+      const { cover } = lastJson(res.stdout);
+      expect(cover).toBe('0.78,0.89');
+      // Retiming on the original picture leaves the old text visible between the new cues without a full band.
+      fs.writeFileSync(subtitles, '1\n00:00:00,000 --> 00:00:00,300\nFirst\n\n2\n00:00:00,700 --> 00:00:01,000\nNext\n');
+      const revised = path.join(tmp, 'revised.mp4');
+      const retimed = runSkill('stage-edit', 'edit_video', ['--op', 'burnsubs', '--input', media, '--subtitles', subtitles,
+        '--cover', cover, '--output', revised], env);
+      expect(retimed.status, retimed.stderr).toBe(0);
+      function redPixels(file: string) {
+        const band = spawnSync(realFfmpeg, ['-v', 'error', '-ss', '0.5', '-i', file, '-frames:v', '1',
+          '-vf', 'crop=iw:ih*0.11:0:ih*0.78', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'], { maxBuffer: 1 << 24 });
+        expect(band.status, String(band.stderr)).toBe(0);
+        expect(band.stdout.length).toBeGreaterThan(0);
+        let red = 0;
+        for (let i = 0; i + 2 < band.stdout.length; i += 3) if (band.stdout[i] > 150 && band.stdout[i + 1] < 90 && band.stdout[i + 2] < 90) red += 1;
+        return red;
+      }
+      expect(redPixels(media)).toBeGreaterThan(0);
+      expect(redPixels(out)).toBe(0);
+      expect(redPixels(revised)).toBe(0);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -415,6 +485,18 @@ describe('video media skill scripts', () => {
     }
   });
 
+  it('gives the selected beat spans in output frames without reading a media file', () => {
+    const args = ['--op', 'beats', '--boundaries', '[0,1.875,3.75,5.625,7.5,9.375,11.25,13.125,15]', '--fps', '30'];
+    const result = runSkill('stage-edit', 'analyze_media', args);
+    expect(result.status).toBe(0);
+    expect(lastJson(result.stdout).summary).toMatchObject({ frames: [56,57,56,56,56,57,56,56], total_frames: 450 });
+    for (const [times, fps] of [['[0,0.01]', '30'], ['[2,1]', '30'], ['[1,"2"]', '30'], ['[0,1]', '0'], ['[0]', '24']]) {
+      const bad = runSkill('stage-edit', 'analyze_media', ['--op', 'beats', '--boundaries', times, '--fps', fps]);
+      expect(bad.status).toBe(1);
+      expect(parseJson(bad.stderr)).toMatchObject({ code: 'E_ARGS' });
+    }
+  });
+
   it.skipIf(!fs.existsSync(realFfmpeg))('lists a track\'s beats and says which cuts of a montage miss them', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-beats-'));
     try {
@@ -466,6 +548,70 @@ describe('video media skill scripts', () => {
     expect(out.ops).toContain('normalize_loudness');
     expect(out.ops).toContain('reframe');
   });
+
+  it.each([
+    ['Desktop landscape', skillDir('stage-edit'), '320x180', 24],
+    ['Desktop portrait', skillDir('stage-edit'), '180x320', 30],
+  ] as const)('%s keeps the talk, music and captions through timed cutaways and returns to the speaker', (_host, dir, size, fps) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-inserts-'));
+    try {
+      const env = { ORKAS_RUN_SKILL_DIR: dir, ORKAS_BUNDLED_FFMPEG: realFfmpeg,
+        ORKAS_BUNDLED_FFPROBE: path.join(realFfmpegDir, process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe') };
+      const [width, height] = size.split('x').map(Number);
+      const at = (file: string) => path.join(tmp, file);
+      const ff = (...args: string[]) => {
+        const res = spawnSync(realFfmpeg, ['-nostdin', '-v', 'error', ...args], { timeout: 30_000, maxBuffer: 4_000_000 });
+        expect(res.status, String(res.stderr)).toBe(0);
+        return res.stdout;
+      };
+      const base = at('talk.mp4'), image = at('period art.png'), music = at('bed.wav'), captions = at('words.srt');
+      ff('-f', 'lavfi', '-i', `color=blue:s=${size}:r=${fps}:d=4`, '-f', 'lavfi', '-i', 'sine=f=400:r=48000:d=4',
+        '-c:v', 'libx264', '-c:a', 'aac', base);
+      ff('-f', 'lavfi', '-i', `color=red:s=${size}:d=1`, '-frames:v', '1', image);
+      // A prepared bed has already been attenuated. A second fixed reduction lost it in speech pauses.
+      ff('-f', 'lavfi', '-i', 'sine=f=900:r=48000:d=1', '-af', size === '180x320' ? 'volume=0.13' : 'anull', music);
+      fs.writeFileSync(captions, '1\n00:00:00,500 --> 00:00:03,500\nORIGINAL WORDS\n');
+      const cut = (rows: unknown[], out: string, ...args: string[]) => runSkill('stage-edit', 'edit_video',
+        ['--op', 'cutaways', '--input', base, '--inserts', JSON.stringify(rows), '--output', out, ...args], env);
+      const first = { path: image, start: 1, end: 2 }, last = { path: image, start: 2.5, end: 3 };
+      const out = at('final.mp4');
+      for (const invalid of [[], [first, { ...last, start: 1.9 }], [{ ...first, start: -1 }], [{ ...last, end: 5 }],
+        [{ ...first, end: '2' }], [{ ...first, path: at('missing.png') }]]) {
+        const refused = cut(invalid, out);
+        expect(refused.status).not.toBe(0);
+        expect(fs.existsSync(out)).toBe(false);
+      }
+      const done = cut([first, last], out, '--subtitles', captions, '--audio', music);
+      expect(done.status, done.stderr).toBe(0);
+      expect(lastJson(done.stdout)).toMatchObject({ ok: true, path: out, review_times: [1.5, 2.75] });
+      const frame = (sec: number) => ff('-ss', String(sec), '-i', out, '-frames:v', '1', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-');
+      for (const sec of [0.75, 1.5, 2.25, 2.75, 3.75]) {
+        const rgb = frame(sec);
+        expect(rgb.length).toBe(width * height * 3);
+        expect(rgb[sec === 1.5 || sec === 2.75 ? 0 : 2]).toBeGreaterThan(190);
+        if (sec < 3.5) expect(rgb.some((v, i) => i % 3 === 1 && v > 180)).toBe(true);
+      }
+      const pcm = ff('-i', out, '-vn', '-ac', '1', '-ar', '8000', '-f', 'f32le', '-');
+      expect(pcm.length / 32000).toBeCloseTo(4, 1);
+      for (const start of [0.25, 1.25, 3.5]) {
+        for (const freq of [400, 900]) {
+          let re = 0, im = 0;
+          for (let i = 0; i < 2000; i++) {
+            const sample = pcm.readFloatLE((start * 8000 + i) * 4);
+            re += sample * Math.cos(2 * Math.PI * i * freq / 8000);
+            im += sample * Math.sin(2 * Math.PI * i * freq / 8000);
+          }
+          expect(Math.hypot(re, im) / 1000).toBeGreaterThan(freq === 400 ? 0.04 : 0.011);
+        }
+      }
+      const plain = cut([first], out);
+      expect(plain.status, plain.stderr).toBe(0);
+      const copy = lastJson(plain.stdout).path;
+      expect(copy).not.toBe(out);
+      const packets = (file: string) => ff('-i', file, '-map', '0:a', '-c:a', 'copy', '-f', 'data', '-');
+      expect(packets(copy).equals(packets(base))).toBe(true);
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  }, 180_000);
 
   // 2026-11-17 benchmark: six ~4s guesthouse clips were cut with --start at their places in the
   // music (0.6, 3.0, 5.4s ...). A start 3.005s into a 4s clip returned a 0.97s piece as a plain

@@ -52,10 +52,17 @@ import {
   type Tok,
 } from '../../../core-agent/src/sandbox/shell-words';
 
+import { inspectDirectStage, literalOperationList, type TrustedShellContext } from './direct-shell-operations';
 import {
   classifyExternalMutationCommand,
   classifyExternalMutationScript,
+  gitAliasCommand,
   gitCommandAction,
+  gitConfigHidden,
+  gitConfigWrite,
+  gitPushRemote,
+  isCurlQueryRead,
+  pythonHttpServerScope,
   startProcessCommandLine,
   type ExternalMutationFinding,
 } from './external-mutation-risk';
@@ -106,6 +113,7 @@ const REDIR_OUT_OPS = new Set(['>', '>>']);
 interface Stage {
   /** Word tokens of one simple command (quote-stripped), led by its program. */
   words: string[];
+  direct: boolean;
 }
 interface Segment {
   /** Simple commands in order: pipeline stages and the commands that control
@@ -134,7 +142,10 @@ function parse(input: string): Segment[] {
 
   const endStage = () => {
     if (curWords.length) pipelineLength++;
-    for (const words of stageCommands(curWords)) curStages.push({ words });
+    for (const words of stageCommands(curWords)) {
+      const direct = words.length === curWords.length && words.every((word, i) => word === curWords[i]);
+      curStages.push({ words, direct });
+    }
     curWords = [];
   };
   const endSegment = () => {
@@ -171,7 +182,7 @@ function parse(input: string): Segment[] {
 
 function basename(cmd: string): string {
   const noSlash = cmd.split('/').pop() || cmd;
-  return noSlash.toLowerCase();
+  return /(?:^|\\)git\.exe$/i.test(noSlash) ? 'git' : noSlash.toLowerCase();
 }
 
 const ENV_ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
@@ -378,6 +389,8 @@ function matchToolNetwork(cmd: string, args: readonly string[]): boolean {
 }
 
 function matchNetwork(cmd: string, args: string[], seg: Segment): boolean {
+  // A query is still network access, even if a value looks like a help flag.
+  if ((cmd === 'curl' || cmd === 'curl.exe') && isCurlQueryRead(args)) return true;
   if (RAW_SOCKET_CMDS.has(cmd)) return true;
   if (cmd === 'ssh') return args.length > 0; // ssh host [cmd] — remote exec
   if (cmd === 'sftp') return args.some((arg) => !arg.startsWith('-'));
@@ -854,7 +867,9 @@ function chmodWidensAccess(args: readonly string[]): boolean {
     const special = mode.length === 4 && mode[0] !== '0';
     return special || (digits[1] & 2) !== 0 || (digits[2] & 2) !== 0;
   }
-  return /(?:^|,)(?:[augo]*[ago][augo]*|)\+[^,]*w/i.test(mode)
+  // `u*[ago]` finds the first non-user class in one pass. The equivalent
+  // `[augo]*[ago]` backtracks quadratically on a long class list (1216-S1-9).
+  return /(?:^|,)(?:u*[ago][augo]*|)\+[^,]*w/i.test(mode)
     || /(?:^|,)[ago]*=[^,]*w/i.test(mode)
     || /(?:^|,)[augo]*\+[^,]*[st]/i.test(mode);
 }
@@ -947,8 +962,9 @@ function matchPrivilegeEscalation(cmd: string, args: string[], originalWords: re
 }
 
 export function chmodAddsSharedAccess(mode: string): boolean {
+  // Linear like the check in chmodWidensAccess (1216-S1-9).
   return /^[ugoa]*\+[rwxst]+(?:,[ugoa]*\+[rwxst]+)*$/.test(mode)
-    && mode.split(',').some(clause => /^[ugoa]*[ago][ugoa]*\+.*w|\+.*s/.test(clause));
+    && mode.split(',').some(clause => /^u*[ago][ugoa]*\+.*w|\+.*s/.test(clause));
 }
 
 /** The Trusted mode exception is narrower than priv_esc. Temporary network
@@ -1181,11 +1197,43 @@ function matchSystemPackageChange(cmd: string, args: string[]): boolean {
   return action !== null && mutating.has(action);
 }
 
+// The launcher joins argument arrays into a command line. Only commas
+// outside quotes separate arguments. Keep elevation, redirects, dynamic
+// expressions and other launcher options on the normal approval path.
+function localPreviewLaunch(command: string, args: string[], launched: string): boolean {
+  if (command.length > 8192 || !/^start-process /i.test(command.trimStart())) return false;
+  const literal = command.replace(/"[^"]*"|'[^']*'|,/g, token => token === ',' ? ' ' : token);
+  if (literal.includes(',') || !literalOperationList(literal, 'win32')) return false;
+  if (args.some(arg => /^-[a-z]+(?::|$)/i.test(arg)
+    && !/^-(?:filepath|argumentlist|args|windowstyle|nonewwindow|wait|passthru|m|b|d)$/i.test(arg))) return false;
+  // The native child uses double quotes to group a path containing spaces.
+  if (launched.includes("'") || !literalOperationList(launched, 'win32')) return false;
+  const [program, ...argv] = tokenizeCommandGroups(launched).map(token => token.value);
+  return pythonHttpServerScope(program, argv) === 'local';
+}
+
 // ── Entry point ──────────────────────────────────────────────────────────────
 
+// Git reads these variables like `-c` settings or a configuration file. A push
+// in a command that names one is not shown ordinary (1216-S1-2).
+const GIT_CONFIG_ENV = /(?:^|\W)GIT_CONFIG_(?:PARAMETERS|COUNT|KEY_\d+|VALUE_\d+|GLOBAL|SYSTEM)(?!\w)/i;
+
+/** The host's persisted alias value for a top-level Git invocation (its
+ * effective arguments) and an alias name: undefined when there is none, null
+ * when the repositories it may run in disagree. */
+export type GitAliasLookup = (args: readonly string[], name: string) => string | null | undefined;
+
+/** Git configuration written earlier in this shell, nested shells included
+ * (1216-S1-26): a push, mirror, alias or include write, and literal aliases. */
+interface GitShellState { configWritten: boolean; aliases: Map<string, string | null>; persisted?: GitAliasLookup }
+
 /** Classify a bash command. Returns the set of risk categories it trips
- *  (deduped); `risky` is true when any category fires. */
-function classifyBashCommandInternal(command: string, depth: number): RiskResult {
+ *  (deduped); `risky` is true when any category fires. `aliasSite` is the
+ *  top-level Git invocation whose alias expansion this command is. */
+function classifyBashCommandInternal(
+  command: string, depth: number, trusted?: TrustedShellContext, outerGitConfig = false,
+  git: GitShellState = { configWritten: false, aliases: new Map() }, aliasSite?: readonly string[],
+): RiskResult {
   const reasons = new Set<RiskCategory>();
   const externalMutations: ExternalMutationFinding[] = [];
   const irreversible = new Set<IrreversibleAction>();
@@ -1199,6 +1247,11 @@ function classifyBashCommandInternal(command: string, depth: number): RiskResult
   if (despaced.includes(':(){') || despaced.includes(':|:&')) reasons.add('destructive');
 
   const segments = parse(cmd);
+  const gitConfigInShell = outerGitConfig
+    || segments.some(s => s.stages.some(stage => stage.words.some(word => GIT_CONFIG_ENV.test(word))));
+  // Never pass the outer operation's context into scripts, wrappers or substitutions.
+  let review = trusted && literalOperationList(cmd, trusted.platform)
+    && segments.every(s => s.pipelineLength === 1 && s.stages.length === 1 && s.stages[0].direct);
   // A separate location lookup does not make a literal URL dynamic. Preserve
   // the launch confirmation for other substitutions: they can contain effects
   // that the quote-stripping tokenizer does not classify as separate commands.
@@ -1215,7 +1268,8 @@ function classifyBashCommandInternal(command: string, depth: number): RiskResult
 
     for (const stage of seg.stages) {
       const eff = effectiveCommand(stage.words);
-      if (!eff) continue;
+      // An assignment alone still affects subsequent commands.
+      if (!eff) { review = false; continue; }
       let { cmd: c, args } = eff;
       const stageReasons = new Set<RiskCategory>();
       const addRisk = (reason: RiskCategory) => { reasons.add(reason); stageReasons.add(reason); };
@@ -1233,6 +1287,16 @@ function classifyBashCommandInternal(command: string, depth: number): RiskResult
       // Privilege wrappers are peeled above so the inner operation can add
       // its own security-boundary reason as well (for example `sudo chmod`).
       if (matchSecurityWeakening(c, args, stage.words)) addRisk('priv_esc');
+      // An alias of the subcommand runs its own command (1216-S1-25). The
+      // host reads persisted configuration for the top-level invocation.
+      const alias = c === 'git' ? gitAliasCommand(args, git.aliases, git.persisted && (name => git.persisted!(eff.args, name))) : undefined;
+      const repositorySite = depth === 0 ? eff.args : aliasSite;
+      if (alias && ('hidden' in alias || depth >= 4)) {
+        addRisk('external_mutation');
+        // The action stays a command literal like the other findings; the
+        // permission dialog shows it verbatim beside the localized kind.
+        externalMutations.push({ kind: 'remote_publish', action: `git ${'hidden' in alias ? alias.hidden : gitCommandAction(args).action}` });
+      }
 
       if (matchNetwork(c, args, seg)) addRisk('network_egress');
       if (matchDestructive(c, args, seg)) addRisk('destructive');
@@ -1241,18 +1305,36 @@ function classifyBashCommandInternal(command: string, depth: number): RiskResult
       if (matchSensitive(c, args, seg)) addRisk('sensitive_path');
       if (matchSystemPackageChange(c, args)) addRisk('system_package_change');
       const invocation = stage.words[0].toLowerCase();
-      const externalMutation = classifyExternalMutationCommand(c, args, {
-        allowPlainWebLaunch: (invocation === c || invocation === `/usr/bin/${c}`)
+      const direct = review && trusted ? inspectDirectStage(stage.words, trusted, segments.length === 1) : undefined;
+      if (direct && !direct.preservesContext) review = false;
+      const launched = c === 'start-process' ? startProcessCommandLine(args) : null;
+      const localPreview = launched && trusted?.platform === 'win32' && segments.length === 1
+        && stage.direct && seg.stages.length === 1 && localPreviewLaunch(cmd, args, launched);
+      // Name a service program as invoked, so `./systemctl` is not systemctl.
+      const program = c === 'systemctl' || c === 'pm2' ? stage.words[stage.words.length - args.length - 1] ?? c : c;
+      const fallback = direct?.changes || localPreview ? null : classifyExternalMutationCommand(program, args, {
+        allowPlainWebAccess: (invocation === c || invocation === `/usr/bin/${c}`)
           && stage.words.length === args.length + 1 && seg.pipelineLength === 1
           && !(c === 'start-process' ? opaquePowerShellSubstitution : opaquePosixSubstitution)
           && !stageReasons.has('priv_esc'),
       });
-      if (externalMutation) {
+      const changes = direct?.changes ?? (fallback ? [fallback] : []);
+      let destructivePush = false;
+      for (const change of changes) {
+        const gitPush = c === 'git' && change.kind === 'remote_publish';
+        if (gitPush && change.action !== 'push') {
+          destructivePush = true;
+          addRisk('destructive');
+        }
         addRisk('external_mutation');
-        externalMutations.push(c === 'git' && !stageReasons.has('priv_esc')
-          && externalMutation.kind === 'remote_publish' && externalMutation.action === 'push'
-          ? { ...externalMutation, localGitPush: true } : externalMutation);
+        const remote = gitPush && gitPushRemote(args);
+        externalMutations.push(gitPush && change.action === 'push' && !stageReasons.has('priv_esc')
+          && !gitConfigInShell && !gitConfigHidden(args) && !git.configWritten
+          ? { ...change, localGitPush: true, ...(repositorySite ? { pushSite: { args: repositorySite, ...(remote ? { remote } : {}) } } : {}) } : change);
       }
+      const write = c === 'git' ? gitConfigWrite(args) : undefined;
+      if (write) git.configWritten = true;
+      if (write?.alias) git.aliases.set(...write.alias);
       const inlineSource = inlineProgramSource(c, args);
       if (inlineSource) {
         const inlineMutations = classifyExternalMutationScript(inlineSource, {
@@ -1268,18 +1350,22 @@ function classifyBashCommandInternal(command: string, depth: number): RiskResult
         // quoted argument view preserves literal data as data.
         evidence.push({
           reason, operation: eff.cmd, detail: stage.words.map(word => JSON.stringify(word)).join(' '),
-          ...(reason === 'priv_esc' && trustedPrivilegeChange ? { requiredInTrusted: true } : {}),
+          ...((reason === 'priv_esc' && trustedPrivilegeChange) || (reason === 'destructive' && destructivePush)
+            ? { requiredInTrusted: true } : {}),
         });
       }
 
       // A program started with arguments runs that command line; its launch
       // finding alone says nothing about what the arguments do (1203-S1-14).
       const wrapped = c === 'start-process'
-        ? (command => command ? { command, opaque: false } : null)(startProcessCommandLine(args))
+        ? (launched ? { command: launched, opaque: false } : null)
         : unwrapCommandShell(c, args);
       if (wrapped?.opaque) reasons.add('destructive');
-      if (wrapped?.command && depth < 4) {
-        const nested = classifyBashCommandInternal(wrapped.command, depth + 1);
+      // A non-`!` alias runs Git in the same repository as this invocation.
+      for (const inner of [wrapped?.command, alias && 'command' in alias ? alias.command : undefined]) {
+        if (!inner || depth >= 4) continue;
+        const site = inner !== wrapped?.command && alias && 'shell' in alias && !alias.shell ? repositorySite : undefined;
+        const nested = classifyBashCommandInternal(inner, depth + 1, undefined, gitConfigInShell, git, site);
         for (const reason of nested.reasons) reasons.add(reason);
         for (const action of nested.irreversible) irreversible.add(action);
         externalMutations.push(...nested.externalMutations);
@@ -1297,6 +1383,6 @@ function classifyBashCommandInternal(command: string, depth: number): RiskResult
   };
 }
 
-export function classifyBashCommand(command: string): RiskResult {
-  return classifyBashCommandInternal(command, 0);
+export function classifyBashCommand(command: string, trusted?: TrustedShellContext, persistedGitAlias?: GitAliasLookup): RiskResult {
+  return classifyBashCommandInternal(command, 0, trusted, false, { configWritten: false, aliases: new Map(), persisted: persistedGitAlias });
 }

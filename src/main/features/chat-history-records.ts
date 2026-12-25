@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import { projectHistoryMediaText, stringifyHistoryMedia } from '../util/history-media';
 /** Canonical history metadata and exact records, without renderer spill writes. */
 import { conversationMessageReadFile } from '../util/project-layout';
 import { getIndexedJsonl, readIndexedJsonlRecords } from '../util/indexed-jsonl';
 import type { MessageRecord } from './chats';
+import { historicalTodoCards } from './chat_todo_cards';
 
 export type PredecessorHistoryRecord = {
   messageId: string;
@@ -33,13 +35,25 @@ function isPublicExecutionEvent(event: any): boolean {
 }
 
 function metadata(message: MessageRecord & { content?: unknown; role?: string; time?: string }) {
-  return { id: message.id, to: message.to, from: message.from || message.role, ts: message.ts || message.time,
+  // Digest only reflection-visible fields as the offset index is built. It
+  // detects same-size edits and reorderings without rereading old bodies.
+  const evidenceDigest = createHash('sha256').update(JSON.stringify([
+    message.id, message.ts, message.from, message.todo_cards,
+    message.deleted_at, message.text ?? message.content, message.references, message.attachments, message.produced,
+  ])).digest('hex');
+  return { evidenceDigest, id: message.id, to: message.to, from: message.from || message.role, ts: message.ts || message.time,
     turn_id: message.turn_id, source_message_id: message.source_message_id, task_id: message.task_id,
     deleted_at: message.deleted_at, dispatch: message.dispatch,
     // A truthy placeholder preserves visibility filtering without caching bodies.
     tool_call_ids: Array.isArray(message.process) ? message.process.flatMap((item: any) => isPublicExecutionEvent(item?.event) && item.event.data?.id ? [String(item.event.data.id)] : []) : [],
-    text: message.text || message.content || (message.process?.length ? '[Execution records]' : '') ? '[Stored record]' : '' } as MessageRecord;
+    text: message.text || message.content || message.process?.length || (message.from === 'user' && message.todo_cards?.length)
+      ? '[Stored record]' : '' } as MessageRecord & { evidenceDigest: string };
 }
+/** Common row visibility after the caller has authorized a conversation. */
+export function isVisibleHistoryRecord(message: MessageRecord): boolean {
+  return !message.deleted_at && !message.dispatch;
+}
+
 export async function historyMessageIndex(userId: string, cid: string) {
   const file = conversationMessageReadFile(userId, cid);
   return getIndexedJsonl(file, metadata);
@@ -119,10 +133,17 @@ export function* historyProcessTexts(message: { process?: unknown }, contentOnly
 
 /** Explicit process events are archived evidence, never inferred intent. Public
  * tool calls/results and progress only; private model reasoning is excluded. */
-export function* historyRecordTextParts(message: { text?: unknown; content?: unknown; process?: unknown; attachments?: unknown; references?: unknown; produced?: unknown }, includeProcess = false): Generator<string> {
+export function* historyRecordTextParts(message: {
+  text?: unknown; content?: unknown; process?: unknown; attachments?: unknown; references?: unknown; produced?: unknown;
+  from?: unknown; deleted_at?: unknown; todo_cards?: MessageRecord['todo_cards'];
+}, includeProcess = false): Generator<string> {
   yield projectHistoryMediaText(typeof message.text === 'string' ? message.text : typeof message.content === 'string' ? message.content : '');
   for (const field of ['attachments', 'references', 'produced'] as const) {
     if (Array.isArray(message[field]) && message[field].length) yield `${field}: ${stringifyHistoryMedia(message[field])}`;
+  }
+  if (message.todo_cards?.length) {
+    const cards = historicalTodoCards(message, 'record');
+    if (cards) yield projectHistoryMediaText(cards);
   }
   if (includeProcess) yield* historyProcessTexts(message);
 }

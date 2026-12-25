@@ -44,6 +44,103 @@ const run = async (tool: ReturnType<typeof createTool>, args: Record<string, unk
 };
 
 describe('auto_tasks shared tool', () => {
+  it('enables an expired one-time automation without replaying it and accepts a future time', async () => {
+    const tool = createTool({ userId: uid, projectId: pid });
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-05-22T08:00:00Z'));
+      const schedule = { type: 'one_time', at: '2026-05-22T09:00:00Z' };
+      const { taskId } = await run(tool, { action: 'create', ...draft, schedule });
+      vi.setSystemTime(new Date('2026-05-23T10:00:00Z'));
+      expect(await run(tool, { action: 'enable', task_id: taskId })).toMatchObject({
+        ok: true, kind: 'enabled', task: { enabled: true },
+      });
+      expect(tasks.armedDueAtForTest(taskId)).toBeNull();
+      const at = '2026-05-24T11:00:00Z';
+      expect(await run(tool, { action: 'update', task_id: taskId, schedule: { ...schedule, at } })).toMatchObject({ ok: true });
+      expect(tasks.armedDueAtForTest(taskId)).toBe(Date.parse(at));
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('publishes the scheduled instruction limit and its counting unit in every scope', async () => {
+    const { toToolDefinition } = await import('../../../src/core-agent/src/tools/base');
+    for (const projectId of [undefined, null, pid]) {
+      const { inputSchema } = toToolDefinition(createTool({ userId: uid, projectId }));
+      const field = (inputSchema.properties as any).content;
+      expect(field.maxLength).toBe(8000);
+      expect(field.description).toMatch(/8000 UTF-16 code units/i);
+      expect(field.description).toMatch(/required (?:on|for) create/i);
+      expect(field.description).toMatch(/optional (?:on|for) update/i);
+    }
+  });
+
+  it('publishes the exact toggle inputs and the write scope visible to each caller', async () => {
+    const { toToolDefinition } = await import('../../../src/core-agent/src/tools/base');
+    for (const projectId of [undefined, null, pid]) {
+      const { inputSchema } = toToolDefinition(createTool({ userId: uid, projectId }));
+      const fields = inputSchema.properties as any;
+      expect(fields.task_id.description).toMatch(/enable.*disable.*only action and task_id/i);
+      if (projectId === undefined) {
+        expect(fields.project_id.description).toMatch(/global.*created for this conversation.*this turn.*read-only/i);
+      } else {
+        expect(fields).not.toHaveProperty('project_id');
+        expect(fields.action.description).toMatch(/current project.*global.*outside a project/i);
+      }
+    }
+  });
+
+  it.each(['disable', 'enable'])('names extra fields without applying %s or exposing their values', async (action) => {
+    const onSaved = vi.fn();
+    const tool = createTool({ userId: uid, projectId: pid, onSaved });
+    const enabled = action === 'disable';
+    const { taskId } = await run(tool, { action: 'create', ...draft, enabled });
+    const args = { action, task_id: taskId };
+    onSaved.mockClear();
+    const rejected = await run(tool, { ...args, enabled: !enabled, content: 'Private instructions' });
+    expect(rejected).toMatchObject({ ok: false, isError: true });
+    expect(rejected.error).toContain('content, enabled');
+    expect(rejected.error).toContain(`Allowed for ${action}: action, task_id`);
+    expect(rejected.error).not.toContain('Private instructions');
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(await tasks.getTask(uid, taskId)).toMatchObject({ enabled, content: draft.content });
+    expect(await run(tool, args)).toMatchObject({ ok: true, task: { enabled: !enabled } });
+    expect(onSaved).toHaveBeenCalledOnce();
+  });
+
+  it('only advertises allowed fields in the active scope on an invalid list request', async () => {
+    for (const projectId of [undefined, null, pid]) {
+      const result = await run(createTool({ userId: uid, projectId }), { action: 'list', title: 'Private title' });
+      expect(result.isError).toBe(true);
+      expect(result.error).toContain('title');
+      expect(result.error.includes('project_id')).toBe(projectId === undefined);
+    }
+  });
+
+  it('preserves the last character at the UTF-16 limit and rejects longer creates and edits', async () => {
+    const tool = createTool({ userId: uid, projectId: pid });
+    const content = '文'.repeat(7998) + '📌';
+    const tooLong = content + 'x';
+    expect((await run(tool, { ...draft, action: 'create', content: tooLong })).isError).toBe(true);
+    expect((await run(tool, { action: 'list' })).total).toBe(0);
+    const created = await run(tool, { ...draft, action: 'create', content });
+    expect(created.ok).toBe(true);
+    const edit = { action: 'update', task_id: created.taskId, schedule: { ...draft.schedule, hour: 10 } };
+    expect((await run(tool, { ...edit, content: tooLong })).isError).toBe(true);
+    expect(await tasks.getTask(uid, created.taskId)).toMatchObject({ content, schedule: draft.schedule });
+    expect((await run(tool, edit)).ok).toBe(true);
+    expect(await tasks.getTask(uid, created.taskId)).toMatchObject({ content, schedule: edit.schedule });
+  });
+
+  it('distinguishes elapsed hours from a fixed daily time in every scope', async () => {
+    const { toToolDefinition } = await import('../../../src/core-agent/src/tools/base');
+    for (const projectId of [undefined, null, pid]) {
+      const { inputSchema } = toToolDefinition(createTool({ userId: uid, projectId }));
+      const schedule = (inputSchema.properties as any).schedule;
+      expect(schedule.properties.interval_hours.description).toMatch(/first run.*between runs/i);
+      expect(schedule.description).toMatch(/daily runs once.*specified time/i);
+    }
+  });
+
   it('refuses titles that would be shortened before creating or updating the automation', async () => {
     const tool = createTool({ userId: uid, projectId: null });
     expect((tool.inputSchema.properties as any).title.description).toMatch(/60 display units/);
@@ -356,7 +453,10 @@ describe('auto_tasks shared tool', () => {
     expect(created).toMatchObject({ ok: true, kind: 'created', task: { project_id: pid, enabled: false } });
     const id = created.taskId;
     expect(await tasks.getTask(uid, id)).not.toHaveProperty('last_run_at');
-    expect(await run(tool, { action: 'update', task_id: id, title: 'Morning report' })).toMatchObject({ ok: true });
+    const edited = await run(tool, { action: 'update', task_id: id, title: 'Morning report' });
+    expect(edited).toMatchObject({ ok: true });
+    expect(edited.task).not.toHaveProperty('catch_up_since');
+    expect((await run(tool, { action: 'get', task_id: id })).task).not.toHaveProperty('catch_up_since');
     expect(await tasks.getTask(uid, id)).toMatchObject({ title: 'Morning report', content: draft.content, schedule: draft.schedule });
     expect(await run(tool, { action: 'enable', task_id: id })).toMatchObject({ ok: true, task: { enabled: true } });
     expect(await run(tool, { action: 'disable', task_id: id })).toMatchObject({ ok: true, task: { enabled: false } });

@@ -15,6 +15,39 @@ import {
 } from '../../../src/main/util/chat-media-url';
 
 describe('util/chat-media-url', () => {
+  it('only rebinds missing local recording links with one exact attached capture ID', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'capture-link-'));
+    const name = 'capture-20d742f9-c361-4289-90b2-41fdaf7e667b.mp4';
+    const actual = path.join(dir, '中文 (new)', name);
+    const other = path.join(dir, 'other', name);
+    const wrong = path.join(dir, name);
+    try {
+      for (const file of [actual, other]) {
+        fs.mkdirSync(path.dirname(file));
+        fs.writeFileSync(file, 'bytes');
+      }
+      const fix = (s: string, files = [actual]) => versionChatMediaLocalUrlsInText(s, dir, undefined, dir, files);
+      const stale = '[video](' + chatMediaLocalUrl(wrong) + '?v=old)';
+      const expected = '[video](' + versionedChatMediaLocalUrl(actual) + ')';
+      expect(fix(stale)).toBe(expected);
+      expect(fix('[video](' + wrong + ')')).toBe(expected);
+      expect(fix(stale, [])).toBe(stale);
+      expect(fix(stale, [other, actual])).toBe(stale);
+      const unmatched = stale.replace('41fdaf7e667b', '41fdaf7e667c');
+      expect(fix(unmatched)).toBe(unmatched);
+      for (const s of ['`' + stale + '`', '[docs](https://example.org/' + name + ')', '[file](chat-media://cid/a/' + name + ')']) {
+        expect(fix(s)).toBe(s);
+      }
+      fs.writeFileSync(wrong, 'other-video');
+      expect(fix(stale)).toBe('[video](' + versionedChatMediaLocalUrl(wrong) + ')');
+      fs.unlinkSync(wrong);
+      fs.unlinkSync(actual);
+      expect(fix(stale)).toBe(stale);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it.each([
     ['bold video', '**', '.mp4', '?v=old', '后续说明', 'video'],
     ['unversioned bold video', '**', '.mp4', '', '', 'video'],
@@ -267,6 +300,31 @@ describe('util/chat-media-url', () => {
     const missing = chatMediaLocalUrl(path.join(os.tmpdir(), 'orkas-missing-poster.png'));
     const text = `${missing} chat-media://cid/c1/poster.png https://example.test/poster.png`;
     expect(versionChatMediaLocalUrlsInText(text)).toBe(text);
+  });
+
+  it('resolves only a unique bare name from published video versions in this reply', () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'orkas-video-link-'));
+    const name = 'coffee day-v2.mp4';
+    const link = '[video](coffee%20day-v2.mp4)';
+    const videos = ['a/versions', 'b/versions', 'c/render'].map(dir => path.join(ws, dir, name));
+    try {
+      for (const file of videos) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, 'movie');
+      }
+      const show = (text: string, files: string[]) => versionChatMediaLocalUrlsInText(text, ws, undefined, ws, files);
+      expect(show(link, [videos[0]])).toContain(chatMediaLocalUrl(videos[0]) + '?v=');
+      expect(show(link, videos)).toBe(link);
+      expect(show(link, [videos[2]])).toBe(link);
+      for (const text of ['[v](../coffee%20day-v2.mp4)', '[v](https://example.com/coffee%20day-v2.mp4)', '\x60' + link + '\x60']) {
+        expect(show(text, [videos[0]])).toBe(text);
+      }
+      const own = path.join(ws, name);
+      fs.writeFileSync(own, 'own');
+      expect(show(link, [videos[0]])).toContain(chatMediaLocalUrl(own) + '?v=');
+    } finally {
+      fs.rmSync(ws, { force: true, recursive: true });
+    }
   });
 
   it('resolves media an agent offered by a path relative to its own workspace', () => {

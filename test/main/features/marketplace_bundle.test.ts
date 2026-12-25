@@ -82,6 +82,9 @@ describe('marketplace bundle inspection', () => {
 
     expect(() => parseMarketplaceBundle(zip.toBuffer()))
       .toThrow(`zip entry count ${MAX_MARKETPLACE_BUNDLE_ENTRIES + 1} exceeds limit ${MAX_MARKETPLACE_BUNDLE_ENTRIES}`);
+    expect(() => inspectMarketplaceBundle(zip)).toThrow(expect.objectContaining({
+      facts: { code: 'archive_too_many_entries', actual: 501, limit: 500 },
+    }));
   });
 
   it('rejects an archive whose declared uncompressed total exceeds the limit', () => {
@@ -94,6 +97,9 @@ describe('marketplace bundle inspection', () => {
 
     expect(() => parseMarketplaceBundle(crafted))
       .toThrow(`zip uncompressed total exceeds ${MAX_MARKETPLACE_BUNDLE_UNCOMPRESSED_BYTES} bytes`);
+    expect(() => inspectMarketplaceBundle(new AdmZip(crafted))).toThrow(expect.objectContaining({
+      facts: { code: 'archive_uncompressed_too_large', observed_bytes: 67108865, limit_bytes: 67108864 },
+    }));
   });
 
   it('parses and inspects one archive before callers discover or extract entries', () => {

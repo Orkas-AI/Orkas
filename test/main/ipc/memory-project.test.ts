@@ -119,6 +119,37 @@ describe('ipc/memory project scope', () => {
     });
   });
 
+  it('lists who wrote each private project entry, including one only the old local journal names', async () => {
+    const pid = await setupProject('Authors');
+    const scope = { target: 'project', projectId: pid };
+    const { addMemoryEntry } = await import('../../../src/main/features/memory-writes');
+    expect(await call('memory.add', { ...scope, content: 'Typed by the user.' })).toMatchObject({
+      ok: true, items: [expect.objectContaining({ text: 'Typed by the user.', author: 'user' })],
+    });
+    await addMemoryEntry(UID, { project: pid }, 'Saved by Commander.', { modelWriter: 'commander' });
+    await addMemoryEntry(UID, { project: pid }, 'Saved by reflection.', { modelWriter: 'reflection' });
+    await addMemoryEntry(UID, { project: pid }, 'Saved by an Agent.', { modelWriter: 'cli' });
+    // An entry saved before entry files kept their author: the old journal still names it.
+    const store = await import('../../../src/main/features/memory-store');
+    const paths = await import('../../../src/main/paths');
+    const at = Date.now() - 60_000;
+    const legacy = 'Saved before the upgrade.';
+    fs.writeFileSync(path.join(paths.projectMemoryEntriesDir(UID, pid), `${store.entryId(legacy)}.md`),
+      `---\nupdatedAt: ${new Date(at).toISOString()}\n---\n${legacy}\n`);
+    fs.mkdirSync(paths.userMemoryHistoryDir(UID), { recursive: true });
+    fs.writeFileSync(path.join(paths.userMemoryHistoryDir(UID), `project-${pid}.jsonl`),
+      JSON.stringify({ id: store.entryId(legacy), at, author: 'reflection' }) + '\n');
+    store._resetMemoryStoreCachesForTests();
+    const listed = await call('memory.list', scope) as any;
+    const authors = Object.fromEntries(listed.items.map((item: any) => [item.text, item.author]));
+    expect(authors).toEqual({
+      'Typed by the user.': 'user', 'Saved by Commander.': 'commander', 'Saved by reflection.': 'reflection',
+      'Saved by an Agent.': 'agent', [legacy]: 'reflection',
+    });
+    // A private project has one writer account; no member name is attached.
+    expect(listed.items.every((item: any) => !('authorName' in item) && !('authorOther' in item) && !('authorUid' in item))).toBe(true);
+  });
+
   it('keeps project memories isolated from other projects and users', async () => {
     const first = await setupProject('First');
     const second = await setupProject('Second');

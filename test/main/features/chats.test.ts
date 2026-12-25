@@ -321,12 +321,14 @@ describe('chats › message history tombstones', () => {
       tmpDir, TEST_UID, 'cloud', 'chats', `${conv.conversation_id}.jsonl`);
     const deckPath = path.join(tmpDir, 'workspace', 'analysis.pptx');
     const recoveredDeckPath = path.join(tmpDir, 'workspace', 'recovered.pptx');
+    const copyPath = path.join(tmpDir, 'workspace', 'recovered (1).pptx');
     const supportingPath = path.join(tmpDir, 'workspace', 'supporting.md');
     const outsidePath = path.join(tmpDir, 'outside', 'private.pdf');
     fs.mkdirSync(path.dirname(deckPath), { recursive: true });
     fs.mkdirSync(path.dirname(outsidePath), { recursive: true });
     fs.writeFileSync(deckPath, 'deck');
     fs.writeFileSync(recoveredDeckPath, 'recovered deck');
+    fs.writeFileSync(copyPath, 'recovered copy');
     fs.writeFileSync(supportingPath, 'supporting notes');
     fs.writeFileSync(outsidePath, 'private');
     const groupState = await import('../../../src/main/features/group_chat/state');
@@ -340,6 +342,7 @@ describe('chats › message history tombstones', () => {
     const recoveredDirective = `:codex-file-citation{path="${recoveredDeckPath}" purpose="output"}`;
     const outsideDirective = `:codex-file-citation{path="${outsidePath}" purpose="output"}`;
     const recoveredLink = `[recovered.pptx](${recoveredDeckPath})`;
+    const copyLink = `[recovered (1).pptx](<${copyPath}>)`;
     const rows = [
       {
         id: 'm1', ts: '2026-07-10T10:00:00Z', from: 'codex-agent', to: ['user'],
@@ -364,6 +367,11 @@ describe('chats › message history tombstones', () => {
         id: 'm5', ts: '2026-07-10T10:04:00Z', from: 'codex-agent', to: ['user'],
         text: `${recoveredLink}${recoveredDirective}`,
       },
+      {
+        id: 'm6', ts: '2026-07-10T10:05:00Z', from: 'codex-agent', to: ['user'],
+        text: `${copyLink}:codex-file-citation{path="${copyPath}" purpose="output"}`,
+        produced: [supportingPath],
+      },
     ];
     fs.writeFileSync(historyFile, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
 
@@ -378,6 +386,8 @@ describe('chats › message history tombstones', () => {
     expect(page.history[3].produced).toEqual([recoveredDeckPath]);
     expect(page.history[4].text).toBe(recoveredLink);
     expect(page.history[4].produced).toEqual([recoveredDeckPath]);
+    expect(page.history[5].text).toBe(copyLink);
+    expect(page.history[5].produced).toEqual([copyPath]);
 
     const indexed = await chats.getMessagesPageAtIndex(
       TEST_UID,
@@ -393,6 +403,7 @@ describe('chats › message history tombstones', () => {
     expect(persisted[0].text).toContain(backedDirective);
     expect(persisted[3].text).toContain(recoveredDirective);
     expect(persisted[3].produced).toBeUndefined();
+    expect(persisted[5]).toEqual(rows[5]);
   });
 
   it('shares a single history scan across a burst of callers and reads new output after a rewrite', async () => {
@@ -773,6 +784,21 @@ describe('chats › conversation turn navigation index', () => {
 });
 
 describe('chats › automation execution history', () => {
+  it('counts every automation sharing a run conversation without double-counting its creator', async () => {
+    const chats = await loadChats();
+    const shared = await chats.createConversation(TEST_UID, { title: 'Shared run', originAutoTaskId: 'at_first' });
+    const ids = ['at_first', 'at_second', 'at_third'];
+    const bindings = Object.fromEntries(ids.map(id => [id, shared.conversation_id]));
+    expect(await chats.countAutoTaskConversations(TEST_UID, ids, bindings))
+      .toEqual({ at_first: 1, at_second: 1, at_third: 1 });
+    for (const id of ids) {
+      expect((await chats.listAutoTaskConversationPage(TEST_UID, id, 0, shared.conversation_id)).total).toBe(1);
+    }
+    await chats.deleteConversation(TEST_UID, shared.conversation_id);
+    expect(await chats.countAutoTaskConversations(TEST_UID, ids, bindings))
+      .toEqual({ at_first: 0, at_second: 0, at_third: 0 });
+  });
+
   it('paginates runs across global and project roots and reports exact totals', async () => {
     const chats = await loadChats();
     const projects = await import('../../../src/main/features/projects');
@@ -1470,6 +1496,42 @@ describe('chats › index repair', () => {
 
     const second = await chats.listConversations(TEST_UID);
     expect(second.map((c) => c.conversation_id)).toContain(conv.conversation_id);
+  });
+
+  it.each(['members', 'history'])('retries incomplete participant backfill after a %s read failure', async failure => {
+    const chats = await loadChats();
+    const dir = path.join(tmpDir, TEST_UID, 'cloud', 'chats');
+    const cid = 'abc123def456';
+    const index = path.join(dir, '_index.json');
+    const members = path.join(dir, cid, 'members.json');
+    const history = path.join(dir, cid + '.jsonl');
+    const at = '2026-05-28T01:02:03.000Z';
+    const rows = [cid, 'def456abc123'].map(conversation_id => ({
+      conversation_id, title: 'legacy', kind: 'normal', agent_id: '', skill_id: '',
+      session_id: 'gconv-' + conversation_id, created_at: at, updated_at: at,
+    }));
+    fs.mkdirSync(path.dirname(members), { recursive: true });
+    fs.writeFileSync(index, JSON.stringify(rows));
+    const roster = JSON.stringify({ version: 1, actors: [{ kind: 'agent', id: 'agent-one', joined_at: at }] });
+    const line = JSON.stringify({ id: 'm1', from: 'commander', to: ['user'], text: 'hello', ts: at }) + '\n';
+    fs.writeFileSync(members, failure === 'members' ? '{' : roster);
+    if (failure === 'history') fs.mkdirSync(history);
+    else fs.writeFileSync(history, line);
+    const first = await chats.listConversations(TEST_UID);
+    expect(first).toHaveLength(2);
+    const persisted = () => JSON.parse(fs.readFileSync(index, 'utf8')) as Array<Record<string, unknown>>;
+    const partial = persisted();
+    expect(partial.find(r => r.conversation_id !== cid)?.participant_summary_updated_at).toBe(at);
+    if (failure === 'history') fs.rmdirSync(history);
+    fs.writeFileSync(history, line);
+    fs.writeFileSync(members, roster);
+    chats.invalidateConversationCaches(TEST_UID);
+    const restored = (await chats.listConversations(TEST_UID)).find(r => r.conversation_id === cid);
+    expect(restored).toMatchObject({ agent_ids: ['agent-one'], commander_in_chat: true });
+    expect(partial.find(r => r.conversation_id === cid)?.participant_summary_updated_at).toBeUndefined();
+    expect(persisted().find(r => r.conversation_id === cid)).toMatchObject({
+      agent_ids: ['agent-one'], commander_in_chat: true, participant_summary_updated_at: at,
+    });
   });
 
   it('backfills participant summaries for legacy records', async () => {
@@ -2708,6 +2770,40 @@ describe('chats › sweepStaleProcessing', () => {
       .toEqual({ version: 1, items: [] });
   });
 
+  it.each(['interrupted', 'idle-state'])(
+    'persists interrupted local task rows before clearing the running journal: %s', async scenario => {
+      const chats = await loadChats();
+      const paths = await import('../../../src/main/paths');
+      const { getDeviceId } = await import('../../../src/main/features/machine_device_id');
+      const cid = (await chats.createConversation(TEST_UID)).conversation_id;
+      const groupDir = path.join(tmpDir, TEST_UID, 'cloud', 'chats', cid);
+      fs.mkdirSync(groupDir, { recursive: true });
+      fs.writeFileSync(path.join(groupDir, 'state.json'), JSON.stringify(scenario === 'interrupted'
+        ? { version: 1, status: 'running', last_active_at: staleActiveAt(), in_flight: ['commander'] }
+        : { version: 1, status: 'idle', last_active_at: staleActiveAt(), in_flight: [] }));
+      const row = (taskId: string, status: string, device: string) => ({
+        task_id: taskId, cid, assignee: 'commander', instruction: taskId, status, created_by: 'user',
+        created_at: staleActiveAt(), ...(status === 'running' ? { started_at: staleActiveAt() } : {}),
+        updated_at: staleActiveAt(), _sync_rev: 2, _sync_device_id: device,
+      });
+      const tasksFile = path.join(groupDir, 'tasks.json');
+      fs.writeFileSync(tasksFile, JSON.stringify([
+        row('own-running', 'running', getDeviceId()), row('own-queued', 'queued', getDeviceId()),
+      ]));
+      const journal = paths.userRunningConversationsFile(TEST_UID);
+      fs.mkdirSync(path.dirname(journal), { recursive: true });
+      fs.writeFileSync(journal, JSON.stringify({ version: 1, items: [{ conversation_id: cid }] }));
+
+      await chats.sweepStaleProcessing(TEST_UID);
+
+      const onDisk = new Map<string, any>(JSON.parse(fs.readFileSync(tasksFile, 'utf8')).map((t: any) => [t.task_id, t]));
+      for (const id of ['own-running', 'own-queued']) {
+        expect(onDisk.get(id)).toMatchObject({ status: 'cancelled', _sync_rev: 3, _sync_device_id: getDeviceId() });
+      }
+      expect(JSON.parse(fs.readFileSync(journal, 'utf8'))).toEqual({ version: 1, items: [] });
+    });
+
+
   it('does not claim unowned running state when establishing a missing journal', async () => {
     const chats = await loadChats();
     const active = await chats.createConversation(TEST_UID);
@@ -3112,3 +3208,37 @@ it('retains bounded edit source identity on reload without accepting arbitrary i
       expect(chats.normalizeConversationAssistance(raw)).toBeUndefined();
     }
   });
+
+describe('tasks saved by a newer version', () => {
+  it('keeps fields written by a newer version when this one edits the task', async () => {
+    const chats = await loadChats();
+    const { conversation_id: cid } = await chats.createConversation(TEST_UID, { title: 'Trip' } as any);
+    const dir = path.join(tmpDir, TEST_UID, 'cloud', 'chats');
+    const indexFile = path.join(dir, '_index.json');
+    const metaFile = path.join(dir, cid, 'meta.json');
+    const seed = (file: string, change: (row: any) => void) => {
+      const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+      change(Array.isArray(value) ? value[0] : value);
+      fs.writeFileSync(file, JSON.stringify(value));
+    };
+    for (const file of [indexFile, metaFile]) seed(file, row => {
+      row.future_field = { nested: ['kept'] };
+      // Damaged known values and live-only status are still cleaned.
+      row.pinned_at = 42;
+      row.web_preview_ticket = 'opaque';
+      row.shared_draft_owner = 'remote-project';
+      row.cloud_resume_cursor = 'remote-cursor';
+      row.processing = true;
+      row.last_active_at = 'stale';
+    });
+    vi.resetModules();
+    const reopened = await loadChats();
+    const renamed = await reopened.renameConversation(TEST_UID, cid, 'Renamed');
+    expect(renamed).toMatchObject({ title: 'Renamed' });
+    expect(JSON.parse(JSON.stringify(renamed))).not.toHaveProperty('future_field');
+    for (const row of [JSON.parse(fs.readFileSync(indexFile, 'utf8'))[0], JSON.parse(fs.readFileSync(metaFile, 'utf8'))]) {
+      expect(row).toMatchObject({ title: 'Renamed', future_field: { nested: ['kept'] } });
+      for (const key of ['pinned_at', 'processing', 'last_active_at', 'web_preview_ticket', 'shared_draft_owner', 'cloud_resume_cursor']) expect(row).not.toHaveProperty(key);
+    }
+  });
+});

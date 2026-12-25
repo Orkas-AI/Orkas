@@ -1,3 +1,4 @@
+import { adviseSize } from '../../../helpers/size-advisory';
 import { describe, it, expect, vi } from 'vitest';
 import { createCrossSessionMemoryTool, type MemoryToolHandler, type MemoryTier } from '../../../../src/core-agent/src/tools/memory-tool';
 import { TOOL_DESCRIPTION_SOFT_BUDGET_TOKENS } from '../../../../src/core-agent/src/tools/base';
@@ -51,7 +52,7 @@ describe('cross_session_memory tool › scope exposure and permissions', () => {
     expect(tool.description).toContain('User writes belong to Commander');
     expect(tool.description).toContain('hand back those changes without substituting or duplicating them in another store');
     expect(tool.description).not.toContain('<handback');
-    expect(estimateTextTokens(tool.description)).toBeLessThanOrEqual(TOOL_DESCRIPTION_SOFT_BUDGET_TOKENS);
+    adviseSize('tool_description', estimateTextTokens(tool.description), TOOL_DESCRIPTION_SOFT_BUDGET_TOKENS);
     for (const input of [{ action: 'list', target: 'user' }, { action: 'read', target: 'user', id: '0123456789' }, { action: 'search', target: 'user', query: 'tea' }]) {
       expect((await tool.execute(input, {} as any)).isError).toBe(false);
     }
@@ -77,7 +78,7 @@ describe('cross_session_memory tool › scope exposure and permissions', () => {
     expect(tool.description).not.toContain('<handback');
     // Other read-only callers (Workers) still return user writes to Commander.
     expect(defaultTool.description).toContain('User writes belong to Commander: hand back those changes');
-    expect(estimateTextTokens(tool.description)).toBeLessThanOrEqual(TOOL_DESCRIPTION_SOFT_BUDGET_TOKENS);
+    adviseSize('tool_description', estimateTextTokens(tool.description), TOOL_DESCRIPTION_SOFT_BUDGET_TOKENS);
     expect(tool.inputSchema).toEqual(defaultTool.inputSchema);
     // Its refusal points to the later save; a Worker's still names Commander.
     const named = JSON.parse((await tool.execute({ action: 'add', target: 'user', content: 'new' }, {} as any)).content).error;

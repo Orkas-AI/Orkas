@@ -52,8 +52,8 @@ import { isUtf8 } from 'node:buffer';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { outputPublicationReceipt, type OutputPublicationCallback } from '../../util/output-publication';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { outputPublicationReceipt, type OutputPublicationCallback, type OutputRejectionReason } from '../../util/output-publication';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 
 // Electron boots main/ through tsx/cjs. Keep #core-agent type-only here:
 // importing runtime values from its barrel eagerly require()s ESM-only pi-ai
@@ -104,14 +104,18 @@ import {
 } from '../../features/permissions';
 import { classifyConfiguredBashCommand, localAccessHasCustomPathPatterns, locationOnlyRead, sensitivePathReasons, type LocalAccessRiskCategory } from '../../features/local_access_policy';
 import { classifyBashCommand, hasDestructiveBashRedirection, type BashRiskEvidence, type IrreversibleAction } from './bash-risk';
-import { literalPermissionExpansionTarget, literalRecursiveRemovalTarget, ordinaryBashReasons } from './ordinary-shell-operations';
+import { literalPermissionExpansionTarget, literalRecursiveRemovalTarget, noImplicitCurlConfig, ordinaryBashReasons } from './ordinary-shell-operations';
 import { producedFileVersion, readProducedFileVersion, TaskFileOwnership } from './task-file-ownership';
 import { canRecommendGenericFileRead } from './file-tools';
 import {
   classifyExternalMutationScript,
+  gitRefspecDestructive,
+  gitRepositoryOptions,
+  isGitMainCommand,
   referencedExecutableScripts,
   type ExternalMutationFinding,
 } from './external-mutation-risk';
+import { withApprovalProgress } from './approval-timing';
 import { requestBashDecision, type BashPathAnalysisGap, type BashPermissionFact } from './bash-permissions';
 import { librarySaveFieldError } from '../../util/library-save-input';
 import { markdownToPdf, htmlToPdf } from '../../util/md-to-pdf';
@@ -121,6 +125,7 @@ import { kindOf } from '../../features/file_indexer';
 import { getWorkspacePath, workspaceAccessError } from '../../features/user_workspace';
 import * as projectFiles from '../../features/project_files';
 import {
+  appConversationRoot,
   agentPrivateSkillsDir,
   globalSkillRoots,
   userAgentsDir,
@@ -143,7 +148,11 @@ import {
   renderResponsiveHtmlPreview,
   type HtmlPreviewViewport,
 } from '../../features/html_preview';
-import { HTML_PREVIEW_STEP_ATTRIBUTES, HTML_PREVIEW_STEP_LIMIT, HTML_PREVIEW_STEP_SELECTOR_LIMIT, HTML_PREVIEW_STEP_VALUE_LIMIT, parseHtmlPreviewSteps } from '../../features/html_preview_steps';
+import { PreviewManifestError } from '../../features/web_apps/preview';
+import {
+  HTML_PREVIEW_STEP_ACTIONS, HTML_PREVIEW_STEP_ATTRIBUTES, HTML_PREVIEW_STEP_LIMIT,
+  HTML_PREVIEW_STEP_SELECTOR_LIMIT, HTML_PREVIEW_STEP_VALUE_LIMIT, parseHtmlPreviewSteps, type HtmlPreviewStep,
+} from '../../features/html_preview_steps';
 import { HTML_PREVIEW_DOWNLOAD_VALUE_LIMIT, parseHtmlPreviewDownloadCheck } from '../../features/html_preview_download_check';
 import { prepareLosslessModelImage } from '../../features/image_assets';
 import {
@@ -177,6 +186,7 @@ import {
   interactiveCliStartConflict,
   readInteractiveCliPanelState,
   readInteractiveCliSession,
+  recordInteractiveCliStartRejection,
   sendInteractiveCliInput,
   startInteractiveCliSession,
 } from './interactive-cli-sessions';
@@ -311,21 +321,6 @@ function isMineFor(opts: LocalToolsOpts): (p: string) => boolean {
 
 function errText(code: string, msg: string): string {
   return `${code}: ${msg}`;
-}
-
-function permissionWaitProgress(ctx: ToolContext | undefined, operation: string): (elapsedMs: number) => void {
-  return (elapsedMs: number) => {
-    ctx?.emitProgress?.({
-      phase: 'permission',
-      message: `Waiting for user approval for ${operation}`,
-      data: {
-        heartbeat: true,
-        userAction: true,
-        elapsedMs,
-        timeoutMs: elapsedMs + 60_000,
-      },
-    });
-  };
 }
 
 function bashMsg(key: string, vars?: Record<string, string | number>): string {
@@ -1543,16 +1538,34 @@ async function executeCoreBashWithOutputTracking(
   input: Record<string, unknown>,
   ctx: ToolContext,
   workingDir: string,
+  checkedPaths: readonly BashPermissionFact[],
 ): Promise<ToolResult> {
   const workspaceError = workspaceAccessError(opts.userId, opts.projectId, opts.cid, workingDir);
   if (workspaceError) return { content: workspaceError, isError: true };
+  const command = String(input.command ?? '');
+  const checked = command.includes('ORKAS_OUTPUT_DIR') && checkedPaths.length && isInWritableWorkspaceScope(opts, workingDir)
+    ? new Set(checkedPaths.filter(fact => !fact.unresolved && fact.target && path.isAbsolute(fact.target)
+      && (fact.kind === 'read' || fact.kind === 'write')).map(fact => `${fact.kind}:${fact.target}`))
+    : undefined;
+  let resolvedWorkspace: string | undefined;
+  const checkedShellFileOperand = checked?.size ? (file: string, access: 'read' | 'write') => {
+    const absolute = path.resolve(workingDir, file);
+    if (!checked.has(`${access}:${absolute}`)) return false;
+    const root = resolvedWorkspace ??= resolveSandboxRoot(workingDir);
+    if (!isPathAllowed(absolute, [root], { rootsResolved: true })) return false;
+    // A changed link or special file cannot inherit the checked ordinary path.
+    if (resolveSandboxRoot(absolute) !== path.join(root, path.relative(workingDir, absolute))) return false;
+    try {
+      const stat = fs.lstatSync(absolute, { throwIfNoEntry: false });
+      return !stat || stat.isFile();
+    } catch { return false; }
+  } : undefined;
   // Per-call state is captured before yield; later calls cannot replace a
   // running command's environment, manifest or terminal observer.
   const managed = managedCommandsEnabled(ctx) && input.run_in_background !== true;
-  ctx = { ...ctx, state: { ...ctx.state, commandSessionEnabled: managed,
-    processSessionOwner: `${opts.userId ?? ''}:${opts.cid ?? ''}` } };
+  ctx = { ...ctx, state: { ...ctx.state, checkedShellFileOperand, commandSessionEnabled: managed,
+    ...processSessionBinding(opts) } };
   const outputDir = workingDir;
-  const command = String(input.command ?? '');
   const skillRuntime = resolveRunSkillRuntimeBinding(opts, command);
   if (skillRuntime.error) return { content: skillRuntime.error, isError: true, observations: { fileFailure: skillRuntime.diagnostic } };
   const removeEmptyWorkingDirOnCompletion = !fs.existsSync(workingDir);
@@ -1589,7 +1602,9 @@ async function executeCoreBashWithOutputTracking(
     }
   };
   try {
-    const direct = parseOrkasCliInvocation(input, ctx, opts.hostPlatform ?? process.platform);
+    // The host handles the entire authorized command when it supplies an executor.
+    const direct = typeof ctx.state.commandExecutorFactory === 'function'
+      ? null : parseOrkasCliInvocation(input, ctx, opts.hostPlatform ?? process.platform);
     const macWriteSandboxActive = process.platform === 'darwin'
       && fs.existsSync('/usr/bin/sandbox-exec')
       && Array.isArray(ctx.state.sandboxAllowedDirs)
@@ -1623,7 +1638,8 @@ function workspaceScopedRootsFor(opts: LocalToolsOpts): string[] {
   const roots: string[] = [];
   if (!opts.userId) return roots;
   try {
-    const ws = getWorkspacePath(opts.userId, opts.projectId, opts.cid);
+    const appRoot = opts.cid && appConversationRoot(opts.userId, opts.cid);
+    const ws = appRoot ? path.join(appRoot, 'workspace') : getWorkspacePath(opts.userId, opts.projectId, opts.cid);
     if (ws) roots.push(ws);
   } catch (err) { log.warn('edit_file resolve workspace failed', { user_id: maskId(opts.userId), project_id: maskId(opts.projectId), error: logErrorRef(err) }); }
   if (opts.cid) {
@@ -1687,7 +1703,7 @@ async function gateSensitiveLocalPathDetailed(
   const reasons = sensitivePathReasons(abs, access, { trustedRoots });
   if (!reasons.length) return { error: null, approvedReasons: [] };
   const folderRead = access === 'read' ? locationOnlyRead(abs, { trustedRoots }) : undefined;
-  const decision = await requestBashDecision({
+  const decision = await withApprovalProgress(ctx, `Waiting for user approval for ${operation}`, onWaiting => requestBashDecision({
     uid: opts.userId ?? '',
     cid: opts.cid ?? '',
     agentId: opts.agentId ?? '',
@@ -1698,8 +1714,8 @@ async function gateSensitiveLocalPathDetailed(
     taskTarget: JSON.stringify([access, resolveSandboxRoot(abs)]),
     reasons,
     ...(folderRead ? { folderRead } : {}),
-    onWaiting: permissionWaitProgress(ctx, operation),
-  });
+    onWaiting,
+  }));
   if (decision !== 'deny') return { error: null, approvedReasons: reasons };
   return {
     error: errText(
@@ -1793,6 +1809,7 @@ const BASH_READ_PATTERN_FIRST_CMDS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'a
 const BASH_READ_SCRIPT_CMDS = new Set([
   'sh', 'bash', 'zsh', 'dash', 'ksh', 'fish',
   'python', 'python3', 'node', 'ruby', 'perl', 'php',
+  'blender', 'blender.exe',
 ]);
 const BASH_POSIX_SHELL_CMDS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish']);
 const BASH_PROTECTED_READ_ONLY_CMDS = new Set([
@@ -3713,7 +3730,10 @@ function bashMoveOperands(args: string[]): { sources: string[]; destination: str
 function addBashCurlTargets(out: BashPathCandidate[], args: string[], workingDir: string | null, env: Record<string, string>): void {
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if ((a === '-o' || a === '--output') && args[i + 1]) addBashCandidate(out, args[++i], 'download output', workingDir, env);
+    if ((a === '-D' || a === '--dump-header') && args[i + 1]) {
+      const target = args[++i];
+      if (target !== '-') addBashCandidate(out, target, 'response headers', workingDir, env);
+    } else if ((a === '-o' || a === '--output') && args[i + 1]) addBashCandidate(out, args[++i], 'download output', workingDir, env);
     else if (a.startsWith('--output=')) addBashCandidate(out, a.slice('--output='.length), 'download output', workingDir, env);
   }
 }
@@ -3747,6 +3767,14 @@ function tarFileOperand(args: string[]): string | null {
 }
 
 function bashScriptOperand(cmd: string, args: string[]): string | null {
+  if (cmd === 'blender' || cmd === 'blender.exe') {
+    // Blender's script follows -P or --python; arguments after -- are the script's own.
+    for (let i = 0; i < args.length && args[i] !== '--'; i++) {
+      if ((args[i] === '-P' || args[i] === '--python') && args[i + 1]) return args[i + 1];
+      if (args[i].startsWith('--python=')) return args[i].slice('--python='.length);
+    }
+    return null;
+  }
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '--') return args[i + 1] || null;
@@ -3973,7 +4001,7 @@ function collectBashMutationCandidates(
         const r = resolveBashCandidate(a, segmentDirectory, segmentEnv);
         return r?.dynamic || (!!r?.abs && fs.existsSync(r.abs));
       })) addBashCandidate(out, operand, 'perl in-place edit', segmentDirectory, segmentEnv);
-    } else if (cmd === 'curl') {
+    } else if (cmd === 'curl' || cmd === 'curl.exe') {
       addBashCurlTargets(out, args, segmentDirectory, segmentEnv);
     } else if (cmd === 'wget') {
       addBashWgetTargets(out, args, segmentDirectory, segmentEnv);
@@ -4148,7 +4176,7 @@ async function gateBashSourceRemoval(
     try { fs.lstatSync(candidate.abs); }
     catch { return { error: null, approvedReasons: [] }; }
   } else if (!fs.existsSync(candidate.abs)) return { error: null, approvedReasons: [] };
-  const decision = await requestBashDecision({
+  const decision = await withApprovalProgress(ctx, 'Waiting for user approval for bash', onWaiting => requestBashDecision({
     uid: opts.userId ?? '',
     cid: opts.cid ?? '',
     agentId: opts.agentId ?? '',
@@ -4159,8 +4187,8 @@ async function gateBashSourceRemoval(
     taskTarget: candidate.dynamic ? undefined : candidate.operatesOnEntry
       ? resolveSandboxEntry(candidate.abs) : resolveSandboxRoot(candidate.abs),
     reasons: ['destructive'],
-    onWaiting: permissionWaitProgress(ctx, 'bash'),
-  });
+    onWaiting,
+  }));
   if (decision !== 'deny') return { error: null, approvedReasons: ['destructive'] };
   return {
     error: errText(
@@ -4202,13 +4230,104 @@ async function dataImportShadowed(root: string, modules: readonly string[]): Pro
   return false;
 }
 
-async function classifyBashRiskIncludingScripts(command: string, workingDir: string, opts: LocalToolsOpts, ctx?: ToolContext) {
+// Persisted Git configuration (1216-S1-26). Git resolves scopes and includes
+// itself; the host runs only this read, without a shell, bounded in time and size.
+const GIT_PERSISTED_KEYS = '^(alias\\..*|remote\\..*\\.(mirror|push))$';
+const GIT_LOCATION_ASSIGNMENT = /(?:^|[^\w$])(?:\$env:)?(?:GIT_DIR|GIT_WORK_TREE|GIT_COMMON_DIR|HOME|XDG_CONFIG_HOME)\s*=/gi;
+type PersistedGitConfig = { aliases: Map<string, string>; remotes: Map<string, { mirror: boolean; push: string[] }> };
+
+function readPersistedGitConfig(cwd: string, args: string[], env: Record<string, string>): Promise<PersistedGitConfig | null> {
+  // If the process cannot start, reject the read: the configuration is unknown.
+  return readPersistedGitConfigWithGit(cwd, args, env).catch(() => null);
+}
+
+function readPersistedGitConfigWithGit(cwd: string, args: string[], env: Record<string, string>): Promise<PersistedGitConfig | null> {
+  return new Promise(resolve => execFile('git', [...args, 'config', '--null', '--get-regexp', GIT_PERSISTED_KEYS], {
+    cwd, env: { ...env, GIT_TERMINAL_PROMPT: '0' }, timeout: 3000, maxBuffer: 256 * 1024, windowsHide: true, killSignal: 'SIGKILL',
+  }, (error, stdout) => {
+    // Exit 1 means no such key. Any other failure leaves the configuration unknown.
+    if (error && error.code !== 1) return resolve(null);
+    const config: PersistedGitConfig = { aliases: new Map(), remotes: new Map() };
+    for (const entry of String(stdout).split('\0')) {
+      const [key, value] = entry.split(/\n([\s\S]*)/, 2);
+      const remote = /^remote\.(.+)\.(mirror|push)$/s.exec(key);
+      if (key.startsWith('alias.') && value !== undefined) config.aliases.set(key.slice(6).toLowerCase(), value);
+      if (!remote) continue;
+      const settings = config.remotes.get(remote[1]) ?? { mirror: false, push: [] };
+      // The last value wins, and a key without a value is true.
+      if (remote[2] === 'mirror') settings.mirror = !/^(?:false|no|off|0+|)$/i.test(value ?? 'true');
+      else if (value !== undefined) settings.push.push(value);
+      config.remotes.set(remote[1], settings);
+    }
+    resolve(config);
+  }));
+}
+
+/** Persisted configuration for each top-level Git invocation `need` selects,
+ * keyed by its effective arguments, one read per repository location and at
+ * most eight. A location that is not literal, or a failed read, gives null. */
+async function persistedGitConfigs(
+  scopes: Array<{ words: string[]; workingDir: string | null }>, command: string, env: Record<string, string>,
+  platform: NodeJS.Platform, need: (args: string[]) => boolean,
+): Promise<Map<string, Array<PersistedGitConfig | null>>> {
+  const reads = new Map<string, Promise<PersistedGitConfig | null>>();
+  const pending: Array<[string, Promise<PersistedGitConfig | null>]> = [];
+  const assignments = command.match(GIT_LOCATION_ASSIGNMENT)?.length ?? 0;
+  for (const { words, workingDir } of scopes) {
+    const effective = bashEffectiveCommand(words, platform);
+    if (!effective || !['git', 'git.exe'].includes(effective.cmd) || !need(effective.args)) continue;
+    const leading = words.slice(0, words.length - effective.args.length - 1).filter(word => /^GIT_(?:DIR|WORK_TREE)=/.test(word));
+    const options = gitRepositoryOptions(effective.args);
+    const literal = workingDir !== null && options !== null && leading.length === assignments
+      && leading.every(word => !/[$`%~*?[\]{}]/.test(word));
+    const key = JSON.stringify([workingDir, options, leading]);
+    const read = reads.get(key) ?? (!literal || reads.size >= 8 ? Promise.resolve(null) : readPersistedGitConfig(workingDir!, options!,
+      { ...env, ...Object.fromEntries(leading.map(word => word.split(/=(.*)/s, 2))) }));
+    reads.set(key, read);
+    pending.push([JSON.stringify(effective.args), read]);
+  }
+  const configs = new Map<string, Array<PersistedGitConfig | null>>();
+  for (const [args, read] of pending) configs.set(args, [...configs.get(args) ?? [], await read]);
+  return configs;
+}
+
+async function classifyBashRiskIncludingScripts(command: string, workingDir: string, opts: LocalToolsOpts, mode: LocalExecMode, ctx?: ToolContext) {
   const heredocs = analyzeBashHeredocs(command);
-  const base = classifyBashCommand(heredocs.shellSurface);
+  const platform = opts.hostPlatform ?? process.platform;
+  const trustedShell = mode === 'all_files_auto' && command === heredocs.shellSurface ? {
+    platform,
+    noCurlConfig: () => noImplicitCurlConfig(bashEnvForPathResolution(ctx, workingDir, platform)),
+  } : undefined;
+  // The classifier names the Git invocations whose subcommand may be an alias.
+  const aliasStages = new Set<string>();
+  let base = classifyBashCommand(heredocs.shellSurface, trustedShell, (args, name) => {
+    if (!isGitMainCommand(name)) aliasStages.add(JSON.stringify(args));
+    return undefined;
+  });
+  let scope: ReturnType<typeof bashGuardPathSegments> | undefined;
+  // This parser masks heredocs itself; passing an already masked surface
+  // would lose its terminators and hide commands following the first body.
+  const scriptScope = () => scope ??= bashGuardPathSegments(command, bashEnvForPathResolution(ctx, workingDir, opts.hostPlatform ?? process.platform), opts.hostPlatform ?? process.platform, workingDir);
+  // A subcommand that is not a main Git command may be a persisted alias, in
+  // every mode. A push marked ordinary skips approval only in Trusted, after
+  // its repository shows no mirror and no forcing or deleting refspec.
+  const pushes = mode === 'all_files_auto' ? base.externalMutations.filter(f => f.localGitPush) : [];
+  const pushSites = new Set(pushes.flatMap(f => f.pushSite ? [JSON.stringify(f.pushSite.args)] : []));
+  const gitConfigs = aliasStages.size || pushSites.size
+    ? await persistedGitConfigs(bashScopeCommands(scriptScope()), command, buildSandboxEnv(ctx?.state.sandboxEnv as Record<string, string> | undefined, platform),
+      platform, args => aliasStages.has(JSON.stringify(args)) || pushSites.has(JSON.stringify(args)))
+    : new Map<string, Array<PersistedGitConfig | null>>();
+  if ([...gitConfigs.values()].some(list => list.some(config => config?.aliases.size))) {
+    base = classifyBashCommand(heredocs.shellSurface, trustedShell, (args, name) => {
+      const values = new Set((gitConfigs.get(JSON.stringify(args)) ?? []).flatMap(config => config?.aliases.get(name) ?? []));
+      return values.size > 1 ? null : [...values][0];
+    });
+  }
   const ordinaryRoots = allowedRootsFor(opts);
   if (!opts.userId) ordinaryRoots.push(workingDir);
   const ordinary = ordinaryBashReasons(command, {
     cwd: workingDir,
+    trusted: mode === 'all_files_auto',
     platform: opts.hostPlatform ?? process.platform,
     canWrite: file => {
       const abs = resolveSandboxRoot(file);
@@ -4221,11 +4340,14 @@ async function classifyBashRiskIncludingScripts(command: string, workingDir: str
   base.reasons = base.reasons.filter(reason => !ordinary.has(reason));
   if (ordinary.has('destructive')) base.irreversible = [];
   if (ordinary.has('external_mutation')) base.externalMutations = [];
-  let scope: ReturnType<typeof bashGuardPathSegments> | undefined;
-  // This parser masks heredocs itself; passing an already masked surface
-  // would lose its terminators and hide commands following the first body.
-  const scriptScope = () => scope ??= bashGuardPathSegments(command, bashEnvForPathResolution(ctx, workingDir, opts.hostPlatform ?? process.platform), opts.hostPlatform ?? process.platform, workingDir);
-  const externalMutations: ExternalMutationFinding[] = [...base.externalMutations];
+  const externalMutations: ExternalMutationFinding[] = base.externalMutations.map(f => {
+    if (!f.localGitPush || mode !== 'all_files_auto') return f;
+    const site = f.pushSite;
+    const configs = site && gitConfigs.get(JSON.stringify(site.args));
+    const ordinaryPush = !!configs?.length && configs.every(config => config && [...config.remotes].every(([name, remote]) =>
+      (site!.remote !== undefined && name !== site!.remote) || (!remote.mirror && !remote.push.some(gitRefspecDestructive))));
+    return ordinaryPush ? f : (({ localGitPush: _push, ...rest }) => rest)(f);
+  });
   for (const payload of heredocs.nonShellPayloads) {
     if (!payload.fileTarget) externalMutations.push(...classifyExternalMutationScript(payload.source, payload));
   }
@@ -4370,7 +4492,7 @@ async function classifyBashRiskIncludingScripts(command: string, workingDir: str
   };
   const skipsExternalApprovalInTrusted = (f: ExternalMutationFinding): boolean => {
     if (f.localGitPush) return true;
-    if (f.kind === 'external_launch') return f.local === 'launch';
+    if (f.kind === 'external_launch') return f.local === 'launch' || f.local === 'web_batch';
     if (f.kind !== 'database_write' || shadowedImport) return false;
     if (f.resource) return localDatabaseFile(f.resource.database);
     return f.local === 'sqlite_script' && (f.sqliteTargets ?? []).every(localDatabaseFile);
@@ -4381,7 +4503,7 @@ async function classifyBashRiskIncludingScripts(command: string, workingDir: str
   const trustedSeen = new Set<string>();
   for (const f of externalMutations) {
     if (f.resource && isLocal(f.resource.database)) continue;
-    const { resource: _resource, local: _local, localGitPush: _gitPush, sqliteTargets: _targets, ...finding } = f;
+    const { resource: _resource, local: _local, localGitPush: _gitPush, sqliteTargets: _targets, pushSite: _site, ...finding } = f;
     const key = JSON.stringify(finding);
     if (!seen.has(key)) { seen.add(key); remaining.push(finding); }
     if (!skipsExternalApprovalInTrusted(f) && !trustedSeen.has(key)) { trustedSeen.add(key); trustedExternalMutations.push(finding); }
@@ -4402,7 +4524,7 @@ function trustedBashReasons(base: Awaited<ReturnType<typeof classifyBashRiskIncl
   return base.reasons.filter(reason => reason === 'system_package_change'
     || (reason === 'external_mutation' && base.trustedExternalMutations.length > 0)
     || (reason === 'destructive' && base.irreversible.length > 0)
-    || (reason === 'priv_esc' && base.evidence.some(fact => fact.requiredInTrusted)));
+    || base.evidence.some(fact => fact.reason === reason && fact.requiredInTrusted));
 }
 
 function bashPermissionRiskFacts(evidence: BashRiskEvidence[], reasons: LocalAccessRiskCategory[],
@@ -5066,6 +5188,20 @@ function guardInteractiveNoBrowserAuthFlow(command: string, allowNoBrowserAuth: 
   );
 }
 
+/** Inspect the already masked PowerShell surface. A POSIX assignment and
+ * its command share a line. Inside @{...}, key=value can itself start a
+ * command expression. A nested script block has ordinary command syntax. */
+function hasPosixInlineAssignment(surface: string): boolean {
+  if (!surface.includes('=')) return false;
+  const inHashtable: boolean[] = [];
+  for (const [token] of surface.matchAll(/@\{|[{}]|^[ \t]*[A-Za-z_]\w*=(?=[^\s;]+[ \t]+\S)/gm)) {
+    if (token === '@{' || token === '{') inHashtable.push(token === '@{');
+    else if (token === '}') inHashtable.pop();
+    else if (!inHashtable.at(-1)) return true;
+  }
+  return false;
+}
+
 /** Detect commands that are valid POSIX shell but invalid in Windows
  * PowerShell 5.1, the host shell used by the compatibility-named `bash` tool.
  * Keep this conservative: reject only high-confidence syntax mismatches and
@@ -5131,7 +5267,7 @@ export function windowsPowerShellCompatibilityError(
     findings.push('/dev/null');
     guidance.push('Use `$null` for discarded output.');
   }
-  const inlineAssignment = /^\s*[A-Za-z_][A-Za-z0-9_]*=[^\s;]+\s+\S/m.test(surface);
+  const inlineAssignment = hasPosixInlineAssignment(surface);
   if (inlineAssignment) findings.push('POSIX inline environment assignment');
   if (exportsVariables || inlineAssignment) guidance.push('Use `$env:NAME = value` for environment variables.');
   if (!findings.length) return null;
@@ -5276,7 +5412,7 @@ function createBashTool(opts: LocalToolsOpts): AgentTool {
       // package changes still enter approval in the otherwise non-prompting
       // all_files_auto mode; project-local dependencies are not in that class.
       if (command.trim()) {
-        const base = await classifyBashRiskIncludingScripts(command, workingDirForGuard, opts, ctx);
+        const base = await classifyBashRiskIncludingScripts(command, workingDirForGuard, opts, mode, ctx);
         const approvalMode = localAccessRequiresSensitiveApproval(mode);
         const pathApprovalCoveredSensitive = filesystemGate.approvedReasons.includes('sensitive_path');
         // The per-path removal gate above already asked about this command's
@@ -5323,7 +5459,7 @@ function createBashTool(opts: LocalToolsOpts): AgentTool {
         if (reasons.length || unresolvedPaths) {
           const platform = opts.hostPlatform ?? process.platform;
           const taskTarget = shellTaskTarget(command, workingDirForGuard, platform, reasons, base.irreversible, !approvalMode && !!ctx.workingDir);
-          const decision = await requestBashDecision({
+          const decision = await withApprovalProgress(ctx, 'Waiting for user approval for bash', onWaiting => requestBashDecision({
             uid: opts.userId ?? '',
             cid: opts.cid ?? '',
             agentId: opts.agentId ?? '',
@@ -5344,8 +5480,8 @@ function createBashTool(opts: LocalToolsOpts): AgentTool {
               : {}),
             // Show only the findings that require approval in the current mode.
             externalMutations: approvalMode ? base.externalMutations : base.trustedExternalMutations,
-            onWaiting: permissionWaitProgress(ctx, 'bash'),
-          });
+            onWaiting,
+          }));
           if (decision === 'deny') {
             log.warn('bash risk denied', {
               user_id: maskId(opts.userId),
@@ -5381,13 +5517,13 @@ function createBashTool(opts: LocalToolsOpts): AgentTool {
         try {
           return translateFixedBashError(await coreBashTool.execute(input, {
             ...ctx, state: { ...ctx.state, commandSessionEnabled: managedCommandsEnabled(ctx),
-              processSessionOwner: `${opts.userId ?? ''}:${opts.cid ?? ''}` },
+              ...processSessionBinding(opts) },
           }));
         } finally {
           restoreSkillRuntimeEnv();
         }
       }
-      return executeCoreBashWithOutputTracking(opts, input, ctx, path.resolve(ctx.workingDir));
+      return executeCoreBashWithOutputTracking(opts, input, ctx, path.resolve(ctx.workingDir), filesystemGate.keyFacts ?? []);
     },
   };
 }
@@ -5450,7 +5586,7 @@ async function gateInteractiveCliStart(
     };
   }
   if (command.trim()) {
-    const base = await classifyBashRiskIncludingScripts(command, path.resolve(settings?.workingDir ?? '.'), opts, ctx);
+    const base = await classifyBashRiskIncludingScripts(command, path.resolve(settings?.workingDir ?? '.'), opts, mode, ctx);
     const approvalMode = localAccessRequiresSensitiveApproval(mode);
     const approvedReasons = settings?.approvedReasons ?? [];
     let baseReasons = (approvalMode ? base.reasons : trustedBashReasons(base)).filter((reason) => !approvedReasons.includes(reason));
@@ -5479,7 +5615,7 @@ async function gateInteractiveCliStart(
     if (reasons.length || (approvalMode && settings?.unresolvedPaths)) {
       const platform = opts.hostPlatform ?? process.platform;
       const taskTarget = shellTaskTarget(command, workingDir, platform, reasons, base.irreversible, !approvalMode);
-      const decision = await requestBashDecision({
+      const decision = await withApprovalProgress(ctx, 'Waiting for user approval for interactive_cli_start', onWaiting => requestBashDecision({
         uid: opts.userId ?? '',
         cid: opts.cid ?? '',
         agentId: opts.agentId ?? '',
@@ -5497,8 +5633,8 @@ async function gateInteractiveCliStart(
           ? { irreversible: base.irreversible }
           : {}),
         externalMutations: approvalMode ? base.externalMutations : base.trustedExternalMutations,
-        onWaiting: permissionWaitProgress(ctx, 'interactive_cli_start'),
-      });
+        onWaiting,
+      }));
       if (decision === 'deny') {
         log.warn('interactive_cli_start risk denied', {
           user_id: maskId(opts.userId),
@@ -5646,10 +5782,13 @@ function createInteractiveCliStartTool(opts: LocalToolsOpts): AgentTool {
     },
     async execute(input, ctx) {
       const command = String(input.command ?? '').trim();
-      if (!command) return { content: errText('E_BAD_INPUT', '`command` is required'), isError: true };
+      if (!command) {
+        recordInteractiveCliStartRejection('invalid_command');
+        return { content: errText('E_BAD_INPUT', '`command` is required'), isError: true };
+      }
       const workingDir = path.resolve(ctx.workingDir ?? '.');
       const removalGate = await guardInteractiveRemovalTargets(opts, ctx, workingDir, command);
-      if (removalGate.result) return removalGate.result;
+      if (removalGate.result) { recordInteractiveCliStartRejection('policy_rejected'); return removalGate.result; }
       const gate = await gateInteractiveCliStart(opts, command, {
         allowNoBrowserAuth: input.allow_no_browser_auth === true,
         workingDir,
@@ -5657,9 +5796,12 @@ function createInteractiveCliStartTool(opts: LocalToolsOpts): AgentTool {
         unresolvedPaths: removalGate.unresolvedPaths,
         keyFacts: removalGate.keyFacts,
       }, ctx);
-      if (gate) return gate;
+      if (gate) { recordInteractiveCliStartRejection('policy_rejected'); return gate; }
       const workspaceError = workspaceAccessError(opts.userId, opts.projectId, opts.cid, workingDir);
-      if (workspaceError) return { content: workspaceError, isError: true };
+      if (workspaceError) {
+        recordInteractiveCliStartRejection('workspace_rejected');
+        return { content: workspaceError, isError: true };
+      }
       try { fs.mkdirSync(workingDir, { recursive: true }); }
       catch { /* spawn will report the canonical error */ }
       const view = startInteractiveCliSession({
@@ -5881,6 +6023,8 @@ function createInteractiveCliTool(opts: LocalToolsOpts): AgentTool {
           || (startSessionConflict && key === 'session_id'))
         .sort();
       if (unexpected.length) {
+        if (action === 'start') recordInteractiveCliStartRejection(startSessionConflict === 'invalid_type'
+          ? 'invalid_selector' : startSessionConflict ? 'session_busy' : 'invalid_fields');
         let message = `interactive_cli(${action}) does not accept: ${unexpected.join(', ')}`;
         if (startSessionConflict === 'invalid_type' && unexpected.length === 1 && unexpected[0] === 'session_id') {
           const recovery = 'session_id is invalid for starting a fresh interactive CLI. The command did not run and no session was created. '
@@ -5920,13 +6064,20 @@ function createInteractiveCliTool(opts: LocalToolsOpts): AgentTool {
   };
 }
 
+function processSessionBinding(opts: LocalToolsOpts) {
+  return {
+    processSessionOwner: `${opts.userId ?? ''}:${opts.cid ?? ''}`,
+    processSessionOwnerBound: Boolean(opts.userId?.trim() && opts.cid?.trim()),
+  };
+}
+
 function processSessionContext(opts: LocalToolsOpts, ctx: ToolContext): ToolContext {
   const workingDir = path.resolve(ctx.workingDir ?? '.');
   return {
     ...ctx,
     state: {
       ...ctx.state,
-      processSessionOwner: `${opts.userId ?? ''}:${opts.cid ?? ''}`,
+      ...processSessionBinding(opts),
       sandboxAllowedDirs: bashWritableRootsFor(opts, workingDir),
     },
   };
@@ -6099,7 +6250,7 @@ function createAppendFileTool(opts: LocalToolsOpts): AgentTool {
         },
         base_revision: {
           type: 'string',
-          description: 'Opaque revision from the preceding file-tool result. Stale revisions fail without writing; exact replay is idempotent.',
+          description: "Same-path file receipt revision. Raw reads require include_revision on that item. Stale writes fail; exact replay is idempotent.",
           pattern: '^file_rev_[A-Za-z0-9_-]{16}$',
         },
       },
@@ -6116,7 +6267,7 @@ function createAppendFileTool(opts: LocalToolsOpts): AgentTool {
       }
       if (!baseRevision) {
         return {
-          content: errText('E_BAD_INPUT', 'base_revision from the preceding file result is required'),
+          content: errText('E_BAD_INPUT', 'base_revision from a file receipt for the target path is required'),
           isError: true,
           observations: fileFailure('E_BAD_INPUT', 'append_precondition', { stage: 'input', revision_provided: false }),
         };
@@ -6606,7 +6757,8 @@ function createPublishOutputsTool(opts: LocalToolsOpts): AgentTool {
     },
     async execute(input, ctx) {
       if (!input || !Array.isArray(input.paths)) {
-        return { content: errText('E_BAD_INPUT', '`paths` must be an array'), isError: true };
+        return parameterError('`paths` must be an array of file path strings.', ['paths'],
+          input && Object.hasOwn(input, 'paths') ? 'invalid_type' : 'required');
       }
       const rawPaths = input.paths;
       if (rawPaths.length > maxPaths) {
@@ -6617,14 +6769,8 @@ function createPublishOutputsTool(opts: LocalToolsOpts): AgentTool {
         return parameterError('Each entry in paths must be a non-empty file path string.', [`paths[${invalidIndex}]`],
           typeof rawPaths[invalidIndex] === 'string' ? 'invalid_value' : 'invalid_type');
       }
-      const normalized: string[] = [];
-      const seen = new Set<string>();
-      for (const raw of rawPaths) {
-        const abs = resolveAbs(ctx, raw.trim());
-        if (seen.has(abs)) continue;
-        seen.add(abs);
-        normalized.push(abs);
-      }
+      const resolved = rawPaths.map(raw => resolveAbs(ctx, raw.trim()));
+      const normalized = [...new Set<string>(resolved)];
       if (!opts.onOutputsPublished) {
         return { content: errText('E_OUTPUT_PUBLICATION_UNAVAILABLE', 'this conversation cannot publish file outputs'), isError: true };
       }
@@ -6635,10 +6781,12 @@ function createPublishOutputsTool(opts: LocalToolsOpts): AgentTool {
         const nativePngDelivery = opts.imageStudioNativePngDelivery;
         const unpublishedPngs = nativePngDelivery ? normalized.filter(file => !nativePngDelivery.permits(file)) : [];
         const paths = nativePngDelivery ? eligible.filter(file => nativePngDelivery.permits(file)) : eligible;
-        const accepted = await (paths.length === 0 && normalized.length > 0
-          ? opts.onOutputsPublished(paths, { hadRequestedPaths: true })
+        const rejections = new Map<string, OutputRejectionReason>();
+        for (const file of normalized) if (!paths.includes(file)) rejections.set(file, 'image_candidate');
+        const accepted = await (paths.length ? opts.onOutputsPublished(paths, { rejections })
+          : normalized.length ? opts.onOutputsPublished(paths, { hadRequestedPaths: true })
           : opts.onOutputsPublished(paths));
-        const receipt = outputPublicationReceipt(normalized, Array.isArray(accepted) ? accepted : []);
+        const receipt = outputPublicationReceipt(resolved, Array.isArray(accepted) ? accepted : [], rejections);
         if (unpublishedPngs.length) {
           return { content: JSON.stringify({
             ...receipt,
@@ -6733,7 +6881,38 @@ function createLibrarySaveTool(opts: LocalToolsOpts): AgentTool {
   };
 }
 
-/** `markdown_to_pdf` — zero-dependency built-in channel. */
+const pdfPointDimension = { type: 'number', minimum: 1, maximum: 14400 } as const;
+const pdfPaperSchema = {
+  pageSize: { type: 'string', description: 'A4 | A3 | Letter | Legal | Tabloid. Default A4.' },
+  landscape: { type: 'boolean', description: 'Default false.' },
+  customSize: {
+    type: 'object', additionalProperties: false, required: ['widthPt', 'heightPt'],
+    description: 'Final page dimensions in points (72 per inch), including orientation. Omit pageSize and landscape.',
+    properties: { widthPt: pdfPointDimension, heightPt: pdfPointDimension },
+  },
+};
+
+function pdfPaperOptions(input: Record<string, unknown>) {
+  if (input.customSize === undefined) {
+    return {
+      ...(typeof input.pageSize === 'string' ? { pageSize: input.pageSize as any } : {}),
+      ...(typeof input.landscape === 'boolean' ? { landscape: input.landscape } : {}),
+    };
+  }
+  const size = input.customSize;
+  if (input.pageSize !== undefined || (input.landscape !== undefined && input.landscape !== false))
+    return 'customSize already sets orientation. Omit pageSize and landscape.';
+  if (!size || typeof size !== 'object' || Array.isArray(size) ||
+      Object.keys(size).some(key => key !== 'widthPt' && key !== 'heightPt'))
+    return 'customSize requires only widthPt and heightPt.';
+  const { widthPt, heightPt } = size as Record<string, unknown>;
+  const valid = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+    && v >= pdfPointDimension.minimum && v <= pdfPointDimension.maximum;
+  if (!valid(widthPt) || !valid(heightPt)) return 'Supply both widthPt and heightPt from 1 to 14400 points.';
+  return { customSize: { widthPt, heightPt } };
+}
+
+/** Render through the same locked write and finalization path as named paper. */
 function createMarkdownToPdfTool(opts: LocalToolsOpts): AgentTool {
   return {
     name: 'markdown_to_pdf',
@@ -6752,8 +6931,7 @@ function createMarkdownToPdfTool(opts: LocalToolsOpts): AgentTool {
         path: { type: 'string', description: 'Output PDF path (absolute or relative to the workspace).' },
         markdown: { type: 'string', description: 'Markdown source text.' },
         title: { type: 'string', description: 'Optional document title (shown in the PDF metadata).' },
-        pageSize: { type: 'string', description: 'A4 | A3 | Letter | Legal | Tabloid. Default: A4.' },
-        landscape: { type: 'boolean', description: 'Default: false.' },
+        ...pdfPaperSchema,
       },
       required: ['path', 'markdown'],
     },
@@ -6767,10 +6945,11 @@ function createMarkdownToPdfTool(opts: LocalToolsOpts): AgentTool {
         return { content: scopeErr, isError: true };
       }
       const markdown = String(input.markdown ?? '');
+      const paper = pdfPaperOptions(input);
+      if (typeof paper === 'string') return { content: errText('E_BAD_INPUT', paper), isError: true };
       const renderOptions = {
         ...(typeof input.title === 'string' ? { title: input.title } : {}),
-        ...(typeof input.pageSize === 'string' ? { pageSize: input.pageSize as any } : {}),
-        ...(typeof input.landscape === 'boolean' ? { landscape: input.landscape } : {}),
+        ...paper,
       };
       const outcome = await uniquifyPathForWrite(
         inputAbs,
@@ -6823,8 +7002,7 @@ function createHtmlToPdfTool(opts: LocalToolsOpts): AgentTool {
       properties: {
         path: { type: 'string', description: 'Output PDF path (absolute or relative to the workspace).' },
         html: { type: 'string', description: 'Complete HTML document source.' },
-        pageSize: { type: 'string', description: 'A4 | A3 | Letter | Legal | Tabloid. Default: A4.' },
-        landscape: { type: 'boolean', description: 'Default: false.' },
+        ...pdfPaperSchema,
       },
       required: ['path', 'html'],
     },
@@ -6838,10 +7016,8 @@ function createHtmlToPdfTool(opts: LocalToolsOpts): AgentTool {
         return { content: scopeErr, isError: true };
       }
       const html = String(input.html ?? '');
-      const renderOptions = {
-        ...(typeof input.pageSize === 'string' ? { pageSize: input.pageSize as any } : {}),
-        ...(typeof input.landscape === 'boolean' ? { landscape: input.landscape } : {}),
-      };
+      const renderOptions = pdfPaperOptions(input);
+      if (typeof renderOptions === 'string') return { content: errText('E_BAD_INPUT', renderOptions), isError: true };
       const outcome = await uniquifyPathForWrite(
         inputAbs,
         isMineFor(opts),
@@ -6892,8 +7068,7 @@ function createPdfTool(opts: LocalToolsOpts): AgentTool {
         source_type: { type: 'string', enum: ['markdown', 'html'], description: 'Use markdown for ordinary prose or html for custom layout, tables, and CSS.' },
         content: { type: 'string', description: 'Markdown text or complete HTML matching source_type.' },
         title: { type: 'string', description: 'Markdown only. Optional PDF metadata title.' },
-        pageSize: { type: 'string', description: 'A4 | A3 | Letter | Legal | Tabloid. Default A4.' },
-        landscape: { type: 'boolean', description: 'Default false.' },
+        ...pdfPaperSchema,
       },
       required: ['path', 'source_type', 'content'],
     },
@@ -6994,17 +7169,17 @@ function createHtmlPreviewTool(opts: LocalToolsOpts): AgentTool {
           type: 'array',
           minItems: 1,
           maxItems: HTML_PREVIEW_STEP_LIMIT,
-          description: 'Offline HTML checks, first viewport only. Replaces sampling; stops on failure/incomplete. No navigation, SDK, network, downloads or interactions:false.',
+          description: 'Offline local HTML without orkas-app.json. First viewport; replaces sampling. Stops on failure/incomplete. No navigation, downloads or interactions:false.',
           items: {
             type: 'object',
             additionalProperties: false,
             properties: {
-              action: { type: 'string', enum: ['fill', 'select', 'click', 'read_text', 'read_value', 'read_attribute', 'read_inline_download'], description: 'read_inline_download: visible UTF-8 data: text (16 KiB), no click. Other payloads unverified.' },
+              action: { type: 'string', enum: [...HTML_PREVIEW_STEP_ACTIONS], description: 'read_inline_download: visible UTF-8 data: text (16 KiB), no click. Other payloads unverified.' },
               selector: { type: 'string', maxLength: HTML_PREVIEW_STEP_SELECTOR_LIMIT, description: 'CSS selector matching exactly one visible element.' },
               value: { type: 'string', maxLength: HTML_PREVIEW_STEP_VALUE_LIMIT, description: 'Required for fill (plain text, contenteditable commits on blur) or select (exact option value).' },
               attribute: { type: 'string', enum: [...HTML_PREVIEW_STEP_ATTRIBUTES], description: 'read_attribute only: raw href or allowed ARIA state; no navigation.' },
-              expected: { type: 'string', maxLength: HTML_PREVIEW_STEP_VALUE_LIMIT, description: 'Exact read assertion: trimmed visible text, raw value/attribute, or decoded download text.' },
-              contains: { type: 'string', minLength: 1, maxLength: HTML_PREVIEW_STEP_VALUE_LIMIT, description: 'read_inline_download only. Complete decoded text substring. Excludes expected.' },
+              expected: { type: 'string', maxLength: HTML_PREVIEW_STEP_VALUE_LIMIT, description: 'Exact visible text (trimmed), value/attribute or decoded download text. Omit to observe.' },
+              contains: { type: 'string', minLength: 1, maxLength: HTML_PREVIEW_STEP_VALUE_LIMIT, description: 'Only read_inline_download. Complete text substring. Excludes expected.' },
             },
             required: ['action', 'selector'],
           },
@@ -7016,7 +7191,7 @@ function createHtmlPreviewTool(opts: LocalToolsOpts): AgentTool {
         download_check: {
           type: 'object',
           additionalProperties: false,
-          description: 'One actual local HTML browser download, canceled without saving. Requires interactions; excludes steps.',
+          description: 'One local HTML download without orkas-app.json. Cancels without saving. Requires interactions; excludes steps.',
           properties: {
             filename: { type: 'string', minLength: 1, maxLength: HTML_PREVIEW_DOWNLOAD_VALUE_LIMIT, description: 'Exact browser filename. Duplicate matches are incomplete.' },
             mime_type: { type: 'string', minLength: 1, maxLength: HTML_PREVIEW_DOWNLOAD_VALUE_LIMIT, description: 'Exact browser MIME type.' },
@@ -7068,11 +7243,12 @@ function createHtmlPreviewTool(opts: LocalToolsOpts): AgentTool {
         };
       }
       let abs: string;
+      const { userId, cid } = opts;
       if (artifactMode) {
-        if (!opts.userId || !opts.cid || getActiveUserId() !== opts.userId) {
+        if (!userId || !cid || getActiveUserId() !== userId) {
           return { content: errText('E_NO_CONVERSATION', 'artifact preview requires the current account and conversation'), isError: true };
         }
-        const resolved = chatArtifacts.resolveArtifactFilePath(opts.userId, opts.cid, artifactId, 'index.html');
+        const resolved = chatArtifacts.resolveArtifactFilePath(userId, cid, artifactId, 'index.html');
         if (!resolved.ok) {
           return { content: errText('E_HTML_PREVIEW_NOT_FOUND', 'app is unavailable in the current conversation'), isError: true };
         }
@@ -7147,10 +7323,17 @@ function createHtmlPreviewTool(opts: LocalToolsOpts): AgentTool {
           isError: true,
         };
       }
-      const steps = input.steps === undefined ? undefined : parseHtmlPreviewSteps(input.steps);
-      if (typeof steps === 'string') return { content: errText('E_BAD_INPUT', steps), isError: true };
+      let steps: HtmlPreviewStep[] | undefined;
+      if (input.steps !== undefined) {
+        const parsed = parseHtmlPreviewSteps(input.steps);
+        if (!Array.isArray(parsed)) return { content: parameterErrorContent(parsed.message, [parsed]), isError: true };
+        steps = parsed;
+      }
       if (steps && (artifactMode || input.interactions === false)) {
-        return { content: errText('E_BAD_INPUT', 'steps require a local HTML path and cannot be combined with interactions:false'), isError: true };
+        const hint = artifactMode
+          ? 'For artifact_id, omit steps and capture_after_steps to preview the app.'
+          : 'For interactions:false, omit steps and capture_after_steps. To run local steps, enable interactions.';
+        return { content: errText('E_BAD_INPUT', hint), isError: true };
       }
       if (input.capture_after_steps !== undefined && typeof input.capture_after_steps !== 'boolean') {
         return { content: errText('E_BAD_INPUT', '`capture_after_steps` must be a boolean when provided'), isError: true };
@@ -7177,6 +7360,12 @@ function createHtmlPreviewTool(opts: LocalToolsOpts): AgentTool {
 
       try {
         const options = artifactMode ? { bridgeJavaScript: chatArtifacts.BRIDGE_JS } : { fileViewer: true };
+        // A correction replaces the bundle at the same path. Never label a
+        // multi-viewport render with a revision read only after it finished.
+        const readRevision = () => artifactMode && userId && cid
+          ? chatArtifacts.readArtifactMeta(userId, cid, artifactId)?.revision ?? null
+          : undefined;
+        const revision = readRevision();
         const rendered = await renderResponsiveHtmlPreview(abs, viewports, {}, {
           ...options,
           ...(input.interactions === false ? { interactions: false } : {}),
@@ -7184,8 +7373,16 @@ function createHtmlPreviewTool(opts: LocalToolsOpts): AgentTool {
           ...(input.capture_after_steps ? { captureAfterSteps: true } : {}),
           ...(downloadCheck ? { downloadCheck } : {}),
         });
+        if (artifactMode && (getActiveUserId() !== userId || readRevision() !== revision)) {
+          return {
+            content: errText('E_HTML_PREVIEW_CHANGED', 'The app or active account changed during preview. Preview the current app again.'),
+            isError: true,
+          };
+        }
         const { entryPath: _entryPath, ...artifactEvidence } = rendered.evidence;
-        const evidence = artifactMode ? { ...artifactEvidence, artifact_id: artifactId } : rendered.evidence;
+        const evidence = artifactMode
+          ? { artifact_id: artifactId, artifact_revision: revision, ...artifactEvidence }
+          : rendered.evidence;
         if (input.screenshots !== true) {
           return {
             content: JSON.stringify({
@@ -7225,7 +7422,8 @@ function createHtmlPreviewTool(opts: LocalToolsOpts): AgentTool {
         return {
           content: errText(
             code,
-            artifactMode ? 'app preview could not complete; retry after checking the app' : detail,
+            artifactMode && !(error instanceof PreviewManifestError)
+              ? 'app preview could not complete; retry after checking the app' : detail,
           ),
           isError: true,
         };
@@ -7244,7 +7442,7 @@ function createCreateArtifactTool(opts: LocalToolsOpts): AgentTool {
   return {
     name: 'create_artifact',
     description:
-      'Create an interactive HTML/CSS/JS app rendered in chat, with preview diagnostics. Bundled resources and external HTTP(S) URLs are supported; use a dashboard for static summaries.',
+      'Create a chat HTML/CSS/JS app with preview diagnostics. Use bundled files or HTTP(S) URLs; use dashboards for static summaries.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -7253,7 +7451,7 @@ function createCreateArtifactTool(opts: LocalToolsOpts): AgentTool {
         appType: {type:'string',enum:opts.lockedAppType?[opts.lockedAppType]:['local','web'],description:'Omit to retain the revised app type or inherit the selected task/editing source; otherwise defaults to local. Web apps use browser and common data interfaces only; read web-app-sdk for the matching contract.'},
         files: {
           type: 'array',
-          description: 'Relative files with top-level index.html. Local apps receive __orkas/bridge.js for send and resize unless provided or self-sizing. If supplying a CSP, allow that same-origin script in the effective script-src/script-src-elem directive while retaining other restrictions.',
+          description: 'Use top-level index.html. Prefer SDK for persistent data; @skill/web-app-sdk: orkas-app.json. Local apps receive __orkas/bridge.js for send/resize unless provided or self-sizing. Allow same-origin script-src/script-src-elem; keep rest of CSP.',
           items: {
             type: 'object',
             properties: {

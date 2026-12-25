@@ -115,6 +115,7 @@ const VALID_PROGRAMMATIC_INPUTS: Record<ProgrammaticToolName, Record<string, unk
 function visibleConnector(options: {
   id?: string;
   origin?: 'catalog' | 'custom';
+  toolName?: string;
   annotations?: {
     readOnlyHint?: boolean;
     destructiveHint?: boolean;
@@ -127,7 +128,7 @@ function visibleConnector(options: {
       ...(options.origin ? { origin: options.origin } : {}),
     },
     tools: [{
-      name: 'get_items',
+      name: options.toolName ?? 'get_items',
       description: 'Read items',
       input_schema: { type: 'object' },
       ...(options.annotations ? { annotations: options.annotations } : {}),
@@ -492,6 +493,31 @@ describe('run_program Host policy', () => {
       allowed: false,
       code: 'E_PROGRAM_CONNECTOR_UNTRUSTED',
     });
+  });
+
+  it('lets the Host action classification decide before provider hints', async () => {
+    const policy = createProgrammaticToolPolicy({ userId: 'u1' });
+
+    // Search Console's stdio adapter declares no hints, but the Host has
+    // reviewed its queries as reads: batch queries may run in a program.
+    connectorMocks.resolveVisibleConnectors.mockResolvedValue([
+      visibleConnector({ id: 'gsearch-console', toolName: 'query_search_analytics' }),
+    ]);
+    await expect(policy.authorize('call_connector_tool', {
+      connector_id: 'gsearch-console', tool_name: 'query_search_analytics', args: {},
+    }, context())).resolves.toEqual({ allowed: true });
+
+    // A Host-classified send stays a direct call even if its server claims read-only.
+    connectorMocks.resolveVisibleConnectors.mockResolvedValue([
+      visibleConnector({
+        id: 'discord',
+        toolName: 'send_message',
+        annotations: { readOnlyHint: true, destructiveHint: false },
+      }),
+    ]);
+    await expect(policy.authorize('call_connector_tool', {
+      connector_id: 'discord', tool_name: 'send_message', args: {},
+    }, context())).resolves.toMatchObject({ allowed: false, code: 'E_PROGRAM_CONNECTOR_NOT_READ_ONLY' });
   });
 
   it('preserves only standardized MCP tool annotations used by authorization', () => {

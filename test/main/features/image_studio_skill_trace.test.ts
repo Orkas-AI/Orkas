@@ -67,7 +67,7 @@ async function runtimeTrace(skillIds: string[]): Promise<ImageStudioSkillTraceEv
     );
     if (result.isError) throw new Error(result.content);
     if (skillId === 'image-router') {
-      expect(result.content).toMatch(/explicit match\/recreate\/restore request takes precedence[\s\S]*reproduce[\s\S]*limited edit[\s\S]*may_change/i);
+      expect(result.content).toMatch(/explicit match\/recreate\/restore\/reproduce request takes precedence[\s\S]*reproduce[\s\S]*limited edit[\s\S]*may_change/i);
       expect(result.content).toMatch(/Otherwise, a requested source edit implies edit/i);
       expect(result.content).not.toMatch(/combine editing with strong preservation, keep mode edit/i);
       expect(result.content).toMatch(/localized copy revision[\s\S]*visible geometry[\s\S]*load .image-compose./i);
@@ -87,6 +87,7 @@ async function runtimeTrace(skillIds: string[]): Promise<ImageStudioSkillTraceEv
       expect(result.content).toContain('generate_image.reference_bindings');
     }
     if (skillId === 'image-compose') {
+      expect(result.content).toMatch(/`process`:[^\n]*top-level[^\n]*`composite_layers[^`]*path[^`]*left[^`]*top[^`]*`[^\n]*pixel/i);
       expect(result.content).toMatch(/unchanged source[^\n]*`masked_composite`[^\n]*final raster/i);
       expect(result.content).toMatch(/supplied raster[^\n]*text box[^\n]*wrap the replacement naturally within the original title area[^\n]*masked_composite/i);
       const bootstrap = result.content.split('## Safe project bootstrap')[1]?.split('## Authoring contract')[0] || '';

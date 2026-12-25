@@ -74,6 +74,21 @@ describe.skipIf(!ffmpeg)('narration played twice or cut off in a delivery', () =
     expect(issues[0].message).toMatch(/^The narration line "合同从三十天变成九十天，谁动了手脚？" plays twice, from 0\.[45] s and from 7\.0 s\. Keep it once, then deliver again\.$/);
   }, 60_000);
 
+  // The original dialogue can obscure the last fingerprint block of a complete voiceover.
+  it('checks the aligned voice tail under dialogue without clearing a real cut or a stray ending', async () => {
+    const root = production();
+    for (const mode of ['complete', 'cut', 'fragment']) {
+      const videoAbs = path.join(root, mode + '.wav');
+      const mute = mode === 'complete' ? 'anull' : mode === 'cut' ? 'atrim=end=2.35'
+        : "volume=0:enable='between(t,2.35,2.94)'";
+      run(['-i', path.join(root, 'voice/hook.wav'), '-i', path.join(root, 'tail.wav'), '-filter_complex',
+        `[0:a]${mute},adelay=750:all=1[voice];[1:a]atrim=end=0.85,volume=1.28,adelay=2700:all=1[dialogue];`
+        + '[voice][dialogue]amix=inputs=2:normalize=0[out]', '-map', '[out]', videoAbs]);
+      const issues = await narrationPlaybackIssues({ ffmpeg: ffmpeg!, videoAbs, productionDirAbs: root, voices: [VOICES[1]] });
+      expect.soft(issues.map(issue => issue.code), mode).toEqual(mode === 'complete' ? [] : ['DELIVERY_NARRATION_CUT_OFF']);
+    }
+  }, 60_000);
+
   it('names a line that stops before its end, with where it stops and how much is not heard', async () => {
     const root = production();
     const videoAbs = delivery(root, 'cut', [['voice/hook.wav', 1, 1.8], ['voice/close.wav', 6]]);

@@ -1,4 +1,70 @@
 import AdmZip from 'adm-zip';
+import { XMLParser } from 'fast-xml-parser';
+
+// Only the ODT body is text input. Never unpack paths, load linked resources
+// or interpret macros, styles, tracked deletions or annotation metadata.
+export function odtBufferToText(buf: Buffer): string {
+  const limit = 16 * 1024 * 1024;
+  function fail(): never {
+    throw new Error('Cannot extract ODT text. Check the document, remove encryption or export a smaller DOCX or text copy.');
+  }
+  try {
+    const zip = new AdmZip(buf);
+    if (zip.getEntryCount() > 8192) fail();
+    function readPart(name: string, max: number): string {
+      const entries = zip.getEntries().filter(entry => entry.entryName === name);
+      if (entries.length !== 1 || entries[0].header.size > max) fail();
+      const bytes = entries[0].getData();
+      if (bytes.length !== entries[0].header.size || bytes.length > max) fail();
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    }
+    if (readPart('mimetype', 128).trim() !== 'application/vnd.oasis.opendocument.text') fail();
+    const xml = readPart('content.xml', limit);
+    if (/<!DOCTYPE\b/i.test(xml)) fail();
+    type Node = Record<string, any>;
+    let nodes = 0;
+    const tree: Node[] = new XMLParser({
+      preserveOrder: true, ignoreAttributes: false, trimValues: false, parseTagValue: false,
+      removeNSPrefix: true, maxNestedTags: 96,
+      updateTag(name) { if (++nodes > 250000) fail(); return name; },
+    }).parse(xml, true);
+    const child = (items: Node[], key: string): Node[] => {
+      const children = items.find(item => Array.isArray(item[key]))?.[key];
+      return children ?? fail();
+    };
+    const body = child(child(child(tree, 'document-content'), 'body'), 'text');
+    let remaining = limit;
+    function repeat(node: Node, key: string, value: string): string {
+      const n = Number(node[':@']?.['@_' + key] ?? 1);
+      if (!Number.isSafeInteger(n) || n < 1 || n > 65536 || (remaining -= n * value.length) < 0) fail();
+      return value.repeat(n);
+    }
+    function render(items: Node[], inline = false): string {
+      const parts: string[] = [];
+      for (const item of items) {
+        const key = Object.keys(item)[0];
+        const children = item[key];
+        if (key === '#text') {
+          if (inline) parts.push(String(children));
+        } else if (key === 's') parts.push(repeat(item, 'c', ' '));
+        else if (key === 'tab') parts.push('\t');
+        else if (key === 'line-break') parts.push('\n');
+        else if (key === 'p' || key === 'h') parts.push(render(children, true) + '\n');
+        else if (key === 'table-row') {
+          const row = render(children).replace(/\t$/, '') + '\n';
+          parts.push(repeat(item, 'number-rows-repeated', row));
+        } else if (key === 'table-cell' || key === 'covered-table-cell') {
+          const cell = render(children).replace(/\n$/, '').replace(/\n/g, ' ');
+          parts.push(repeat(item, 'number-columns-repeated', cell + '\t'));
+        } else if (Array.isArray(children) && !['tracked-changes', 'annotation', 'scripts', 'binary-data'].includes(key)) {
+          parts.push(render(children, inline));
+        }
+      }
+      return parts.join('');
+    }
+    return render(body).replace(/\n$/, '');
+  } catch { return fail(); }
+}
 
 function readZipText(zip: AdmZip, name: string): string {
   const entry = zip.getEntry(name);
@@ -183,10 +249,29 @@ function escapeHtml(raw: string): string {
 
 interface SpreadsheetSheet {
   name: string;
-  rows: string[][];
+  facts?: string;
+  rows: { number: number; cells: string[] }[];
 }
 
-function parseSpreadsheetSheets(buf: Buffer): SpreadsheetSheet[] {
+// Report only saved settings, including explicit zeroes. A fit target alone
+// neither enables fit-to-page nor proves that printing fits on one page.
+function worksheetFacts(xml: string, formulaCells: number): string {
+  const settings: string[] = [];
+  for (const [tag, keys] of [
+    ['pageSetUpPr', ['fitToPage']],
+    ['pageSetup', ['paperSize', 'orientation', 'fitToWidth', 'fitToHeight', 'scale']],
+  ] as const) {
+    const attrs = tagOpenRe(tag).exec(xml)?.[1];
+    if (!attrs) continue;
+    for (const key of keys) {
+      const value = attrValue(attrs, key);
+      if (/^(?:\d{1,10}|true|false|portrait|landscape|default)$/.test(value)) settings.push(`${key} ${value}`);
+    }
+  }
+  return `[Formula cells ${formulaCells}${settings.length ? ' | Page setup ' + settings.join(', ') : ''}]`;
+}
+
+function parseSpreadsheetSheets(buf: Buffer, includeFacts = false): SpreadsheetSheet[] {
   if (!buf?.length) throw new Error('empty or invalid spreadsheet');
   const zip = new AdmZip(buf);
   const sharedStrings = parseSharedStrings(zip);
@@ -197,23 +282,29 @@ function parseSpreadsheetSheets(buf: Buffer): SpreadsheetSheet[] {
 
   return sheets.map((sheet) => {
     const xml = readZipText(zip, sheet.path);
-    const rowXmls = tagBlocks(xml, 'row');
-    const rows = rowXmls.map((rowXml) => {
-      const row: string[] = [];
+    // Empty row/cell elements still advance implicit addresses. Never pair
+    // a self-closing element with the following element's closing tag.
+    const rows: SpreadsheetSheet['rows'] = [];
+    let formulaCells = 0;
+    let nextRow = 1;
+    for (const [, attrs, body] of xml.matchAll(/<(?:[\w.-]+:)?row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[\w.-]+:)?row>)/g)) {
+      const cells: string[] = [];
+      let rowNumber = Number(attrValue(attrs, 'r'));
       let nextCol = 1;
-      for (const cell of tagBlocks(rowXml, 'c')
-        .map((cellXml) => ({
-          ref: cellXml.match(/\br="([^"]+)"/)?.[1] || '',
-          value: cellValue(cellXml, sharedStrings),
-        }))
-        .sort((a, b) => columnIndex(a.ref) - columnIndex(b.ref))) {
-        const col = cell.ref ? columnIndex(cell.ref) : nextCol;
+      for (const [cell, cellAttrs] of (body || '').matchAll(/<(?:[\w.-]+:)?c\b([^>]*?)(?:\/>|>[\s\S]*?<\/(?:[\w.-]+:)?c>)/g)) {
+        if (includeFacts && /<(?:[\w.-]+:)?f[\s/>]/.test(cell)) formulaCells++;
+        const ref = attrValue(cellAttrs, 'r');
+        if (!rowNumber && ref) rowNumber = Number(ref.match(/\d+$/)?.[0]);
+        const col = ref ? columnIndex(ref) : nextCol;
         nextCol = col + 1;
-        if (cell.value.trim()) row[Math.max(0, col - 1)] = cell.value;
+        const value = cellValue(cell, sharedStrings);
+        if (value.trim() && col >= 1 && col <= 16_384) cells[col - 1] = value;
       }
-      return row;
-    });
-    return { name: sheet.name, rows: rows.filter((row) => row.some((cell) => String(cell || '').trim())) };
+      const number = rowNumber || nextRow;
+      nextRow = number + 1;
+      if (cells.length) rows.push({ number, cells });
+    }
+    return { name: sheet.name, rows, facts: includeFacts ? worksheetFacts(xml, formulaCells) : undefined };
   });
 }
 
@@ -305,15 +396,27 @@ export function packagePartRelationships(zip: AdmZip, partName: string): Map<str
   return targets;
 }
 
-export function xlsxBufferToMarkdown(buf: Buffer): string {
-  const sheets = parseSpreadsheetSheets(buf);
+function columnLetters(index: number): string {
+  let letters = '';
+  for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) {
+    letters = String.fromCharCode(65 + (n - 1) % 26) + letters;
+  }
+  return letters;
+}
+
+export function xlsxBufferToMarkdown(buf: Buffer, cellAddresses = false): string {
+  const sheets = parseSpreadsheetSheets(buf, cellAddresses);
   const sections: string[] = ['# Spreadsheet'];
   for (const sheet of sheets) {
     sections.push(`\n## ${sheet.name}`);
-    for (let i = 0; i < sheet.rows.length; i++) {
-      const row = sheet.rows[i];
-      if (row.length) {
-        sections.push(`Row ${i + 1}: ${row.join('\t')}`);
+    if (sheet.facts) sections.push(sheet.facts);
+    for (const { number, cells } of sheet.rows) {
+      if (cellAddresses) {
+        const values: string[] = [];
+        cells.forEach((value, index) => values.push(`${columnLetters(index)}${number}=${value}`));
+        sections.push(values.join(' | '));
+      } else {
+        sections.push(`Row ${number}: ${cells.join('\t')}`);
       }
     }
   }
@@ -323,8 +426,8 @@ export function xlsxBufferToMarkdown(buf: Buffer): string {
 export function xlsxBufferToHtml(buf: Buffer): string {
   const sheets = parseSpreadsheetSheets(buf);
   return sheets.map((sheet) => {
-    const maxCols = sheet.rows.reduce((max, row) => Math.max(max, row.length), 0);
-    const rows = sheet.rows.map((row) => (
+    const maxCols = sheet.rows.reduce((max, row) => Math.max(max, row.cells.length), 0);
+    const rows = sheet.rows.map(({ cells: row }) => (
       `<tr>${Array.from({ length: maxCols }, (_unused, i) => `<td>${escapeHtml(row[i] || '')}</td>`).join('')}</tr>`
     )).join('');
     return [

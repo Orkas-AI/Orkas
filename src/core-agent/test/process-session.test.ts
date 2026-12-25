@@ -25,7 +25,7 @@ import {
 import { bashTool } from "../src/tools/builtin.js";
 import { commandSessionWait, withCommandWaitProgress } from "../src/tools/command-sessions.js";
 import { markProgrammaticToolCallState } from "../src/tools/run-program.js";
-import type { ToolContext } from "../src/tools/base.js";
+import type { ToolContext, ToolResult } from "../src/tools/base.js";
 
 const TEST_NODE = process.env.ORKAS_TEST_NODE || process.execPath;
 let workingDir = "";
@@ -764,6 +764,7 @@ describe.each(["legacy", "managed"] as const)("explicit command completion waits
 });
 
 describe("bash managed continuation", () => {
+  const terminalWaitMs = 10_000;
   function managed(owner = "command-owner", signal?: AbortSignal): ToolContext {
     return { ...context(owner), signal, state: {
       ...context(owner).state, commandSessionEnabled: true, commandSessionSignal: signal,
@@ -773,6 +774,53 @@ describe("bash managed continuation", () => {
   const node = (script: string) => shellInvoke(TEST_NODE, ["-e", script]);
   const read = (session_id: string, cursor = 0, ctx = managed(), yield_time_ms = 2000) =>
     tool("process_session").execute({ action: "read", session_id, cursor, yield_time_ms }, ctx);
+
+  it("shares 12 slots across both registries and returns a scoped capacity receipt before launch", async () => {
+    const finish: Array<() => void> = [];
+    const execute = vi.fn(() => new Promise(resolve => finish.push(() => resolve({
+      stdout: "", stderr: "", exitCode: 0, stdoutBytes: 0, stderrBytes: 0,
+      startFailed: false, timedOut: false, outputLimitExceeded: false,
+    }))));
+    const ctx = managed();
+    const localExecute = vi.spyOn(SandboxExecutor.prototype, "execute").mockImplementation(execute);
+    const input = { command: "private-command", yield_time_ms: 0 };
+    const start = () => bashTool.execute(input, ctx);
+    try {
+      const legacy = await processStartTool.execute({ command: node("console.log('private-output');process.stdin.resume()") }, ctx);
+      const legacyId = json(legacy.content).session_id;
+      const burst = await Promise.all(Array.from({ length: 12 }, start));
+      expect(burst.filter(result => result.isError)).toHaveLength(1);
+      const ids = [legacyId, ...burst.filter(result => !result.isError).map(result => json(result.content).session_id)];
+      expect(new Set(ids).size).toBe(12);
+      const spawns = vi.mocked(spawn).mock.calls.length;
+      const blocked = await processStartTool.execute({ command: node("process.exit(1)") }, ctx);
+      expect(vi.mocked(spawn).mock.calls).toHaveLength(spawns);
+      expect(execute).toHaveBeenCalledTimes(11);
+      expect(blocked.isError).toBe(true);
+      expect(blocked.content).toEqual(burst.find(result => result.isError)!.content);
+      const [message, details] = blocked.content.split("\n");
+      expect(message).toBe("E_PROCESS_SESSION_LIMIT: at most 12 running process sessions are allowed");
+      expect(json(details)).toEqual({ limit: 12, running_sessions: expect.arrayContaining(
+        ids.map(session_id => ({ session_id, status: "running" })),
+      ) });
+      expect(json(details).running_sessions).toHaveLength(12);
+      for (const { session_id } of json(details).running_sessions) {
+        expect(json((await read(session_id, 0, ctx, 0)).content).status).toBe("running");
+      }
+      finish[0]();
+      await tool("process_session").execute({ action: "read", session_id: ids[1], wait_for: "exit" }, ctx);
+      const replacement = json((await start()).content).session_id;
+      const again = await start();
+      expect(again.content).toContain(replacement);
+      expect(again.content).not.toContain(ids[1]);
+      const unbound = { ...ctx, state: { ...ctx.state, processSessionOwnerBound: false } };
+      const redacted = await processStartTool.execute({ command: node("process.exit(1)") }, unbound);
+      expect(redacted.content).toBe(message);
+    } finally {
+      localExecute.mockRestore();
+      finish.forEach(done => done());
+    }
+  }, 30000);
 
   it("finishes a short command in one call with separated stdout, stderr and exit status", async () => {
     const result = await bashTool.execute({ command: node("console.log('out');console.error('err')") }, managed());
@@ -816,7 +864,7 @@ describe("bash managed continuation", () => {
     ctx.state.commandSessionTerminal = async (result: any) => { processing = true; await barrier; return result; };
     const initial = json((await bashTool.execute({ command: node("setTimeout(()=>{console.error('failed');process.exit(7)},100)"), yield_time_ms: 0 }, ctx)).content);
     try {
-      await expect.poll(() => processing).toBe(true);
+      await expect.poll(() => processing, { timeout: terminalWaitMs }).toBe(true);
       // The OS command has failed, but its host result is not delivered yet.
       const stopping = tool("process_session").execute({ action: "stop", session_id: initial.session_id }, managed());
       release();
@@ -832,8 +880,12 @@ describe("bash managed continuation", () => {
   });
 
   it("expires the original total deadline without polling or the legacy one-minute clamp", async () => {
-    const initial = json((await bashTool.execute({ command: node("setInterval(()=>{},1000)"), timeoutMs: 100, yield_time_ms: 0 }, managed())).content);
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    const ctx = managed();
+    let terminal = false;
+    ctx.state.commandSessionTerminal = async (result: ToolResult) => { terminal = true; return result; };
+    const initial = json((await bashTool.execute({ command: node("setInterval(()=>{},1000)"), timeoutMs: 100, yield_time_ms: 0 }, ctx)).content);
+    // Observe completion independently of tool reads, including Windows process-tree cleanup.
+    await expect.poll(() => terminal, { timeout: terminalWaitMs }).toBe(true);
     const result = await read(initial.session_id);
     expect(json(result.content).status).toBe("stopped");
     expect(result.isError).toBe(true);
@@ -949,7 +1001,7 @@ describe("bash managed continuation", () => {
     const initial = json((await bashTool.execute({ command: node(script), yield_time_ms: 0 }, ctx)).content);
     if (ending === "stop") {
       await waitForProcessRead("command-owner", initial.session_id, 0, value => value.output_end >= 1200011);
-    } else await expect.poll(() => completions).toBe(1);
+    } else await expect.poll(() => completions, { timeout: terminalWaitMs }).toBe(1);
     const receive = () => ending === "stop"
       ? tool("process_session").execute({ action: "stop", session_id: initial.session_id }, managed())
       : read(initial.session_id);

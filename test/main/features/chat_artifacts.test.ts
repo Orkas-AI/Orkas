@@ -38,6 +38,41 @@ function cidDir(): string {
 }
 
 const MIN_FILES = [{ path: 'index.html', content: '<!doctype html><h1>hi</h1>' }];
+
+it('limits a task browser page to the selected artifact and keeps host files private', async () => {
+  const artifacts = await loadMod();
+  const pages = await import('../../../src/main/features/web_assist_local_page');
+  const created = await artifacts.createArtifact(UID, CID, AGENT, { files: [
+    ...MIN_FILES, { path: 'assets/data.json', content: '{"theme":"light"}' },
+    { path: 'assets/values.csv', content: 'item,count\nteam,3' },
+  ] });
+  if (!created.ok) throw new Error(created.error);
+  const { artifactId } = created;
+  const grant = pages.grantArtifactPage(UID, CID, artifactId);
+  if (!grant.ok) throw new Error(grant.error);
+  const get = (name: string, uid = UID) => pages.serveLocalPage(uid, new Request(new URL(name, grant.url)));
+  const entry = await get('index.html');
+  expect(entry.headers.get('Content-Security-Policy')).toContain('sandbox allow-scripts');
+  expect(await entry.text()).toContain('<h1>hi</h1>');
+  expect(await (await get('assets/data.json')).json()).toEqual({ theme: 'light' });
+  expect(await (await get('assets/values.csv')).text()).toContain('team,3');
+  expect(await (await get(artifacts.BRIDGE_RELPATH)).text()).toBe(artifacts.BRIDGE_JS);
+  expect((await get('index.html', 'another-user')).status).toBe(404);
+  for (const name of ['__orkas-meta.json', '__ORKAS-META.json', '__orkas/sdk.js', '..%2Fother%2Findex.html']) {
+    expect((await get(name)).ok, name).toBe(false);
+  }
+  if (process.platform !== 'win32') {
+    fs.symlinkSync('__orkas-meta.json', path.join(cidDir(), artifactId, 'alias.json'));
+    expect((await get('alias.json')).ok).toBe(false);
+  }
+  expect(pages.grantArtifactPage(UID, 'other-task', artifactId).ok).toBe(false);
+  expect(pages.grantArtifactPage(UID, CID, '../' + artifactId).ok).toBe(false);
+  fs.rmSync(path.join(cidDir(), artifactId), { recursive: true });
+  expect((await get('index.html')).ok).toBe(false);
+  expect(pages.grantArtifactPage(UID, CID, artifactId).ok).toBe(false);
+  pages.forgetLocalPages(UID);
+});
+
 it.each(['local','web'] as const)('accepts a valid base64 manifest for a %s artifact while preserving the host permission boundary',async appType=>{
   const m=await loadMod(),manifest={sdkVersion:1,capabilities:['data'],data:{version:1,tables:[]}};
   const result=await m.createArtifact(UID,CID,AGENT,{appType,files:[...MIN_FILES,{path:'orkas-app.json',content:Buffer.from(JSON.stringify(manifest)).toString('base64'),encoding:'base64'}]});

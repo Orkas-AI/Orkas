@@ -46,6 +46,9 @@ export interface VideoGenToolOpts {
   hasProducedPath?: (absPath: string) => boolean;
   /** Host-only configured service chosen on the video canvas. */
   videoRoute?: string;
+  /** Host marks a user-confirmed canvas remake or draft. */
+  canvasGeneration?: boolean;
+  requireCanvas?: boolean;
 }
 
 function allowedRoots(opts: VideoGenToolOpts): string[] {
@@ -301,6 +304,8 @@ export function createVideoGenTool(opts: VideoGenToolOpts): AgentTool {
         kind: 'video',
         requestedAbs,
         ...(typeof input.shot === 'string' ? { shot: input.shot } : {}),
+        ...(opts.canvasGeneration ? { canvas: true } : {}),
+        ...(opts.requireCanvas && !opts.canvasGeneration ? { requireReview: true, reviewTurnId: opts.turnId } : {}),
         request:{...request,...appRoute?{app_media_route:appRoute}:{}},
         referenceFiles: [...referenceImagePaths, ...referenceVideoPaths, ...Object.values(frameFiles)],
         ...(selectedRoute ? { videoProfileId: selectedRoute } : {}),

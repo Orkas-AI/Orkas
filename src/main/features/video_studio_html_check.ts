@@ -16,7 +16,7 @@ export type HtmlStructure = {
 };
 
 export type HtmlResourceRef = {
-  attr: 'src' | 'href' | 'poster' | 'style-url' | 'css-import';
+  attr: 'src' | 'href' | 'poster' | 'style-url' | 'css-import' | 'importmap' | 'import';
   ref: string;
 };
 
@@ -29,7 +29,9 @@ function decodeHtmlAttribute(value: string): string {
     .replace(/&gt;/gi, '>');
 }
 
-const legacyHtmlControls = new TextDecoder('windows-1252');
+// Numeric references 0x80-0x9F mean windows-1252. Node 24's TextDecoder returns them undecoded.
+const legacyHtmlControls = '\u20ac\x81\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\x8d\u017d\x8f'
+  + '\x90\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\x9d\u017e\u0178';
 
 function decodeHtmlText(value: string, parser: XMLParser): string {
   // Escape actual markup before using the existing parser's common HTML names.
@@ -40,7 +42,7 @@ function decodeHtmlText(value: string, parser: XMLParser): string {
     if (!digits) return reference.startsWith('&') ? reference.toLowerCase() : escapeText(reference);
     const point = digits[0].toLowerCase() === 'x' ? parseInt(digits.slice(1), 16) : Number(digits);
     const character = !point || point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff) ? '\ufffd'
-      : point >= 0x80 && point <= 0x9f ? legacyHtmlControls.decode(Uint8Array.of(point)) : String.fromCodePoint(point);
+      : point >= 0x80 && point <= 0x9f ? legacyHtmlControls[point - 0x80] : String.fromCodePoint(point);
     return escapeText(character);
   });
   return parser.parse(`<text>${text}</text>`).text;
@@ -263,4 +265,241 @@ export function extractHtmlResourceRefs(structure: HtmlStructure): HtmlResourceR
     if (tag.tagName === 'style' && tag.rawText) extractCssUrls(tag.rawText).forEach((ref) => add('style-url', ref));
   }
   return refs;
+}
+
+type JsToken = { kind: 'word' | 'string' | 'template' | 'number' | 'regex' | 'punct'; text: string };
+
+function skipQuoted(source: string, start: number): number {
+  const quote = source[start];
+  let i = start + 1;
+  while (i < source.length && source[i] !== quote && source[i] !== '\n') i += source[i] === '\\' ? 2 : 1;
+  return i + 1;
+}
+
+/** Index just past a template literal's closing backtick, and its text when it has no ${}. */
+function skipTemplate(source: string, start: number): { end: number; plain: string | null } {
+  let i = start + 1;
+  let text = '';
+  let plain = true;
+  while (i < source.length && source[i] !== '`') {
+    if (source[i] === '\\') {
+      text += source.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (source[i] === '$' && source[i + 1] === '{') {
+      plain = false;
+      let depth = 1;
+      i += 2;
+      while (i < source.length && depth > 0) {
+        const ch = source[i];
+        if (ch === '"' || ch === "'") { i = skipQuoted(source, i); continue; }
+        if (ch === '`') { i = skipTemplate(source, i).end; continue; }
+        if (ch === '{') depth += 1;
+        else if (ch === '}') depth -= 1;
+        i += 1;
+      }
+      continue;
+    }
+    text += source[i];
+    i += 1;
+  }
+  return { end: i + 1, plain: plain ? text : null };
+}
+
+const REGEX_AFTER_WORDS = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
+
+/** Enough of a JavaScript lexer to tell code from comments, strings, templates and regexes. */
+function jsTokens(source: string): JsToken[] {
+  const tokens: JsToken[] = [];
+  let i = 0;
+  while (i < source.length) {
+    const ch = source[i];
+    if (/\s/.test(ch)) { i += 1; continue; }
+    if (ch === '/' && source[i + 1] === '/') {
+      const eol = source.indexOf('\n', i);
+      i = eol < 0 ? source.length : eol;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      const end = source.indexOf('*/', i + 2);
+      i = end < 0 ? source.length : end + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const end = skipQuoted(source, i);
+      tokens.push({ kind: 'string', text: source.slice(i + 1, end - 1).replace(/\\(.)/g, '$1') });
+      i = end;
+      continue;
+    }
+    if (ch === '`') {
+      const { end, plain } = skipTemplate(source, i);
+      // A template with ${} has no fixed text; it never names a module.
+      tokens.push({ kind: 'template', text: plain ?? '' });
+      i = end;
+      continue;
+    }
+    const prev = tokens[tokens.length - 1];
+    if (ch === '/' && (!prev
+      || (prev.kind === 'punct' && !/^[)\]}]$/.test(prev.text))
+      || (prev.kind === 'word' && REGEX_AFTER_WORDS.has(prev.text)))) {
+      let j = i + 1;
+      let inClass = false;
+      while (j < source.length && source[j] !== '\n') {
+        if (source[j] === '\\') { j += 2; continue; }
+        if (source[j] === '[') inClass = true;
+        else if (source[j] === ']') inClass = false;
+        else if (source[j] === '/' && !inClass) break;
+        j += 1;
+      }
+      j += 1;
+      while (/[a-z]/i.test(source[j] || '')) j += 1;
+      tokens.push({ kind: 'regex', text: '' });
+      i = j;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < source.length && /[\w$]/.test(source[j])) j += 1;
+      tokens.push({ kind: 'word', text: source.slice(i, j) });
+      i = j;
+      continue;
+    }
+    if (/\d/.test(ch)) {
+      let j = i + 1;
+      while (j < source.length && /[\w.]/.test(source[j])) j += 1;
+      tokens.push({ kind: 'number', text: source.slice(i, j) });
+      i = j;
+      continue;
+    }
+    tokens.push({ kind: 'punct', text: ch });
+    i += 1;
+  }
+  return tokens;
+}
+
+/** The specifier of `... from '<spec>'` in a statement starting at `start`, if it has one. */
+function fromSpecifier(tokens: JsToken[], start: number): string | null {
+  for (let i = start; i < tokens.length - 1 && i < start + 400; i += 1) {
+    const token = tokens[i];
+    if (token.kind === 'punct' && token.text === ';') return null;
+    if (token.kind === 'word' && (token.text === 'import' || token.text === 'export') && i > start) return null;
+    if (token.kind === 'word' && token.text === 'from' && tokens[i + 1].kind === 'string') return tokens[i + 1].text;
+  }
+  return null;
+}
+
+/** Module specifiers a page module imports with a literal string: static imports,
+ *  re-exports and import('<literal>'). Imports that are only mentioned, in comments,
+ *  strings, templates or regexes, are not imports. */
+export function moduleImportSpecifiers(source: string): string[] {
+  const tokens = jsTokens(source);
+  const specs = new Set<string>();
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token.kind !== 'word' || (token.text !== 'import' && token.text !== 'export')) continue;
+    const prev = tokens[i - 1];
+    if (prev && prev.kind === 'punct' && prev.text === '.') continue;
+    const next = tokens[i + 1];
+    if (!next) continue;
+    if (token.text === 'import') {
+      if (next.kind === 'string') specs.add(next.text);
+      else if (next.kind === 'punct' && next.text === '(') {
+        const arg = tokens[i + 2];
+        const close = tokens[i + 3];
+        if (arg && (arg.kind === 'string' || (arg.kind === 'template' && arg.text)) && close?.kind === 'punct' && close.text === ')') specs.add(arg.text);
+      } else if (next.kind === 'word' || (next.kind === 'punct' && (next.text === '{' || next.text === '*'))) {
+        const spec = fromSpecifier(tokens, i + 1);
+        if (spec !== null) specs.add(spec);
+      }
+    } else if (next.kind === 'punct' && (next.text === '{' || next.text === '*')) {
+      const spec = fromSpecifier(tokens, i + 1);
+      if (spec !== null) specs.add(spec);
+    }
+  }
+  return [...specs];
+}
+
+/** Where a module specifier points under the page's import map, as the browser
+ *  resolves it: an exact entry, else the longest matching entry ending in "/". */
+export function resolveModuleSpecifier(spec: string, imports: Record<string, string>): string | null {
+  if (Object.prototype.hasOwnProperty.call(imports, spec)) return imports[spec];
+  if (/^(?:\.{0,2}\/|[a-z][a-z0-9+.-]*:)/i.test(spec)) return spec;
+  let prefix = '';
+  for (const key of Object.keys(imports)) {
+    if (key.endsWith('/') && spec.startsWith(key) && key.length > prefix.length) prefix = key;
+  }
+  return prefix ? imports[prefix] + spec.slice(prefix.length) : null;
+}
+
+export type ModuleScriptRefs = {
+  /** Import map targets and what inline module imports resolve to. */
+  refs: HtmlResourceRef[];
+  /** Bare specifiers the import map does not map. The browser refuses them. */
+  unresolved: string[];
+  importmapErrors: string[];
+};
+
+function scriptType(tag: HtmlStartTag): string {
+  return String(tag.attrs.type || '').trim().toLowerCase();
+}
+
+/** What a page's import maps and inline module scripts load, read from the page. */
+export function extractModuleScriptRefs(structure: HtmlStructure): ModuleScriptRefs {
+  const imports: Record<string, string> = {};
+  const refs: HtmlResourceRef[] = [];
+  const seen = new Set<string>();
+  // An import resolving to a mapped file is the same file: report it once.
+  const add = (attr: 'importmap' | 'import', ref: string) => {
+    if (!ref || seen.has(ref)) return;
+    seen.add(ref);
+    refs.push({ attr, ref });
+  };
+  const importmapErrors: string[] = [];
+  for (const tag of structure.tags) {
+    if (tag.tagName !== 'script' || scriptType(tag) !== 'importmap') continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(tag.rawText || '');
+    } catch {
+      importmapErrors.push('The <script type="importmap"> is not valid JSON, so the browser ignores it.');
+      continue;
+    }
+    const map = (parsed as { imports?: unknown } | null)?.imports;
+    if (!map || typeof map !== 'object' || Array.isArray(map)) {
+      importmapErrors.push('The <script type="importmap"> has no "imports" object.');
+      continue;
+    }
+    for (const [key, value] of Object.entries(map as Record<string, unknown>)) {
+      if (typeof value !== 'string') {
+        importmapErrors.push(`Import map entry "${key}" is not a string.`);
+        continue;
+      }
+      imports[key] = value;
+      add('importmap', value);
+    }
+  }
+  const unresolved = new Set<string>();
+  for (const tag of structure.tags) {
+    if (tag.tagName !== 'script' || scriptType(tag) !== 'module' || tag.attrs.src) continue;
+    for (const spec of moduleImportSpecifiers(tag.rawText || '')) {
+      const resolved = resolveModuleSpecifier(spec, imports);
+      if (resolved === null) unresolved.add(spec);
+      else add('import', resolved);
+    }
+  }
+  return { refs, unresolved: [...unresolved], importmapErrors };
+}
+
+/** Quoted relative file paths in page markup or script that name a file a scene can
+ *  load: models, textures, data and modules. A path built at run time is not here. */
+export function scriptAssetLiterals(text: string): string[] {
+  const out = new Set<string>();
+  const pattern = /(['"`])([^'"`\s]+?\.(?:glb|gltf|bin|hdr|exr|ktx2|png|jpe?g|webp|avif|gif|svg|json|m?js|css))\1/gi;
+  for (const match of text.matchAll(pattern)) {
+    const ref = match[2];
+    if (ref.includes('${') || ref.startsWith('/') || /^[a-z][a-z0-9+.-]*:/i.test(ref)) continue;
+    out.add(ref);
+  }
+  return [...out];
 }
