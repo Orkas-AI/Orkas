@@ -1270,8 +1270,10 @@ function _dbXyChart(kind, data) {
   if (minY === maxY) maxY = 1;
   const span = maxY - minY;
   const W = 320, H = 140, padR = 16, padT = 12, padB = 22;
-  const ticks = hasValues ? [minY, minY / 2 + maxY / 2, maxY].map(value =>
-    String(Number(value.toPrecision(4)))) : [];
+  const ticks = hasValues ? [minY, minY / 2 + maxY / 2, maxY].map(value => {
+    const rounded = Number(value.toPrecision(4));
+    return String(Number.isFinite(rounded) ? rounded : value);
+  }) : [];
   const padL = Math.max(32, ...ticks.map(label => 8 + label.length * 8));
   const innerW = W - padL - padR, innerH = H - padT - padB;
   const xOf = (i) => padL + (kind === 'bar'

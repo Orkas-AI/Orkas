@@ -133,20 +133,27 @@ describe('contexts › path safety', () => {
     expect((await loadContexts()).readContextFile(name)).toMatchObject({ ok: true, content: 'New complete procedure' });
   });
 
-  it.runIf(process.platform !== 'win32')('keeps an internal file alias and its target mode when saving text', async () => {
+  it.runIf(process.platform !== 'win32')('keeps an internal file alias and its target mode under a restrictive umask', async () => {
     writeFile('source.md', 'Original procedure');
     const target = path.join(ctxRoot(), 'source.md');
     const alias = path.join(ctxRoot(), 'alias.md');
     fs.chmodSync(target, 0o640);
     fs.symlinkSync(target, alias, 'file');
     const c = await loadContexts();
-    for (const operation of ['write', 'update', 'upload']) {
-      const body = `${operation} complete procedure`;
-      const result = operation === 'upload' ? c.uploadContextFile('alias.md', Buffer.from(body)) : operation === 'write' ? c.writeContextFile('alias.md', body) : c.updateContextFile('alias.md', body, contextEditRevision(c, 'alias.md'));
-      expect(result).toMatchObject({ ok: true });
-      expect(fs.lstatSync(alias).isSymbolicLink()).toBe(true);
-      expect(fs.readFileSync(target, 'utf8')).toBe(body);
-      expect(fs.statSync(target).mode & 0o777).toBe(0o640);
+    const priorMask = process.umask(0o077);
+    try {
+      for (const operation of ['write', 'update', 'upload']) {
+        const body = `${operation} complete procedure`;
+        const result = operation === 'upload' ? c.uploadContextFile('alias.md', Buffer.from(body)) : operation === 'write' ? c.writeContextFile('alias.md', body) : c.updateContextFile('alias.md', body, contextEditRevision(c, 'alias.md'));
+        expect(result).toMatchObject({ ok: true });
+        expect(fs.lstatSync(alias).isSymbolicLink()).toBe(true);
+        expect(fs.readFileSync(target, 'utf8')).toBe(body);
+        expect(fs.statSync(target).mode & 0o777).toBe(0o640);
+      }
+      expect(c.writeContextFile('new.md', 'New procedure')).toMatchObject({ ok: true });
+      expect(fs.statSync(path.join(ctxRoot(), 'new.md')).mode & 0o777).toBe(0o600);
+    } finally {
+      process.umask(priorMask);
     }
   });
 

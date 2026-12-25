@@ -2274,7 +2274,10 @@ function mountTab(
   });
   contents.on('did-navigate-in-page', (_event, _url, isMainFrame) => {
     if (tab.view !== view) return;
-    if (isMainFrame !== false) tab.navigationRevision = (tab.navigationRevision || 0) + 1;
+    if (isMainFrame !== false) {
+      tab.navigationRevision = (tab.navigationRevision || 0) + 1;
+      if (tab.focusRequest === 'navigating') focusRequestedPage(tab);
+    }
     tab.pendingAddressUrl = undefined;
     // Ads, widgets and embedded modules change their own address constantly.
     // That cannot change the main document's refs, so a read of it survives;
@@ -2308,6 +2311,7 @@ function mountTab(
       return;
     }
     tab.errorCode = 'page_load_failed';
+    tab.focusRequest = undefined;
     if (details?.reason !== 'clean-exit') {
       logWebAssistFailure(record.owner.webContents, 'renderer_gone', undefined, details);
     }

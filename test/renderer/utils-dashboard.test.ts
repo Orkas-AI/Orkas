@@ -35,6 +35,15 @@ function fence(spec: unknown): string {
 }
 
 describe('renderDashboard — component coverage (set A)', () => {
+  it('keeps the axis and points finite at both ends of the numeric range', () => {
+    const data = [{ x: 'Low', y: -Number.MAX_VALUE }, { x: 'High', y: Number.MAX_VALUE }];
+    const html = renderDashboard({ root: { type: 'Chart', props: { kind: 'line', data } } });
+    expect(html).not.toMatch(/NaN|Infinity/);
+    expect(html.match(/<circle /g)).toHaveLength(2);
+    const ticks = [...html.matchAll(/class="db-chart-ylabel"[^>]*>([^<]*)</g)].map(m => Number(m[1]));
+    expect(ticks).toEqual([-Number.MAX_VALUE, 0, Number.MAX_VALUE]);
+  });
+
   it('renders the root wrapper with theme data attrs', () => {
     const html = renderDashboard({ schema_version: 1, theme: { color: 'brand', style: 'card' }, root: null });
     expect(html).toMatch(/class="dashboard"/);

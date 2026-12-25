@@ -497,6 +497,36 @@ describe('Web Assist controlled connector lifecycle', () => {
   });
   afterEach(() => { electronMock.owner.emit('closed'); });
 
+  it('consumes a main-frame same-document hand-off and clears a failed navigation', async () => {
+    const { renderer } = electronMock;
+    const cid = 'c-focus-retry';
+    setActiveWebAssistConversation(renderer, cid);
+    const opened = await openWebAssist('u1', renderer, { conversationId: cid, url: 'https://example.com/start' });
+    if (!opened.ok) throw new Error('open failed');
+    const page = electronMock.page;
+    layoutWebAssist(renderer, shown);
+    page.focus.mockClear();
+    vi.spyOn(page, 'loadURL').mockResolvedValue(undefined);
+
+    const url = 'https://example.com/start#section';
+    expect(await navigateWebAssistTo(renderer, { tabId: opened.tab_id, url })).toMatchObject({ ok: true });
+    page.emit('did-navigate-in-page', {}, url, false);
+    expect(page.focus).not.toHaveBeenCalled();
+    page.emit('did-navigate-in-page', {}, url, true);
+    page.emit('did-navigate');
+    expect(page.focus).toHaveBeenCalledTimes(1);
+
+    page.focus.mockClear();
+    expect(navigateWebAssist(renderer, 'reload')).toMatchObject({ ok: true });
+    page.emit('did-fail-load', {}, -105, '', url, true);
+    page.emit('did-navigate');
+    expect(page.focus).not.toHaveBeenCalled();
+
+    expect(navigateWebAssist(renderer, 'reload')).toMatchObject({ ok: true });
+    page.emit('did-navigate');
+    expect(page.focus).toHaveBeenCalledTimes(1);
+  });
+
   it('returns path-based recovery without opening a native picker or extending upload grants', async () => {
     const cid = 'c-picker-free';
     bindWebAssistConversation('u1', cid, electronMock.renderer);

@@ -176,6 +176,18 @@ describe('local_agents/backends/opencode › mapOpencodeEvent', () => {
     expect((r?.event as any).output).toBe('{"hits":4}');
   });
 
+  it('keeps attachments from a failed tool out of generated media', () => {
+    const r = mapOpencodeEvent({ type: 'tool_use', part: {
+      tool: 'image_generate', callID: 'failed-1', state: {
+        status: 'error', error: 'generation failed',
+        attachments: [{ type: 'file', mime: 'image/png', url: 'data:image/png;base64,AAAA' }],
+      },
+    } });
+    expect(r?.events ?? [r?.event]).toEqual([
+      expect.objectContaining({ type: 'tool-event', callId: 'failed-1', phase: 'result', isError: true }),
+    ]);
+  });
+
   it('keeps an error receipt without scheduling its attached screenshot for publication', () => {
     const result = mapOpencodeEvent({ type: 'tool_use', part: {
       tool: 'image_generate', callID: 'failed', state: {

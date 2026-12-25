@@ -166,6 +166,32 @@ describe('local_agents/spawn-command', () => {
     }
   });
 
+  it('starts a real CLI child without passing the app binary to its project build', async () => {
+    const resources = path.join(os.tmpdir(), 'example packaged app', 'resources');
+    const bundled = path.join(resources, 'app.asar.unpacked', 'node_modules', '@esbuild',
+      process.platform + '-' + process.arch, process.platform === 'win32' ? 'esbuild.exe' : 'bin/esbuild');
+    const original = Object.getOwnPropertyDescriptor(process, 'resourcesPath');
+    Object.defineProperty(process, 'resourcesPath', { value: resources, configurable: true });
+    try {
+      const child = spawnCli(TEST_NODE, ['-p', 'JSON.stringify(process.env.ESBUILD_BINARY_PATH ?? null)'], os.tmpdir(),
+        { ...process.env, ESBUILD_BINARY_PATH: bundled });
+      let output = '';
+      let stderr = '';
+      child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
+      child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('close', resolve);
+      });
+      expect(exitCode, stderr).toBe(0);
+      expect(stderr).toBe('');
+      expect(JSON.parse(output)).toBeNull();
+    } finally {
+      if (original) Object.defineProperty(process, 'resourcesPath', original);
+      else Reflect.deleteProperty(process, 'resourcesPath');
+    }
+  });
+
   it('synchronizes POSIX PWD with the explicit child working directory', () => {
     const env = buildCliSpawnEnv(
       '/usr/local/bin/opencode',

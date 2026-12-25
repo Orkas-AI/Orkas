@@ -123,8 +123,13 @@ describe('project_files › explicit versioned replacement', () => {
     expect(await files.readProjectTextFile('u1', 'p1', 'procedure.md')).toMatchObject({ content: 'Current complete procedure' });
     expect(fs.readdirSync(path.dirname(target)).filter(n => n.startsWith('procedure.md'))).toEqual(['procedure.md']);
     expect(enqueueCalls).toHaveLength(enqueueCount);
-    expect(await files.updateProjectTextFile('u1', 'p1', 'procedure.md', 'New complete procedure', editRevision)).toMatchObject({ ok: true });
-    if (process.platform !== 'win32') expect(fs.statSync(target).mode & 0o777).toBe(0o640);
+    const priorMask = process.platform === 'win32' ? undefined : process.umask(0o077);
+    try {
+      expect(await files.updateProjectTextFile('u1', 'p1', 'procedure.md', 'New complete procedure', editRevision)).toMatchObject({ ok: true });
+      if (priorMask !== undefined) expect(fs.statSync(target).mode & 0o777).toBe(0o640);
+    } finally {
+      if (priorMask !== undefined) process.umask(priorMask);
+    }
     vi.resetModules();
     expect(await (await import('../../../src/main/features/project_files')).readProjectTextFile('u1', 'p1', 'procedure.md')).toMatchObject({ content: 'New complete procedure' });
   });

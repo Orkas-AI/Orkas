@@ -180,6 +180,7 @@ describe('local_agents/public-output', () => {
     it.each([
       ['报告 (1).pdf', '<报告 (1).pdf>'],
       ['报告 (1).pdf', '报告%20(1).pdf'],
+      ['report(draft.pdf', '<report(draft.pdf>'],
       ['archive(2026)/report(v2(1)).pdf', 'archive(2026)/report(v2(1)).pdf'],
     ])('selects only the legacy output %s linked as %s', (name, destination) => {
       const report = path.join(workingDir, name);

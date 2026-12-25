@@ -71,6 +71,12 @@ function codexCitationPathIdentity(rawPath: string): string {
 // to the destination, and earlier links on the same line stay untouched.
 function trailingLinkDestination(text: string): string | null {
   if (!text.endsWith(')')) return null;
+  if (text.endsWith('>)')) {
+    const opening = text.lastIndexOf('<', text.length - 3);
+    if (opening > 0 && text[opening - 1] === '(' && /\[[^\[\]\n]+\]$/u.test(text.slice(0, opening - 1))) {
+      return text.slice(opening, -1);
+    }
+  }
   let depth = 1;
   for (let i = text.length - 2; i >= 0; i--) {
     if (text[i] === ')') depth++;

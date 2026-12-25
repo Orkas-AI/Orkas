@@ -4,11 +4,15 @@
 
 Orkas là ứng dụng desktop đa tác tử mã nguồn mở (MIT), ưu tiên cục bộ — một trợ lý AI làm việc như một đội. Hãy cho **Commander** biết bạn cần gì: Commander tự hoàn thành nhiều tác vụ, còn với công việc lớn hơn, Commander lên kế hoạch các bước và huy động các tác tử chuyên môn cùng với các tác tử lập trình và tác tử cá nhân mà bạn đang dùng — **Claude Code, Codex, OpenCode, OpenClaw và Hermes-Agent** — để cùng nhau thực hiện.
 
-Orkas được xây dựng để giữ cho dự án luôn tiến triển, chứ không chỉ trả lời một câu lệnh. Một **dự án** lưu giữ mục tiêu, quy tắc, bộ nhớ và tệp, nên mỗi cuộc trò chuyện mới đều tiếp tục từ chỗ cuộc trò chuyện trước dừng lại. Danh sách **Cần làm** chia việc giữa con người và tác tử, **Tự động tiến hành** cho phép đội tự nhận việc cần làm tiếp theo, và **tự động hóa theo lịch** lặp lại công việc thường kỳ theo giờ, ngày, tuần hoặc tháng. Mọi dữ liệu của bạn đều nằm trên máy tính của bạn, và công việc hoàn tất sẽ được gửi lại để bạn xem xét — nhờ đó bạn có thể yên tâm giao cho Orkas những công việc thường xuyên của doanh nghiệp mình.
+Orkas được xây dựng để giữ cho dự án luôn tiến triển, chứ không chỉ trả lời một câu lệnh. Một **dự án** lưu giữ mục tiêu, quy tắc, bộ nhớ và tệp, nên mỗi cuộc trò chuyện mới đều tiếp tục từ chỗ cuộc trò chuyện trước dừng lại. Danh sách **Cần làm** chia việc giữa con người và tác tử, **Tự động tiến hành** cho phép đội tự nhận việc cần làm tiếp theo, và **tự động hóa theo lịch** lặp lại công việc thường kỳ theo giờ, ngày, tuần hoặc tháng. Trong bản cài đặt, nhiều đồng đội còn có thể cùng làm một tác vụ, mỗi người với các tác tử của riêng mình, trong cùng một luồng trò chuyện. Dữ liệu của bạn vẫn nằm trên máy tính của bạn trừ khi bạn chọn đồng bộ hoặc chia sẻ, và công việc hoàn tất sẽ được gửi lại để bạn xem xét — nhờ đó bạn có thể yên tâm giao cho Orkas những công việc thường xuyên của doanh nghiệp mình.
 
 **[⬇ Tải Orkas cho macOS & Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** — miễn phí, kèm tín dụng khởi đầu cho mô hình Orkas tích hợp sẵn, nên bạn không cần khóa API để bắt đầu. Muốn dùng khóa của riêng bạn? Claude · OpenAI · Gemini · DeepSeek · Kimi · GLM · Qwen · MiniMax · Doubao, hoặc một endpoint cục bộ tương thích OpenAI.
 
 [![Download for macOS & Windows](https://img.shields.io/badge/Download-macOS%20%26%20Windows-5b57d6?style=for-the-badge)](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)
+
+- **Bộ cài ứng dụng máy tính** · Orkas (macOS · Windows) — [`.dmg` / `.exe` ↗](https://github.com/Orkas-AI/Orkas/releases)
+- **[Mã nguồn VideoStudio](https://github.com/Orkas-AI/Orkas-VideoStudio#install)** — dùng với Claude Code hoặc Codex
+- **Dự án mẫu (ZIP)** — [Tàu hỏa ven biển](https://orkas.ai/blog/gpt-63-astra-video-tutorial/) · [Quảng cáo nước hoa](https://orkas.ai/blog/gpt-63-astra-perfume-ad/) — Đây là tệp thực hành, không phải bộ cài.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/Orkas-AI/Orkas?style=flat&logo=github&label=Stars&color=yellow)](https://github.com/Orkas-AI/Orkas/stargazers)
@@ -35,6 +39,17 @@ https://github.com/user-attachments/assets/4f8b16c8-a192-45a4-b19f-80e8d02c3dab
 - **Tệp Word, Excel, PowerPoint và PDF** — OfficeWorker
 - **Công việc thương mại điện tử** — nghiên cứu sản phẩm, tin đăng sản phẩm, phân tích đánh giá, phân tích doanh số và thay đổi danh mục, do năm tác tử thương mại điện tử đảm nhận
 - **Công việc phức tạp cần nhiều tác tử** — Commander chia nhỏ công việc, giao từng phần cho đúng tác tử rồi tổng hợp kết quả; ví dụ, một nghiên cứu thị trường được chuyển thành báo cáo, bộ slide và video ra mắt
+
+**Một quán cà phê gần Yosemite chỉ có hai buổi sáng để bán thử phần ăn sáng cho khách đi bộ đường dài. Nên chọn tháng 9 hay tháng 10?** Quán cà phê là giả định. Orkas đã tạo các tệp tiếng Trung sau đây từ một bảng thống kê công khai về lượt khách đến công viên.
+
+[Báo cáo có trích nguồn](./examples/yosemite-breakfast/research.md) · [Bản trình chiếu có thể chỉnh sửa (PPTX)](./examples/yosemite-breakfast/breakfast.pptx) · [Video ngắn (MP4)](./examples/yosemite-breakfast/breakfast.mp4) + [Phụ đề (SRT)](./examples/yosemite-breakfast/breakfast.srt) · [Quy trình thực hiện và các bước cần người kiểm tra](./examples/yosemite-breakfast/README.md)
+
+<details>
+<summary>Xem cuộc trò chuyện của chủ quán với bốn tác nhân AI</summary>
+
+[![Ví dụ phối hợp trong Orkas. Commander điều phối việc nghiên cứu, làm slide và video ngắn về đợt bán thử suất ăn sáng.](./examples/yosemite-breakfast/chat/vi.png)](./examples/yosemite-breakfast/chat/vi.png)
+
+</details>
 
 Ứng dụng có sẵn 16 tác tử chuyên môn, mỗi tác tử có kỹ năng, bộ nhớ và công cụ riêng. Khám phá 30+ tác tử trong [kho tác tử](https://orkas.ai/views/marketplace/gs/agents/?source=gh-orkas), hoặc mô tả vai trò bạn cần và Commander sẽ tạo một tác tử tùy chỉnh cho bạn.
 
@@ -83,12 +98,12 @@ Một tác vụ là khởi đầu tốt. Orkas được xây dựng cho những 
 - **Dự án** — mục tiêu & quy tắc, bộ nhớ và tệp là điểm xuất phát cho mọi cuộc trò chuyện trong dự án, nên bạn không bao giờ phải giải thích lại từ đầu.
 - **Cần làm và Tự động tiến hành** — mỗi dự án có một danh sách việc cần làm cho cả con người và tác tử; khi bật Tự động tiến hành, đội sẽ tự nhận mục tiếp theo và gửi lại công việc đã hoàn tất để bạn xem xét.
 - **Tự động hóa theo lịch** — chạy bất kỳ tác vụ nào theo giờ, ngày, tuần hoặc tháng. Orkas chạy trên máy tính của bạn. Từ v1.9, khi máy tính thoát chế độ ngủ hoặc Orkas khởi động, mỗi tự động hóa sẽ chạy bù lần chạy bị lỡ gần nhất trong vòng 12 giờ qua.
-- **Trình kết nối** — Gmail, Google Calendar, Sheets và Drive, Notion, Slack, Shopify, Stripe và nhiều dịch vụ khác. Theo mặc định, Orkas sẽ hỏi bạn trước khi gửi, đăng hoặc xóa bất cứ thứ gì.
+- **Trình kết nối** — Gmail, Google Calendar, Sheets và Drive, Google Search Console, Notion, Slack, Shopify, Stripe và nhiều dịch vụ khác. Theo mặc định, Orkas sẽ hỏi bạn trước khi gửi, đăng hoặc xóa bất cứ thứ gì.
 - **Ứng dụng** — mô tả một công cụ và Orkas sẽ xây dựng nó thành một ứng dụng cục bộ ngay trong ứng dụng desktop. Trong bản cài đặt, các gói trả phí còn có thể xuất bản nó thành ứng dụng web với liên kết công khai.
-- **Dự án dùng chung** *(bản cài đặt)* — mời đồng đội hoặc trợ lý ảo (VA), và giao từng việc cần làm cho một người hoặc một tác tử.
+- **Dự án và tác vụ dùng chung** *(bản cài đặt)* — mời đồng đội hoặc trợ lý ảo (VA), giao từng việc cần làm cho một người hoặc một tác tử, và thêm đồng đội vào một tác vụ để mỗi người làm việc cùng các tác tử của riêng mình trong cùng một luồng trò chuyện.
 
 > [!NOTE]
-> Dự án dùng chung, đồng bộ đám mây và xuất bản ứng dụng web chỉ có trong bản cài đặt — bản mã nguồn mở chưa hỗ trợ các tính năng này. Để sử dụng, hãy **[tải Orkas cho macOS & Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** (miễn phí, kèm tín dụng khởi đầu để bắt đầu).
+> Dự án dùng chung, đồng bộ đám mây và xuất bản ứng dụng web chỉ có trong bản cài đặt — bản mã nguồn mở chưa hỗ trợ các tính năng này. Để sử dụng, hãy **[tải Orkas cho macOS & Windows](https://orkas.ai/download/?source=gh-orkas&entry_point=github_readme&download=1)** (miễn phí, kèm tín dụng khởi đầu).
 
 Nhập bằng giọng nói cũng hoạt động trong bản chạy từ mã nguồn. Hãy cấu hình **Orkas API Key** trong **Cài đặt → Mô hình**, rồi nhấp vào biểu tượng micrô bên cạnh ô soạn tin. Cho phép truy cập micrô khi được hỏi. Âm thanh được gửi đến Orkas để nhận dạng và dùng tín dụng Orkas của chủ sở hữu khóa. Nhấp lần nữa để dừng, xem lại văn bản rồi tự gửi đi. Nếu bạn đã từ chối quyền truy cập, hãy bật micrô trong phần cài đặt hệ thống.
 
@@ -133,6 +148,8 @@ Liên kết tải xuống sẽ nhận diện hệ điều hành của bạn và 
 - **Nội dung marketing** — video ra mắt, trang sản phẩm, bài đăng và bản tin theo giọng văn của bạn. [Viết nội dung](https://orkas.ai/use/content-writing/?source=gh-orkas) · [Video](https://orkas.ai/use/make-videos/?source=gh-orkas)
 - **Vận hành cửa hàng** — báo cáo doanh số hằng tuần, trả lời đánh giá, tin đăng sản phẩm và theo dõi đối thủ. [Thương mại điện tử](https://orkas.ai/use/ecommerce/?source=gh-orkas)
 - **Nghiên cứu và báo cáo** — báo cáo và bộ slide có dẫn nguồn, theo yêu cầu hoặc hằng tuần. [Nghiên cứu](https://orkas.ai/use/researchers/?source=gh-orkas) · [Phân tích dữ liệu](https://orkas.ai/use/data-analysis/?source=gh-orkas)
+- **Phân tích dữ liệu Google Search Console bằng AI** — [Kết nối Google Search Console](https://orkas.ai/blog/google-search-console-mcp/?source=gh-orkas#orkas) trong Orkas với quyền chỉ đọc mà không cần cấu hình máy chủ MCP riêng. Hãy nhờ Commander phân tích biến động lưu lượng truy cập từ tìm kiếm hoặc nhờ SeoGeoAgent xác định các trang cần ưu tiên tối ưu. Nếu dùng Claude Code, bạn cũng có thể nhờ công cụ này kiểm tra và chỉnh sửa mã nguồn trang web. [Xem ví dụ phân tích SEO](https://orkas.ai/blog/google-search-console-mcp/?source=gh-orkas#audit)
+  > Trong 28 ngày qua, những trang nào có nhiều lượt hiển thị nhưng không có lượt nhấp nào? Tôi nên tối ưu những trang nào trước và vì sao?
 - **Trò chuyện với tài liệu của bạn** — câu trả lời dựa trên chính các tệp của bạn, kèm trích dẫn dẫn về đúng đoạn nguồn. [Trò chuyện với tài liệu](https://orkas.ai/use/chat-with-documents/?source=gh-orkas)
 - **Công việc cho khách hàng** — tóm tắt cuộc họp, báo cáo khách hàng hằng tháng và bộ slide cập nhật theo mẫu của bạn. [Mẫu báo cáo khách hàng hằng tháng](https://orkas.ai/blog/monthly-client-report-template/?source=gh-orkas)
 - **Ra mắt sản phẩm** — landing page, sửa lỗi kèm kiểm thử, nhật ký thay đổi và bài đăng ra mắt. [Nhà phát triển](https://orkas.ai/use/developers/?source=gh-orkas)
@@ -257,13 +274,22 @@ Bản chạy từ mã nguồn có thể chạy hoàn toàn ngoại tuyến với
 Không — Orkas chạy trên máy tính của bạn, nên Tự động tiến hành và tự động hóa cần máy tính đang bật, không ở chế độ ngủ và Orkas đang chạy. Từ v1.9, khi máy tính thoát chế độ ngủ hoặc Orkas khởi động, mỗi tự động hóa sẽ chạy bù lần chạy bị lỡ gần nhất trong vòng 12 giờ qua.
 
 **Tôi có thể xây dựng và xuất bản ứng dụng không?**
-Có. Ứng dụng cục bộ chạy bên trong Orkas là miễn phí. Xuất bản ứng dụng web ra một liên kết công khai cần gói trả phí (Lite 5, Pro 8, Max 15 ứng dụng), và ứng dụng web đã xuất bản không có đủ mọi khả năng sẵn có bên trong Orkas.
+Có. Ứng dụng cục bộ chạy bên trong Orkas là miễn phí. Xuất bản ứng dụng web ra một liên kết công khai cần gói trả phí, và ứng dụng web đã xuất bản không có đủ mọi khả năng sẵn có bên trong Orkas. [Bảng giá →](https://orkas.ai/pricing/?source=gh-orkas)
 
 **Tôi có cần tài khoản Orkas không?**
 Ứng dụng desktop dạng bản cài đặt sẽ yêu cầu bạn đăng nhập khi khởi chạy lần đầu. Bản chạy từ mã nguồn trong kho này hoàn toàn không có lớp tài khoản — ứng dụng khởi động thẳng vào giao diện chính.
 
 **Orkas có thể điều khiển Claude Code và các tác tử CLI khác không?**
 Có. Orkas có thể điều khiển năm tác tử CLI bên ngoài dưới dạng tiến trình con cục bộ — các tác tử lập trình Claude Code, Codex và OpenCode, cùng các tác tử cá nhân OpenClaw và Hermes-Agent — và tích hợp các dự án mã nguồn mở như HyperFrames, tất cả đều được điều khiển từ cùng một cuộc trò chuyện.
+
+**Hai người có thể cùng làm một tác vụ AI hoặc cùng dùng Claude Code không?**
+Claude Code và Codex không cho hai người cùng điều khiển một phiên: liên kết chia sẻ của chúng ở chế độ chỉ đọc, nên mỗi người phải chạy phiên của riêng mình. Trong bản cài đặt Orkas, hãy thêm đồng đội vào một tác vụ trong dự án dùng chung, rồi cả hai sẽ viết trong cùng một luồng trò chuyện, đính kèm tệp và gọi tác tử bằng @. Tác tử của mỗi người, kể cả Claude Code, Codex, OpenClaw hay Hermes-Agent của riêng họ, chạy trên máy tính của chính người đó, bằng thông tin đăng nhập, khóa hoặc tín dụng của người đó, và trước tiên sẽ đọc phần trò chuyện gần đây của tác vụ, nên có thể tiếp nối những gì đồng đội của bạn và tác tử của họ đã làm. Tác vụ vẫn ở chế độ riêng tư cho đến khi bạn thêm ai đó. [Cách chia sẻ phiên Claude Code với nhóm →](https://orkas.ai/blog/share-claude-code-session/?lang=vi&source=gh-orkas)
+
+**Làm sao chia sẻ cuộc trò chuyện AI với đồng nghiệp mà không phải dùng chung tài khoản?**
+Đừng dùng chung thông tin đăng nhập. Mỗi người đăng nhập bản cài đặt bằng tài khoản Orkas miễn phí của riêng mình. Mời đồng đội vào dự án dùng chung, rồi thêm họ vào tác vụ: họ sẽ thấy toàn bộ cuộc trò chuyện cùng các tệp được chia sẻ trong đó, và tiếp tục bằng tác tử của riêng họ. [Bảng giá →](https://orkas.ai/pricing/?source=gh-orkas) [Hai người cùng dùng ChatGPT hoặc Claude mà không chia sẻ tài khoản →](https://orkas.ai/blog/chatgpt-claude-account-sharing/?lang=vi&source=gh-orkas)
+
+**Nhiều người có thể dùng chung OpenClaw hoặc Hermes-Agent không?**
+Cả hai đều có thể nhận yêu cầu từ nhiều người được cho phép trong một nhóm Telegram, Discord hoặc Slack, nhưng mọi người được cho phép đều dùng chung công cụ, khóa và bộ nhớ của tác tử, và cả hai dự án đều khuyên mỗi người một tác tử khi cần tách biệt người dùng với nhau. Trong Orkas, mỗi người chạy OpenClaw hoặc Hermes-Agent của riêng mình trên máy tính của mình, và tác vụ dùng chung là nơi mọi người cùng tác tử của họ gặp nhau. Không ai có thể chạy tác tử của thành viên khác hay dùng khóa của họ; chỉ tin nhắn và tệp được đăng trong tác vụ mới được chia sẻ. [Thiết lập OpenClaw và Hermes cho nhiều người dùng →](https://orkas.ai/blog/openclaw-multi-user/?lang=vi&source=gh-orkas)
 
 **Orkas khác gì so với Claude Code / Codex / CrewAI / LangChain?**
 Claude Code và Codex là các tác tử lập trình — Orkas chạy cả hai như thành viên trong đội của mình, nên bạn không phải chọn một trong hai; CrewAI và LangChain là các framework lấy mã làm trọng tâm. Orkas là ứng dụng desktop mã nguồn mở, nơi Commander điều phối một đội tác tử chuyên môn cùng các tác tử CLI của bạn, với bất kỳ nhà cung cấp mô hình nào, và giữ dữ liệu cùng khóa ở máy cục bộ. Xem [các so sánh đầy đủ](https://orkas.ai/compare/?source=gh-orkas).
@@ -272,7 +298,7 @@ Claude Code và Codex là các tác tử lập trình — Orkas chạy cả hai 
 macOS 12+ (Apple Silicon và Intel) và Windows 10+ có trình cài đặt đóng gói sẵn. Linux x64/arm64 với glibc 2.34+ hiện chạy từ mã nguồn, chưa có trình cài đặt. Tính năng chép lời giọng nói cục bộ được hỗ trợ trên Linux thông qua runtime whisper.cpp đã ghim phiên bản, được chuẩn bị trong lần khởi chạy đầu tiên. Alpine và các bản phân phối dựa trên musl khác không được hỗ trợ. Quá trình khởi tạo từ mã nguồn cần Node 22.12+; Python 3 và bộ công cụ build C/C++ chỉ cần khi một gói npm native không có bản dựng sẵn tương thích và phải build lại cục bộ.
 
 **Orkas có miễn phí và mã nguồn mở không?**
-Có — ứng dụng được cấp phép MIT và miễn phí sử dụng. Bản cài đặt có sẵn tín dụng khởi đầu cho mô hình Orkas tích hợp sẵn; các gói trả phí từ $11.99/tháng bổ sung tín dụng hằng tháng, đồng bộ đám mây, thêm dự án dùng chung và xuất bản ứng dụng. Khi dùng khóa riêng, việc sử dụng mô hình do nhà cung cấp của bạn tính phí; Orkas không cộng thêm phí chênh lệch. [Bảng giá →](https://orkas.ai/pricing/?source=gh-orkas)
+Có — ứng dụng được cấp phép MIT và miễn phí sử dụng. Bản cài đặt có sẵn tín dụng khởi đầu cho mô hình Orkas tích hợp sẵn; các gói trả phí bổ sung tín dụng hằng tháng, đồng bộ đám mây, thêm dự án dùng chung và xuất bản ứng dụng. Khi dùng khóa riêng, việc sử dụng mô hình do nhà cung cấp của bạn tính phí; Orkas không cộng thêm phí chênh lệch. [Bảng giá →](https://orkas.ai/pricing/?source=gh-orkas)
 
 ---
 

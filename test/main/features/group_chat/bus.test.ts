@@ -6506,6 +6506,11 @@ describe('group_chat bus › enqueue routing + persistence', () => {
         }
       }
       expect(await sessions.getBinding(TEST_UID, cid, AGENT_ID, 'codex')).toEqual(current);
+
+      cliRunMock.nextResult = { runId: 'follow-up', status: 'completed', output: 'Continuing recent work.', sessionId: 'newer-thread' };
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: [AGENT_ID], text: 'Continue the current conversation.' });
+      await waitForQuiescent(TEST_UID, cid);
+      expect(cliRunMock.calls[2].resumeSessionId).toBe('newer-thread');
     });
 
   it('does not mark a fresh user-message slash session as durably bootstrapped', async () => {
