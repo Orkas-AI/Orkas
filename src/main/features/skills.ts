@@ -2332,7 +2332,7 @@ export async function createFromDir(
     return { ok: false, code: 'import_path_not_absolute', error: t('skills.errors.path_not_absolute') };
   }
   let realSrc: string;
-  try { realSrc = fs.realpathSync(srcDir); }
+  try { realSrc = fs.realpathSync.native(srcDir); }
   catch { return { ok: false, code: 'import_source_unavailable', error: t('errors.dir_not_exists') }; }
 
   let st: fs.Stats;

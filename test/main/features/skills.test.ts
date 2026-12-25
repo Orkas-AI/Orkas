@@ -2429,7 +2429,10 @@ describe('skills › selected batch package import', () => {
     return dir;
   }
 
-  it.each([false, true])('keeps native path identity across legacy aliases; source redirected=%s', async redirected => {
+  it.each([
+    { route: 'package', redirected: false }, { route: 'package', redirected: true },
+    { route: 'directory', redirected: false }, { route: 'directory', redirected: true },
+  ])('keeps native path identity across legacy aliases for $route with redirected=$redirected', async ({ route, redirected }) => {
     const dir = skill('selected', 'selected', 1);
     const nativeRealpath = fs.realpathSync.native;
     const legacyRealpath = fs.realpathSync;
@@ -2445,10 +2448,17 @@ describe('skills › selected batch package import', () => {
       return typeof resolved === 'string' && (resolved === canonicalSource || resolved.startsWith(canonicalSource + path.sep))
         ? alias + resolved.slice(canonicalSource.length) : resolved;
     }) as typeof fs.realpathSync);
-    Object.assign(legacy, { native: nativeRealpath });
+    Object.assign(legacy, { native: (value: fs.PathLike, options?: any) => {
+      const resolved = nativeRealpath(value, options);
+      if (route === 'directory' && redirected && resolved === path.join(canonicalSource, 'selected', 'SKILL.md')) {
+        redirectObserved = true;
+        return path.join(canonicalSource, 'other', 'SKILL.md');
+      }
+      return resolved;
+    } });
     syncBuiltinESMExports();
     const canonical = vi.spyOn(fs.promises, 'realpath').mockImplementation((async (value: fs.PathLike, options?: any) => {
-      if (redirected && String(value) === nativeRealpath(dir)) {
+      if (route === 'package' && redirected && String(value) === nativeRealpath(dir)) {
         redirectObserved = true;
         return canonicalSource;
       }
@@ -2457,7 +2467,10 @@ describe('skills › selected batch package import', () => {
     syncBuiltinESMExports();
     try {
       const s = await loadSkills();
-      const result = await s.importSkillPackageFromPath(source, { all: true });
+      if (route === 'directory' && redirected) expectTestLog({ level: 'warn', message: /Skill package install failed/ });
+      const result = route === 'directory'
+        ? await s.createFromDir(null, null, source)
+        : await s.importSkillPackageFromPath(source, { all: true });
       expect(result.ok, JSON.stringify(result)).toBe(!redirected);
       if (redirected) {
         expect(redirectObserved).toBe(true);
