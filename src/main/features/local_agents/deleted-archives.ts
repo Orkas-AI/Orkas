@@ -49,7 +49,10 @@ async function deletionProof(uid: string) {
   }
   const retained = await readRetainedConversationIds(uid, observe);
   for (const name of stamp(moves) ? fs.readdirSync(moves) : []) {
-    if (name.endsWith('.json')) retained.add(name.slice(0, -5));
+    if (name.endsWith('.json')) {
+      observe(path.join(moves, name));
+      retained.add(name.slice(0, -5));
+    }
   }
   const deleted = new Map<string, number>();
   for (const dir of roots) {
@@ -108,9 +111,15 @@ export async function purgeDeletedArchives(uid: string, batch: FinishedArchive[]
     if (proof?.uid !== uid || !proof.unchanged()) {
       proof = await deletionProof(uid);
       // Recheck foreground activity after the potentially slow ownership scan.
-      return proof?.deleted.size ? 'prepared' : null;
+      // A negative inventory is valid for this sweep only. In particular,
+      // Windows can retain the directory timestamp after a move is repaired.
+      if (!proof?.deleted.size) {
+        proof = undefined;
+        return null;
+      }
+      return 'prepared';
     }
-    const ready: Array<{ dir: string; version: string }> = [];
+    const ready: Array<{ dir: string; version: string; cid: string }> = [];
     for (const run of batch) {
       const deletedAt = proof.deleted.get(run.cid);
       if (!deletedAt || run.ended > deletedAt || !isLocalAgentRunId(run.runId)) continue;
@@ -118,14 +127,17 @@ export async function purgeDeletedArchives(uid: string, batch: FinishedArchive[]
         const dir = localAgentRunDir(uid, run.runId);
         const version = stamp(path.join(dir, 'meta.json'));
         const now = finishedArchive(await readRunArchiveMeta(uid, run.runId));
-        if (now && now.cid === run.cid && now.ended === run.ended) ready.push({ dir, version });
+        if (now && now.cid === run.cid && now.ended === run.ended) ready.push({ dir, version, cid: run.cid });
       } catch { /* Keep incomplete archives. */ }
     }
     if (!ready.length) return 0;
     if (!proof.unchanged()) return null;
     let removed = 0;
-    for (const { dir, version } of ready) {
-      try { if (removeArchive(dir, version)) removed++; }
+    for (const { dir, version, cid } of ready) {
+      try {
+        if (stamp(path.join(userConversationMovesDir(uid), cid + '.json'))) continue;
+        if (removeArchive(dir, version)) removed++;
+      }
       catch { /* A busy or replaced file is left for the next idle sweep. */ }
     }
     return removed;

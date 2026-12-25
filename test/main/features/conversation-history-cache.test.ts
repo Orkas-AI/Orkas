@@ -270,7 +270,7 @@ it('keeps CLI directories behind links, legacy recovery batches and a replaced a
   }
 });
 
-it.each(['source', 'index', 'recycle', 'running'])('rechecks %s between CLI directory cleanup batches', async change => {
+it.each(['source', 'index', 'recycle', 'move', 'running'])('rechecks %s between CLI directory cleanup batches', async change => {
   const { run, sweep, drain, global, paths, index } = await deletedRunFixture();
   const dirs = Array.from({ length: 45 }, (_, i) => run(i));
   const iterator = sweep();
@@ -284,6 +284,11 @@ it.each(['source', 'index', 'recycle', 'running'])('rechecks %s between CLI dire
   if (change === 'source') fs.writeFileSync(path.join(global, 'deleted.jsonl'), 'restored');
   if (change === 'index') fs.writeFileSync(index, JSON.stringify([{ conversation_id: 'deleted' }]));
   if (change === 'recycle') fs.mkdirSync(path.join(paths.userRecycleDir(TEST_UID), 'new'), { recursive: true });
+  if (change === 'move') {
+    const moves = paths.userConversationMovesDir(TEST_UID);
+    fs.mkdirSync(moves, { recursive: true });
+    fs.writeFileSync(path.join(moves, 'deleted.json'), '{}');
+  }
   if (change === 'running') for (const dir of pending) fs.writeFileSync(path.join(dir, 'meta.json'), '{}');
   expect(await drain(iterator)).toBe(0);
   for (const dir of pending) expect(fs.readFileSync(path.join(dir, 'events.jsonl'), 'utf8')).toBe('preserve');
