@@ -2672,7 +2672,7 @@ describe('chat_attachments › buildAttachmentManifest', () => {
   });
 
   it('delivers valid AVIF pixels stored under a PNG attachment name without modifying the source', async () => {
-    const { default: sharp } = await import('sharp');
+    const { default: sharp } = await import('../../helpers/fixture-sharp');
     const bytes = await sharp({ create: { width: 80, height: 40, channels: 3, background: '#2050a0' } })
       .avif({ lossless: true }).toBuffer();
     const m = await loadMod();
@@ -2727,7 +2727,7 @@ describe('chat_attachments › buildAttachmentManifest', () => {
     });
     const png: Buffer = await source.getBuffer('image/png');
     const input = format === 'webp'
-      ? await (await import('sharp')).default(png).webp({ lossless: transparent }).toBuffer()
+      ? await (await import('../../helpers/fixture-sharp')).default(png).webp({ lossless: transparent }).toBuffer()
       : png;
     const name = `reference.${format}`;
     const m = await loadMod();

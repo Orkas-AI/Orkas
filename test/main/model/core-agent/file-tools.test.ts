@@ -1365,7 +1365,7 @@ describe('file-tools › ZIP attachments', () => {
     const { tools, wsDir } = await buildTools();
     const file = path.join(wsDir, 'work.zip');
     const zip = new AdmZip();
-    const { default: sharp } = await import('sharp');
+    const { default: sharp } = await import('../../../helpers/fixture-sharp');
     zip.addFile('a.png', await sharp({ create: { width: 24, height: 15, channels: 3, background: 'blue' } }).png().toBuffer());
     zip.addFile('note.docx', makeMinimalDocx({ paragraphs: ['Word in archive'] }));
     zip.addFile('plan.pdf', makeMinimalPdf(['PDF in archive', '']));

@@ -4,7 +4,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import sharp from 'sharp';
+import sharp from '../../helpers/fixture-sharp';
 
 const pc = process.cwd();
 const source = path.join(pc, 'resources/builtin/marketplace/agents/79df9cc89f5f/skills/video-studio');

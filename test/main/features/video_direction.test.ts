@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import AdmZip from 'adm-zip';
-import sharp from 'sharp';
+import sharp from '../../helpers/fixture-sharp';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { bundledRuntimeEnv } from '../../../src/main/util/bundled-runtime';
 import { storyboardView, timelineFromBoard } from '../../../src/main/features/video_storyboard';

@@ -58,7 +58,7 @@ describe('image-transform › toCompressedJpeg', () => {
   });
 
   it('reports source and preview in the displayed orientation of a rotated JPEG', async () => {
-    const { default: sharp } = await import('sharp');
+    const { default: sharp } = await import('../../helpers/fixture-sharp');
     const input = await sharp({ create: { width: 600, height: 400, channels: 3, background: '#324c69' } })
       .jpeg().withMetadata({ orientation: 6 }).toBuffer();
     const result = await toCompressedJpeg(input, { maxDim: 300 });
@@ -67,7 +67,7 @@ describe('image-transform › toCompressedJpeg', () => {
   });
 
   it('uses displayed dimensions for a rotated WebP that needs downscaling', async () => {
-    const { default: sharp } = await import('sharp');
+    const { default: sharp } = await import('../../helpers/fixture-sharp');
     const input = await sharp({ create: { width: 600, height: 400, channels: 3, background: '#324c69' } })
       .webp().withMetadata({ orientation: 6 }).toBuffer();
     const result = await toCompressedJpeg(input, { maxDim: 300 });
@@ -76,7 +76,7 @@ describe('image-transform › toCompressedJpeg', () => {
   });
 
   it.each([false, true])('decodes AVIF pixels with transparency=%s and preserves its input', async transparent => {
-    const { default: sharp } = await import('sharp');
+    const { default: sharp } = await import('../../helpers/fixture-sharp');
     const input = await sharp({ create: { width: 160, height: 80, channels: 4,
       background: { r: 32, g: 80, b: 160, alpha: transparent ? 0 : 1 } } }).avif({ lossless: true }).toBuffer();
     const original = Buffer.from(input);

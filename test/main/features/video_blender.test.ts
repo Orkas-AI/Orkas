@@ -87,6 +87,12 @@ function fakeBlender(version: string, opts: { engines?: Array<'eevee' | 'cycles'
   const engines = opts.engines ?? ['eevee', 'cycles'];
   const calls: string[][] = [];
   const run = async (file: string, args: string[], o: { timeoutMs: number; signal?: AbortSignal; cwd?: string }): Promise<ProcessResult> => {
+    // The simulated Windows install uses a real ZIP. Linux GNU tar lacks
+    // the ZIP support provided by Windows and macOS bsdtar.
+    if (process.platform === 'linux' && file === defaultBlenderDeps().tar && args[0] === '-xf') {
+      expect(args).toEqual(['-xf', expect.stringMatching(/\.zip$/i), '-C', expect.any(String)]);
+      return runProcess('/usr/bin/unzip', ['-q', args[1], '-d', args[3]], o);
+    }
     if (!/blender(\.exe)?$/i.test(file)) return runProcess(file, args, o);
     calls.push(args);
     if (args.includes('--version')) return { code: 0, stdout: `Blender ${version}\n\tbuild date: 2026-12-08\n`, stderr: '', timedOut: false };

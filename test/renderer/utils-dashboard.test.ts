@@ -21,6 +21,7 @@
 // component / new enum value requires extending these fixtures and
 // keeping every prior fixture green.
 
+import sharp from '../helpers/fixture-sharp';
 import { describe, it, expect } from 'vitest';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const utils = require('../../src/renderer/modules/utils.js');
@@ -291,7 +292,7 @@ describe('renderDashboard — component coverage (set A)', () => {
           expect(html).toContain(label + ' <span class="db-chart-val">' + value + '</span>');
         }
         // SVG paths can exist with zero painted area. Check the rendered 90%-diameter disk.
-        const alpha: Buffer = await require('sharp')(Buffer.from(svg))
+        const alpha: Buffer = await sharp(Buffer.from(svg))
           .resize(200, 200).ensureAlpha().extractChannel(3).raw().toBuffer();
         const filled = alpha.filter(pixel => pixel >= 128).length;
         expect(Math.abs(filled - Math.PI * 90 ** 2)).toBeLessThan(300);
