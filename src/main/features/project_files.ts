@@ -863,12 +863,14 @@ export async function checkoutProjectFile(
 ): Promise<Result<{ name: string; bytes: number; revision: string }>> {
   const resolved = await resolveProjectFileAbsPath(userId, projectId, name);
   if (resolved.ok === false) return resolved;
+  let copied = false;
   try {
     const checked = await validateProjectCopySource(resolved.absPath);
     if (checked.ok === false) return checked;
     // No await between the copy and receipt: renderer and bridge writes cannot
     // interleave. Hash the copy so the receipt always describes the bytes read.
     fs.copyFileSync(resolved.absPath, destination, fs.constants.COPYFILE_EXCL);
+    copied = true;
     // The exclusive copy is committed even if the subsequent revision read fails.
     try { onCopied?.(); } catch { /* Observation must not change the checkout outcome. */ }
     return {
@@ -879,7 +881,17 @@ export async function checkoutProjectFile(
     log.warn('project Library checkout failed', {
       user_id: maskId(userId), project_id: maskId(projectId), error: logErrorSummary(error),
     });
-    return { ok: false, error: 'checkout_failed: use a new workspace filename and an existing parent folder' };
+    if (copied) {
+      return { ok: false, error: 'checkout_failed: copy completed but revision unavailable. Check the workspace copy before retrying.' };
+    }
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'EEXIST') {
+      return { ok: false, error: 'checkout_failed: the workspace destination file already exists. Choose a new workspace filename.' };
+    }
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return { ok: false, error: 'checkout_failed: check the Library source and use an existing workspace parent folder.' };
+    }
+    return { ok: false, error: 'checkout_failed: could not copy the Library file. Check source access and workspace write access.' };
   }
 }
 
