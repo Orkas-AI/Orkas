@@ -234,6 +234,52 @@ describe('configured DeepSeek search', () => {
 describe('configured Metaso request contract', () => {
   afterEach(() => { vi.unstubAllGlobals(); });
 
+  // Public integration example for the webpage scope:
+  // https://github.com/mini-yifan/start_AI2.0/blob/main/search.py
+  it('delivers Metaso webpages through web_search without another request', async () => {
+    vi.resetModules();
+    h.candidates = [{ id: 'web', provider: 'metaso', apiKey: 'fixture-key' }];
+    const fetch = vi.fn(async () => new Response(JSON.stringify({
+      webpages: [
+        { title: 'First', link: 'https://example.test/one', snippet: 'Evidence' },
+        { title: 'Missing link' },
+        { title: 'Second', link: 'https://example.test/two' },
+      ],
+      references: [],
+    })));
+    vi.stubGlobal('fetch', fetch);
+    try {
+      const { createWebSearchOverrideTool } = await import('../../../../src/main/model/core-agent/search-tools');
+      const tool = await createWebSearchOverrideTool();
+      const result = await tool.execute({ query: 'research' }, { state: {} } as any);
+      expect(result.isError).not.toBe(true);
+      expect(result.content).toContain('1. First\n   URL: https://example.test/one\n   Evidence');
+      expect(result.content).toContain('2. Second\n   URL: https://example.test/two');
+      expect(result.content).not.toContain('Missing link');
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(h.builtin).not.toHaveBeenCalled();
+    } finally {
+      h.candidates = [];
+    }
+  });
+
+  it.each([
+    [{ webpages: [] }, []],
+    [{ webpages: [{ title: 'No URL' }] }, []],
+    [{ webpages: [{ link: 'https://example.test/page' }], results: [{ url: 'https://example.test/other' }] }, ['https://example.test/page']],
+    [{ webpages: [{ title: 'No URL' }], results: [{ url: 'https://example.test/other' }] }, ['https://example.test/other']],
+    [{ webpages: null, references: [{ link: 'https://example.test/ref' }] }, ['https://example.test/ref']],
+    [{ webpages: [], data: [{ href: 'https://example.test/data' }] }, ['https://example.test/data']],
+    [[{ url: 'https://example.test/list' }], ['https://example.test/list']],
+  ] as const)('keeps empty and legacy responses distinct (%#)', async (body, expected) => {
+    const fetch = vi.fn(async () => new Response(JSON.stringify(body)));
+    vi.stubGlobal('fetch', fetch);
+    const { runSearchAdapter } = await import('../../../../src/main/model/core-agent/search-adapters');
+    const response = await runSearchAdapter({ provider: 'metaso', apiKey: 'fixture-key' } as any, 'research', 5);
+    expect(response.results.map(row => row.url)).toEqual(expected);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
   // Endpoint/body oracle: the official playground's generated request source
   // https://metaso.cn/search-api/playground. Its official MCP listing also
   // declares size as an integer. Legacy response mappings remain compatible.

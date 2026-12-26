@@ -365,10 +365,9 @@ async function baiduAiSearch(profile: SearchProfile, query: string, count: numbe
  *   - size (number, optional)
  *   - includeSummary (boolean, optional)
  *
- * Response field names vary across Metaso environments (references /
- * results / data are all observed; per-entry title/url/snippet/content/
- * summary also have abbreviation differences), so we do multi-key
- * fallback.
+ * The webpage scope returns webpages. Older responses can use references,
+ * results, data or a bare list. Keep one ranked set, without concatenating
+ * overlapping representations.
  */
 async function metasoSearch(profile: SearchProfile, query: string, count: number): Promise<SearchAdapterResult> {
   const body = JSON.stringify({
@@ -389,19 +388,16 @@ async function metasoSearch(profile: SearchProfile, query: string, count: number
     throw new Error(`Metaso ${resp.status}: ${text.slice(0, 300)}`);
   }
   const data = parseJson<Record<string, unknown>>(text);
-  const list: any[] = Array.isArray((data as any).references) ? (data as any).references
-                    : Array.isArray((data as any).results)    ? (data as any).results
-                    : Array.isArray((data as any).data)       ? (data as any).data
-                    : Array.isArray(data)                     ? (data as any)
-                    : [];
-  return {
-    provider: 'metaso',
-    results: list.map((r: any) => ({
+  for (const list of [data?.webpages, data?.references, data?.results, data?.data, data]) {
+    if (!Array.isArray(list)) continue;
+    const results = list.map(r => ({
       title:   String(r?.title || r?.name || ''),
       url:     String(r?.url || r?.link || r?.href || ''),
       snippet: String(r?.snippet || r?.summary || r?.content || r?.description || ''),
-    })).filter((r) => r.url),
-  };
+    })).filter(r => r.url);
+    if (results.length) return { provider: 'metaso', results };
+  }
+  return { provider: 'metaso', results: [] };
 }
 
 // ── Registry ────────────────────────────────────────────────────────────
