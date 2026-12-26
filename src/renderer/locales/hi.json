@@ -1127,6 +1127,7 @@
   "connectors.catalog.canva.description": "डिज़ाइन बनाएँ और निर्यात करें; एसेट, फ़ोल्डर और टिप्पणियाँ प्रबंधित करें।",
   "connectors.catalog.capsule-crm.description": "संपर्क, अवसर, प्रोजेक्ट और फ़ॉलो-अप कार्य प्रबंधित करें।",
   "connectors.catalog.cdr-platform.description": "कार्बन हटाने के क्रेडिट का कोटेशन लें और उन्हें खरीदें।",
+  "connectors.catalog.claude-mem.description": "प्रगतिशील प्रकटीकरण, टाइमलाइन संदर्भ और प्रति-प्रोजेक्ट अवलोकनों के साथ क्रॉस-सेशन स्थायी एजेंट मेमोरी खोजें और सहेजें।",
   "connectors.catalog.clickup.description": "कार्य, सूचियाँ, दस्तावेज़ और टीम की टिप्पणियाँ प्रबंधित करें।",
   "connectors.catalog.close.description": "Close CRM संभावित ग्राहक, संपर्क, अवसर, कार्य और संचार रिकॉर्ड पर क्वेरी चलाएँ और उन्हें अपडेट करें।",
   "connectors.catalog.cloudcart.description": "ऑनलाइन स्टोर के कैटलॉग, ग्राहक, कार्ट, ऑर्डर, छूट, सदस्य और स्टोरफ़्रंट सामग्री प्रबंधित करें।",

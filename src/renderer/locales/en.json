@@ -1127,6 +1127,7 @@
   "connectors.catalog.canva.description": "Create and export designs; manage assets, folders, and comments.",
   "connectors.catalog.capsule-crm.description": "Manage contacts, opportunities, projects, and follow-up tasks.",
   "connectors.catalog.cdr-platform.description": "Quote and purchase carbon-removal credits.",
+  "connectors.catalog.claude-mem.description": "Search and save persistent cross-session agent memory with progressive disclosure, timeline context, and per-project observations.",
   "connectors.catalog.clickup.description": "Manage tasks, lists, documents, and team comments.",
   "connectors.catalog.close.description": "Query and update Close CRM leads, contacts, opportunities, tasks, and communication records.",
   "connectors.catalog.cloudcart.description": "Manage online-store catalogs, customers, carts, orders, discounts, subscribers, and storefront content.",

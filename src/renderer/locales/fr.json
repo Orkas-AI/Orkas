@@ -1127,6 +1127,7 @@
   "connectors.catalog.canva.description": "Créez et exportez des designs ; gérez les ressources, les dossiers et les commentaires.",
   "connectors.catalog.capsule-crm.description": "Gérez les contacts, les opportunités, les projets et les tâches de suivi.",
   "connectors.catalog.cdr-platform.description": "Obtenez des devis et achetez des crédits d’élimination du carbone.",
+  "connectors.catalog.claude-mem.description": "Recherchez et enregistrez la mémoire persistante des agents entre sessions avec divulgation progressive, chronologie et observations par projet.",
   "connectors.catalog.clickup.description": "Gérez les tâches, les listes, les documents et les commentaires d’équipe.",
   "connectors.catalog.close.description": "Interrogez et mettez à jour les prospects, les contacts, les opportunités, les tâches et les enregistrements de communication Close CRM.",
   "connectors.catalog.cloudcart.description": "Gérez les catalogues de boutiques en ligne, les clients, les paniers, les commandes, les remises, les abonnés et le contenu des vitrines.",
