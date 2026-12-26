@@ -886,7 +886,7 @@ export async function checkoutProjectFile(
     }
     const code = (error as NodeJS.ErrnoException)?.code;
     if (code === 'EEXIST') {
-      return { ok: false, error: 'checkout_failed: source_path already exists. Choose a new workspace filename.' };
+      return { ok: false, error: 'checkout_failed: the workspace destination file already exists. Choose a new workspace filename.' };
     }
     if (code === 'ENOENT' || code === 'ENOTDIR') {
       return { ok: false, error: 'checkout_failed: check the Library source and use an existing workspace parent folder.' };

@@ -327,7 +327,7 @@ describe('project_files › diagnostic privacy', () => {
       files.checkoutProjectFile('u1', 'p1', 'report.md', target, onCopied);
     const target = path.join(tmpDir, 'private-working.md');
     fs.writeFileSync(target, 'keep');
-    expect(await checkout(target)).toEqual({ ok: false, error: expect.stringMatching(/source_path already exists.*new workspace filename/i) });
+    expect(await checkout(target)).toEqual({ ok: false, error: expect.stringMatching(/^checkout_failed:.*workspace destination file already exists/i) });
     expect(fs.readFileSync(target, 'utf8')).toBe('keep');
     expect(await checkout(path.join(tmpDir, 'missing', 'copy.md'))).toEqual({
       ok: false, error: expect.stringMatching(/checkout_failed:.*existing workspace parent folder/i),
@@ -342,6 +342,31 @@ describe('project_files › diagnostic privacy', () => {
     expect(fs.readFileSync(moved, 'utf8')).toBe('source');
     expect(records.filter(([message]) => message === 'project Library checkout failed')).toHaveLength(3);
     expect(await checkout(copied)).toMatchObject({ ok: true, bytes: 6, revision: expect.any(String) });
+  });
+
+  it('reports a workspace copy denial without publishing a checkout receipt', async () => {
+    await captureDiagnostics();
+    const files = await import('../../../src/main/features/project_files');
+    expect(await files.uploadProjectFile('u1', 'p1', 'report.md', Buffer.from('source'))).toMatchObject({ ok: true });
+    const target = path.join(tmpDir, 'working.md');
+    const onCopied = vi.fn();
+    const copyFile = vi.spyOn(mutableFs, 'copyFileSync').mockImplementationOnce(() => {
+      throw Object.assign(new Error('controlled workspace write denial'), { code: 'EACCES' });
+    });
+    syncBuiltinESMExports();
+    try {
+      expect(await files.checkoutProjectFile('u1', 'p1', 'report.md', target, onCopied)).toEqual({
+        ok: false, error: expect.stringMatching(/^checkout_failed:.*workspace write access/i),
+      });
+    } finally {
+      copyFile.mockRestore();
+      syncBuiltinESMExports();
+    }
+    expect(fs.existsSync(target)).toBe(false);
+    expect(onCopied).not.toHaveBeenCalled();
+    expect(await files.checkoutProjectFile('u1', 'p1', 'report.md', target, onCopied)).toMatchObject({ ok: true, bytes: 6 });
+    expect(fs.readFileSync(target, 'utf8')).toBe('source');
+    expect(onCopied).toHaveBeenCalledTimes(1);
   });
 
   it('reports failed checkout and replacement privately while preserving Library bytes', async () => {
