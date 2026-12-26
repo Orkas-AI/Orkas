@@ -51,6 +51,8 @@
   let _resize = null;
   let _suppressClick = false;
   let _patching = false;
+  let _composing = null;
+  let _drawAfterComposing = false;
   let _importing = 0;
   let _layoutFrame = 0;
   let _playFrame = 0;
@@ -674,6 +676,11 @@
       host.appendChild(node);
     }
     if (node.dataset.signature === signature) return;
+    // Keeping the active field mounted lets the input method replace its provisional text.
+    if (_composing && node.contains(_composing)) {
+      _drawAfterComposing = true;
+      return;
+    }
     node.dataset.signature = signature;
     const active = document.activeElement;
     const held = active && node.contains(active) ? active : null;
@@ -3832,6 +3839,15 @@
     }
   }
 
+  function _onComposed(event) {
+    if (event.target !== _composing) return;
+    _composing = null;
+    if (!_drawAfterComposing) return;
+    _drawAfterComposing = false;
+    // Let the browser commit the final input before rendering the pending update.
+    setTimeout(_render, 0);
+  }
+
   function _onFocusOut(event) {
     // Being replaced by a refresh is not the user leaving the field.
     if (_patching) return;
@@ -4051,6 +4067,8 @@
     _openRequest += 1;
     pause();
     _leaveNote();
+    _composing = null;
+    _drawAfterComposing = false;
     _closeSelects();
     _setOpen(false);
     _drawSay();
@@ -4141,6 +4159,8 @@
     stage.addEventListener('click', _onClick, true);
     stage.addEventListener('keydown', _onKeyDown);
     stage.addEventListener('input', _onInput);
+    stage.addEventListener('compositionstart', (event) => { _composing = event.target; });
+    stage.addEventListener('compositionend', _onComposed);
     stage.addEventListener('focusout', _onFocusOut);
     stage.addEventListener('dragenter', _onDragOver);
     stage.addEventListener('dragover', _onDragOver);
