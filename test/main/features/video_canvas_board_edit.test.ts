@@ -104,6 +104,30 @@ describe('saving a storyboard edit from the canvas', () => {
     expect(saved().scenes[1].duration).toBe(2);
   });
 
+  it('changes one shot of a film whose lengths fall between frames and leaves the others as they are', async () => {
+    const lengths = [2.43, 3.18, 2.76, 3.91];
+    const cut: any = seconds(2);
+    cut.canvas.fps = 30;
+    cut.scenes = lengths.map((duration, i) => ({ id: 's' + i, duration, narration: { text: 'Line ' + i, asset: 'v' + i }, design: { action: 'Move ' + i } }));
+    delete cut.storyboard;
+    fs.mkdirSync(path.join(root, 'media'), { recursive: true });
+    // One second of 8 kHz mono, which every line fits into.
+    const wav = Buffer.alloc(44 + 16_000);
+    wav.write('RIFF', 0); wav.writeUInt32LE(36 + 16_000, 4); wav.write('WAVEfmt ', 8); wav.writeUInt32LE(16, 16);
+    wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22); wav.writeUInt32LE(8_000, 24); wav.writeUInt32LE(16_000, 28);
+    wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write('data', 36); wav.writeUInt32LE(16_000, 40);
+    lengths.forEach((_, i) => fs.writeFileSync(path.join(root, `media/v${i}.wav`), wav));
+    fs.writeFileSync(path.join(root, 'assets.json'), JSON.stringify({ assets: lengths.map((_, i) => ({
+      id: 'v' + i, kind: 'audio', label: 'Line ' + i, path: `media/v${i}.wav`, origin: 'generated' })) }));
+    await save(cut);
+    const { revise, video } = await open();
+    for (const frames of [74, 80, 100]) {
+      expect(await revise({ timings: [{ id: 's0', frames }] })).toMatchObject({ ok: true });
+      expect(saved().scenes.map((s: { duration: number }) => s.duration)).toEqual([frames / 30, ...lengths.slice(1)]);
+      expect((await video()).board.shots[0].frames).toBe(frames);
+    }
+  });
+
   it('refuses an edit of a storyboard that has moved on, and one of a locked shot', async () => {
     await save(seconds(2));
     const { revise, video } = await open();

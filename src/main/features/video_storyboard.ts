@@ -138,8 +138,9 @@ export function reviseCut(before: EditableVideoManifest, snapshot: BoardRecord, 
     requireCut(!cut.absolute_page && (scene.clips?.length ?? 0) <= 1 && scene.clips?.[0]?.at === undefined);
     if (scene.clips?.length) scene.clips[0].dur = frames / fps;
     else scene.duration = frames / fps;
-    shot.frames = frames;
   }
+  // A cut can run between frames, so one new length can move a later shot by one.
+  if (patch.timings?.length) deriveVideoTimeline(cut).scenes.forEach((scene, i) => { data.shots[i].frames = scene.frameCount; });
   for (const { id, ...edit } of patch.changes) {
     const shot = rows.get(id)!;
     if (edit.join !== undefined && !['match', 'action', 'occlusion'].includes(edit.join) && edit.carry === undefined) delete shot.carry;
