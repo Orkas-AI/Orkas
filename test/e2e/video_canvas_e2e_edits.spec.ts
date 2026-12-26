@@ -51,6 +51,41 @@ async function openFilm(app: OrkasTestApp, film: SeedFilm = LAMP, offer = false)
   };
 }
 
+test('finishes an input method composition while a canvas edit refreshes the same shot', async ({ orkas: app }, testInfo) => {
+  const openScene = { ...LAMP.scenes[0], text: { headline: { value: 'One' }, subtitle: { value: 'Second' } } };
+  const { page, face, field, bar, film, services } = await openFilm(app, {
+    ...LAMP, scenes: [openScene, ...LAMP.scenes.slice(1)],
+  }, true);
+  if (!services) throw new Error('Canvas write fixture unavailable');
+  const input = await page.context().newCDPSession(page);
+  const first = field('text').nth(0);
+  const second = field('text').nth(1);
+  const saved = () => film.manifest().scenes.find((scene: { id: string }) => scene.id === 'open').text;
+  try {
+    await services.hold('videoCanvas.edit');
+    await face('scene:open').click();
+    await first.fill('First');
+    await second.focus();
+    await expect.poll(async () => (await services.calls('videoCanvas.edit')).length).toBe(1);
+    await second.evaluate((node: HTMLTextAreaElement) => node.setSelectionRange(node.value.length, node.value.length));
+    await input.send('Input.imeSetComposition', { text: 'wan s', selectionStart: 5, selectionEnd: 5 });
+    await expect(second).toHaveValue('Secondwan s');
+
+    await services.release('videoCanvas.edit');
+    await expect.poll(() => saved().headline.value).toBe('First');
+    await expect(bar).toContainText('Changes: 1');
+    await input.send('Input.insertText', { text: '晚上' });
+    await expect(second).toHaveValue('Second晚上');
+    await second.press('Enter');
+    await expect.poll(() => saved().subtitle.value).toBe('Second晚上');
+    await expect(first).toHaveValue('First');
+    await page.screenshot({ path: testInfo.outputPath('canvas-ime.png') });
+  } finally {
+    await input.detach();
+    await services.restore();
+  }
+});
+
 test('a shot\'s own menu trims it, moves it, plays it and saves it', async ({ orkas: app }, testInfo) => {
   const { page, task, film, bar, face, note, act, menu, toast, order, clipOf, choose } = await openFilm(app);
 
