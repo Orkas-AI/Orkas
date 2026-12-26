@@ -2473,6 +2473,20 @@ describe('removing and replacing assets', () => {
     expect(ledger()).toContain('a');
   });
 
+  // 2026-12-23 review: the films saved before the refused one kept the new picture.
+  it('shows the old picture in every video when one of them refuses the save itself', async () => {
+    const storyboard = { scope: 'sequence', mode: 'smart', title: 'T', language: 'en', aspect: '16:9', look: 'dawn', number: 1, revision: 'a'.repeat(64),
+      looks: [{ id: 'dawn', light: 'Low', palette: ['#112233', '#ffeedd'] }], subjects: [], model: 'generic', production: { video: 'auto' } };
+    // Written by the Agent and never checked, so the host has no record to save it against.
+    writeVideo('two', { schema_version: 4, storyboard, scenes: [{ id: 's', clips: [{ id: 'c2', asset: 'a', in: 0, dur: 3 }] }] });
+    const [clip] = manifestOf('one').scenes[0].clips;
+
+    expect(await edit({ kind: 'replace_asset', asset: 'a', with: 'b' })).toMatchObject({ ok: false, code: 'changed' });
+    expect(manifestOf('one').scenes[0].clips).toEqual([clip]);
+    expect(manifestOf('two').scenes[0].clips[0].asset).toBe('a');
+    expect(ledger()).toContain('a');
+  });
+
   it('keeps what it does not understand in the other rows', async () => {
     const rows = readJson('ad/assets.json').assets.map((row: Record<string, unknown>) => (
       row.id === 'b' ? { ...row, note_from_agent: 'hero shot' } : row

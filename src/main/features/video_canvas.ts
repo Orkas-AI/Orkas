@@ -2205,6 +2205,8 @@ async function replaceInVideos(input: {
   if ('ok' in measured) return measured;
   const lengths = new Map(measured.lengthSec === null ? [] : [[next.id, measured.lengthSec]]);
   const revisions = new Map(users.map(({ id, manifest }) => [id, timelineRevision(manifest)]));
+  const shown = new Map(users.map(({ id, manifest }) => [id, new Map(manifest.scenes.flatMap((scene) => scene.clips ?? [])
+    .filter((clip) => old.has(clip.asset)).map((clip) => [clip.id, structuredClone(clip)]))]));
   for (const { id, manifest } of users) {
     const before = structuredClone(manifest);
     for (const scene of manifest.scenes) {
@@ -2220,7 +2222,7 @@ async function replaceInVideos(input: {
     const problem = refusalFor(manifest, ledger, product, lengths);
     if (problem) return problem;
   }
-  for (const { id, manifest } of users) {
+  for (const [index, { id, manifest }] of users.entries()) {
     const saved = await editTimeline({
       uid: input.uid, productionAbs, video: id, ledger, product, base: revisions.get(id),
       change(current, measuredLengths) {
@@ -2228,7 +2230,20 @@ async function replaceInVideos(input: {
         for (const [key, value] of lengths) measuredLengths.set(key, value);
       },
     });
-    if (saved.ok === false) return saved;
+    if (saved.ok !== false) continue;
+    // The videos saved before it show the old picture again.
+    for (const { id: video } of users.slice(0, index).reverse()) {
+      const back = await editTimeline({
+        uid: input.uid, productionAbs, video, ledger, product,
+        change(current) {
+          for (const scene of current.scenes) {
+            scene.clips = scene.clips?.map((clip) => (clip.asset === next.id && shown.get(video)?.get(clip.id)) || clip);
+          }
+        },
+      });
+      if (back.ok === false) log.warn('a video kept a picture another one refused', { code: back.code });
+    }
+    return saved;
   }
   return { ok: true, videos: users.map((item) => item.id) };
 }
