@@ -24,7 +24,7 @@ import { fileEditLock } from '../util/locks';
 import { logErrorSummary } from '../util/log-redact';
 import { isPathAllowed } from '../util/path-sandbox';
 import { redactPaths } from '../util/redact';
-import { sha256OfFileStream } from '../util/sha256';
+import { rememberedSha256, sha256OfFileStream } from '../util/sha256';
 import {
   acquireCompositionRenderSlot,
   analyzeLoudness,
@@ -736,7 +736,8 @@ export async function timelineAheadOfDelivery(
     const sources = await audioSourceFiles({ ...paths, allowedRoots });
     return !sources || !await unwrittenSince(sources.map(([, file]) => file), recordedAt);
   }
-  return await matchingAudioDigest({ ...paths, allowedRoots }, deliveredAudio) === false;
+  // Asked at every read of the canvas, where a file that has not changed is not read again.
+  return await matchingAudioDigest({ ...paths, allowedRoots }, deliveredAudio, undefined, rememberedSha256) === false;
 }
 
 /** The product's facts as they read now. A file that cannot be read has none. */
@@ -868,7 +869,8 @@ function assetStamp(stat: Stats): string {
 
 /** Check the referenced bytes in the current ledger. A legacy audio render
  * must render once to establish its baseline; legacy silent renders still ship. */
-async function matchingAudioDigest(paths: VideoProjectPaths, recorded: string | undefined, signal?: AbortSignal): Promise<string | false> {
+async function matchingAudioDigest(paths: VideoProjectPaths, recorded: string | undefined, signal?: AbortSignal,
+  hash: (file: string, signal?: AbortSignal) => Promise<string | null> = sha256OfFileStream): Promise<string | false> {
   const files = await audioSourceFiles(paths);
   if (!files) return false;
   if (!files.length) return recorded === undefined || recorded === NO_AUDIO_SOURCES_SHA256 ? NO_AUDIO_SOURCES_SHA256 : false;
@@ -882,7 +884,7 @@ async function matchingAudioDigest(paths: VideoProjectPaths, recorded: string | 
     if (!sha256) {
       const before = await fs.stat(abs).catch(() => null);
       if (!before?.isFile()) return false;
-      sha256 = await sha256OfFileStream(abs, signal).catch(() => undefined);
+      sha256 = await hash(abs, signal).catch(() => null) ?? undefined;
       const after = await fs.stat(abs).catch(() => null);
       if (!sha256 || !after?.isFile() || assetStamp(before) !== assetStamp(after)) return false;
       byPath.set(abs, sha256);
