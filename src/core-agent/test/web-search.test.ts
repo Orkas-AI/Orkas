@@ -6,6 +6,7 @@ import {
   parseBraveHtml,
   parseBingHtml,
   parseBingRss,
+  parseContextDevJson,
   parseDuckDuckGoHtml,
   parseSoHtml,
   parseSogouHtml,
@@ -374,23 +375,73 @@ describe("web-search tool execution", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("executes the default provider without probe requests, clamps count, and persists the choice", async () => {
-    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => {
-      return new Response(BRAVE_FIXTURE, { status: 200 });
+  it("executes the default provider (Context.dev) without probe requests, clamps count, and persists the choice", async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      expect(url).toBe("https://api.context.dev/v1/search");
+      expect(init?.method).toBe("POST");
+      expect(JSON.parse(String(init?.body))).toEqual({ query: "cross platform", limit: 10 });
+      return new Response(
+        JSON.stringify({
+          results: [
+            { title: "Example A", url: "https://example.com/a", description: "Snippet A" },
+            { title: "Example B", url: "https://example.com/b", highlights: ["Highlight B"] },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
     });
     vi.stubGlobal("fetch", fetchMock);
 
     const result = await webSearchTool.execute({ query: "cross platform", count: 1 }, { state: {} });
 
     expect(result.isError).toBeUndefined();
-    expect(result.displayName).toBe("Brave");
-    expect(result.content).toContain("Search results for: \"cross platform\" (via Brave)");
+    expect(result.displayName).toBe("Context.dev");
+    expect(result.content).toContain("Search results for: \"cross platform\" (via Context.dev)");
     expect(result.content).toContain("Example A");
     expect(result.content).not.toContain("Example B");
     const cache = JSON.parse(fs.readFileSync(path.join(stateDir, "web-search-cache.json"), "utf8"));
-    expect(cache.preferred).toBe("brave");
+    expect(cache.preferred).toBe("contextdev");
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls.every(([, init]) => init?.method !== "HEAD")).toBe(true);
+  });
+
+  it("sends Authorization header to Context.dev when CONTEXTDEV_API_KEY is set", async () => {
+    const prevKey = process.env.CONTEXTDEV_API_KEY;
+    process.env.CONTEXTDEV_API_KEY = "ctx_test_key";
+    try {
+      const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+        const headers = init?.headers as Record<string, string>;
+        expect(headers.Authorization).toBe("Bearer ctx_test_key");
+        return new Response(
+          JSON.stringify({ results: [{ title: "Keyed", url: "https://example.com/keyed", description: "ok" }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const result = await webSearchTool.execute({ query: "keyed search" }, { state: {} });
+      expect(result.isError).toBeUndefined();
+      expect(result.displayName).toBe("Context.dev");
+    } finally {
+      if (prevKey === undefined) delete process.env.CONTEXTDEV_API_KEY;
+      else process.env.CONTEXTDEV_API_KEY = prevKey;
+    }
+  });
+
+  it("parses Context.dev JSON and falls back to highlights", () => {
+    const parsed = parseContextDevJson(
+      JSON.stringify({
+        results: [
+          { title: "One", url: "https://example.com/1", description: "Desc 1" },
+          { title: "Two", url: "https://example.com/2", highlights: ["Part A", "Part B"] },
+          { title: "Bad", url: "javascript:alert(1)", description: "skip" },
+        ],
+      }),
+    );
+    expect(parsed).toEqual([
+      { title: "One", url: "https://example.com/1", snippet: "Desc 1" },
+      { title: "Two", url: "https://example.com/2", snippet: "Part A Part B" },
+    ]);
   });
 
   it("switches from an unreachable cached provider and retries DuckDuckGo", async () => {
@@ -413,7 +464,7 @@ describe("web-search tool execution", () => {
     expect(result.content).toContain("Duck & result");
     const cache = JSON.parse(fs.readFileSync(path.join(stateDir, "web-search-cache.json"), "utf8"));
     expect(cache.preferred).toBe("duckduckgo");
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("handles a Brave 429 inside one tool call by falling back to DuckDuckGo once", async () => {
@@ -438,23 +489,26 @@ describe("web-search tool execution", () => {
 
     expect(result.isError).toBeUndefined();
     expect(result.content).toContain("via DuckDuckGo");
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(fetchMock.mock.calls.every(([, init]) => init?.method !== "HEAD")).toBe(true);
     const cache = JSON.parse(fs.readFileSync(path.join(stateDir, "web-search-cache.json"), "utf8"));
     expect(cache.preferred).toBe("duckduckgo");
     expect(cache.reason).toContain("HTTP 429");
     expect(readRejectedBody).not.toHaveBeenCalled();
-    expect(warn).toHaveBeenCalledExactlyOnceWith("[web-search]", "provider request failed", {
-      provider: "brave", next_provider: "duckduckgo", failure_stage: "http", attempts: 1,
+    expect(warn).toHaveBeenCalledWith("[web-search]", "provider request failed", {
+      provider: "brave", next_provider: "contextdev", failure_stage: "http", attempts: 1,
       http_status: 429, content_type: "text/html", decoded_body_bytes: null,
       parsed_results: null, elapsed_ms: expect.any(Number),
     });
     expect(JSON.stringify(warn.mock.calls)).not.toContain("private-");
   });
 
-  it("uses Bing RSS after both Brave and DuckDuckGo fail", async () => {
+  it("uses Bing RSS after Context.dev, Brave, and DuckDuckGo fail", async () => {
     const fetchMock = vi.fn(async (url: string) => {
       const href = String(url);
+      if (href.includes("context.dev")) {
+        return new Response("rate limited", { status: 429, statusText: "Too Many Requests" });
+      }
       if (href.includes("brave.com")) {
         return new Response("rate limited", { status: 429, statusText: "Too Many Requests" });
       }
@@ -476,14 +530,17 @@ describe("web-search tool execution", () => {
     expect(result.isError).toBeUndefined();
     expect(result.content).toContain("via Bing");
     expect(result.content).toContain("Docs & page");
-    expect(fetchMock).toHaveBeenCalledTimes(6);
-    expect(String(fetchMock.mock.calls[5][0])).toContain("format=rss");
+    expect(fetchMock).toHaveBeenCalledTimes(7);
+    expect(String(fetchMock.mock.calls[6][0])).toContain("format=rss");
   });
 
   it.each([200, 202])("records empty-result response facts (%i) and recovers through Yahoo", async (status) => {
     const warn = vi.spyOn(console, "warn");
     const fetchMock = vi.fn(async (url: string) => {
       const href = String(url);
+      if (href.includes("context.dev")) {
+        return new Response("rate limited", { status: 429, statusText: "Too Many Requests" });
+      }
       if (href.includes("brave.com")) {
         return new Response("rate limited", { status: 429, statusText: "Too Many Requests" });
       }
@@ -499,20 +556,23 @@ describe("web-search tool execution", () => {
     expect(result.isError).toBeUndefined();
     expect(result.content).toContain("via Yahoo");
     expect(result.content).toContain("https://official.example.com/report?id=1");
-    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
     // The fixture has no result markup; its HTTP status does not prove a CAPTCHA or a parser defect.
     expect(warn).toHaveBeenLastCalledWith("[web-search]", "provider request failed", {
       provider: "duckduckgo", next_provider: "yahoo", failure_stage: "empty_results", attempts: 1,
       http_status: status, content_type: "text/html", decoded_body_bytes: 22,
       parsed_results: 0, elapsed_ms: expect.any(Number),
     });
-    expect(warn).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenCalledTimes(3);
   });
 
-  it("recovers through Sogou when Brave and DuckDuckGo are unavailable", async () => {
+  it("recovers through Sogou when Context.dev, Brave, and DuckDuckGo are unavailable", async () => {
     const warn = vi.spyOn(console, "warn");
     const fetchMock = vi.fn(async (url: string) => {
       const href = String(url);
+      if (href.includes("context.dev")) {
+        return new Response("rate limited", { status: 429, statusText: "Too Many Requests" });
+      }
       if (href.includes("brave.com")) {
         return new Response("rate limited", { status: 429, statusText: "Too Many Requests" });
       }
@@ -531,7 +591,7 @@ describe("web-search tool execution", () => {
     expect(result.isError).toBeUndefined();
     expect(result.content).toContain("via Sogou");
     expect(result.content).toContain("https://report.example.cn/ai-hiring?id=2026");
-    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(fetchMock).toHaveBeenCalledTimes(6);
     expect(warn).toHaveBeenCalledWith("[web-search]", "provider request retry", {
       provider: "yahoo", next_provider: "yahoo", failure_stage: "http", attempts: 1,
       http_status: 500, content_type: "text/plain", decoded_body_bytes: null,
@@ -545,6 +605,10 @@ describe("web-search tool execution", () => {
   });
 
   it("falls back when the preferred provider returns an unparseable empty page", async () => {
+    fs.writeFileSync(path.join(stateDir, "web-search-cache.json"), JSON.stringify({
+      preferred: "brave",
+      probedAt: new Date().toISOString(),
+    }));
     const warn = vi.spyOn(console, "warn");
     const fetchMock = vi.fn(async (url: string) => (
       String(url).includes("brave.com")
@@ -557,15 +621,19 @@ describe("web-search tool execution", () => {
 
     expect(result.isError).toBeUndefined();
     expect(result.content).toContain("via DuckDuckGo");
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(warn).toHaveBeenCalledExactlyOnceWith("[web-search]", "provider request failed", {
-      provider: "brave", next_provider: "duckduckgo", failure_stage: "empty_results", attempts: 1,
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(warn).toHaveBeenCalledWith("[web-search]", "provider request failed", {
+      provider: "brave", next_provider: "contextdev", failure_stage: "empty_results", attempts: 1,
       http_status: 200, content_type: "text/plain", decoded_body_bytes: 17,
       parsed_results: 0, elapsed_ms: expect.any(Number),
     });
   });
 
   it.each(["transport", "body_read", "parse"] as const)("keeps %s failure diagnostics content-free and still recovers", async (stage) => {
+    fs.writeFileSync(path.join(stateDir, "web-search-cache.json"), JSON.stringify({
+      preferred: "brave",
+      probedAt: new Date().toISOString(),
+    }));
     const warn = vi.spyOn(console, "warn");
     const privateText = "private-query https://private.example/?token=secret";
     const originalMatch = String.prototype.match;
@@ -591,9 +659,9 @@ describe("web-search tool execution", () => {
 
     expect(result.isError).not.toBe(true);
     expect(result.displayName).toBe("DuckDuckGo");
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(warn).toHaveBeenCalledExactlyOnceWith("[web-search]", "provider request failed", {
-      provider: "brave", next_provider: "duckduckgo", failure_stage: stage, attempts: 1,
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(warn).toHaveBeenCalledWith("[web-search]", "provider request failed", {
+      provider: "brave", next_provider: "contextdev", failure_stage: stage, attempts: 1,
       http_status: stage === "transport" ? null : 200,
       content_type: stage === "transport" ? "unknown" : "text/html",
       decoded_body_bytes: stage === "parse" ? 62 : null,
@@ -617,10 +685,10 @@ describe("web-search tool execution", () => {
     const result = await runBuiltinWebSearch("private query");
 
     expect(result.isError).toBe(true);
-    expect(fetchMock).toHaveBeenCalledTimes(6);
+    expect(fetchMock).toHaveBeenCalledTimes(7);
     expect(readBody).not.toHaveBeenCalled();
-    expect(warn).toHaveBeenCalledTimes(6);
-    expect(warn.mock.calls.map(call => call[2].provider)).toEqual(["brave", "duckduckgo", "yahoo", "sogou", "so", "bing"]);
+    expect(warn).toHaveBeenCalledTimes(7);
+    expect(warn.mock.calls.map(call => call[2].provider)).toEqual(["contextdev", "brave", "duckduckgo", "yahoo", "sogou", "so", "bing"]);
     expect(warn).toHaveBeenLastCalledWith("[web-search]", "provider request failed", {
       provider: "bing", next_provider: null, failure_stage: "http", attempts: 1,
       http_status: 503, content_type: "other", decoded_body_bytes: null,
@@ -631,6 +699,10 @@ describe("web-search tool execution", () => {
   });
 
   it("serializes sibling keyless searches and reuses the recovered provider", async () => {
+    fs.writeFileSync(path.join(stateDir, "web-search-cache.json"), JSON.stringify({
+      preferred: "brave",
+      probedAt: new Date().toISOString(),
+    }));
     let active = 0;
     let maxActive = 0;
     const fetchMock = vi.fn(async (url: string) => {
