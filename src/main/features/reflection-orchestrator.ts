@@ -15,6 +15,9 @@
  *     have been quiet for `CONVERSATION_IDLE_MS`, oldest first, in up to
  *     `MAX_BATCHES_PER_AGENT` budget-filled batches, so nothing selected is
  *     dropped and a conversation is read again only after new messages.
+ *   - External CLI Agents are never reviewed: they learn in their own native
+ *     memory, and their turns never load the note written here
+ *     (requester-confirmed 2026-12-28).
  *   - Per-agent gating: 6h min cooldown plus enough unread, settled
  *     dialogue or a pending exchange old enough to review. Recheck unread
  *     dialogue between batches unless finishing a split conversation.
@@ -1019,7 +1022,7 @@ async function runCycle(uid: string, opts: RunCycleOpts): Promise<number> {
 
   // `_default` first so the most common bucket gets attention even if a
   // long agent list later in the loop hits issues.
-  const agentIds = [DEFAULT_AGENT_ID, ...agents.map((a) => a.agent_id)];
+  const agentIds = [DEFAULT_AGENT_ID, ...agents.filter((a) => a.runtime?.kind !== 'cli').map((a) => a.agent_id)];
   const agentNames = new Map(agents.map((a) => [a.agent_id, a.name]));
   const state = readReflectionState(uid);
   const dirtyFn = (u: string, a: string, since: number, cid?: string, progress?: MessageProgress) =>
