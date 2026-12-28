@@ -967,12 +967,14 @@
     }
     function reconcile(p) {
       prepare(p);
+      if (open && (!host.active(open.target)||!host.card(open.card.key)?.board)) {
+        // Its panel is still drawn, so words of a form that is open are kept with it.
+        park(open);
+        open=null; story=null; local=null; ++token; ++serial;
+      }
+      unpark();
       if (!open) return;
       const currentCard=host.card(open.card.key);
-      if (!host.active(open.target)||!currentCard?.board) {
-        open=null; story=null; local=null; ++token; ++serial;
-        return;
-      }
       const before=open.card.board, b=currentCard.board, pending=pendingVersion(open.card);
       open.card=currentCard;
       if (mode==='diff') {
@@ -1322,12 +1324,53 @@
       if (mode==='shots' && reveal) return paint();
       host.render();
     }
+    // Edits the user has not saved wait here, by task, until its film is shown again.
+    const parked=new Map();
+    const unsavedForm=state=>state===open && editing() ? {mode,position,doc,subject,local,values:captureFields()} : null;
+    function park(state) {
+      const form=unsavedForm(state), changes=makePatch(state), {cid}=state.target;
+      if (!form && (!changes || same(changes,state.sentPatch))) return;
+      if (!parked.has(cid)) parked.set(cid,new Map());
+      parked.get(cid).set(state.key,{state,form});
+    }
+    function unpark() {
+      const cid=host.target().cid;
+      const card=host.shown?.(), kept=parked.get(cid);
+      const saved=card?.board && kept?.get(keyOf(card));
+      if (!saved || (open && saved.form)) return;
+      kept.delete(saved.state.key);
+      if (!kept.size) parked.delete(cid);
+      resume(card,saved);
+    }
+    /** Another task is shown. */
     function forget() {
+      for (const state of drafts.values()) park(state);
+      reset();
+    }
+    /** A task was deleted, and what waited in its storyboards with it. */
+    function discard(cid) {
+      if (host.target().cid===cid) reset();
+      parked.delete(cid);
+    }
+    function reset() {
       stopSamples(); previews.clear(); samples.clear();
       ++token; ++serial;
       story=null;
       open=null; sourceProduction=null; lastFocus=null; local=null;
       drafts.clear(); picks.clear(); sources.clear();
+    }
+    function resume(card,{state,form}) {
+      if (state.key!==keyOf(card) || state.target.cid!==host.target().cid) return false;
+      state.card=card;
+      state.target=host.target();
+      state.stale=staleBoard(state);
+      drafts.set(state.key,state);
+      if (!form) return false;
+      open=state;
+      ({mode,position,doc,subject,local}=form);
+      paint(false);
+      restoreFields(form.values);
+      return true;
     }
     // Keep raw form values too: an incomplete edit may not yet be a valid patch.
     const fieldSelector='[data-form] textarea, [data-form] input:not([type=file]), [data-form] button[aria-pressed]';
@@ -1396,7 +1439,7 @@
         },
       };
     }
-    return { bind,reconcile,forget,renderCards,observeSamples,published,
+    return { bind,reconcile,forget,discard,renderCards,observeSamples,published,
       /** What the storyboard shows, or null while it is closed. */
       story:()=>story || null,
       /** Open a storyboard on one of its tools, at a shot of it when one is named. */
@@ -1410,24 +1453,9 @@
       attachmentsChanged(cid) { if (open?.staged && open.target.cid===cid) syncState(); },
       checkpoint(card) {
         const state=drafts.get(keyOf(card));
-        if (!state) return;
-        const form=state===open && editing() ? {mode,position,doc,subject,local,values:captureFields()} : null;
-        return {state,form};
+        return state && {state,form:unsavedForm(state)};
       },
-      resume(card,saved) {
-        const {state,form}=saved;
-        if (state.key!==keyOf(card) || state.target.cid!==host.target().cid) return false;
-        state.card=card;
-        state.target=host.target();
-        state.stale=staleBoard(state);
-        drafts.set(state.key,state);
-        if (!form) return false;
-        open=state;
-        ({mode,position,doc,subject,local}=form);
-        paint(false);
-        restoreFields(form.values);
-        return true;
-      },
+      resume,
       syncCut(card) {
         const state=drafts.get(keyOf(card));
         state?.cut?.sync(state.draft, state===open && editing());
