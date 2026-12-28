@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import type { Page } from '@playwright/test';
 
 import { expect, OrkasTestApp, test } from './fixtures/orkas';
-import { type CanvasTask, canvasParts, createCanvasTask, encode, enterTask, openCanvas, seedBoard, watchSends, whileAgentWorks } from './fixtures/video-canvas';
+import { type CanvasTask, canvasParts, createCanvasTask, encode, enterTask, openCanvas, observeCanvasWrites, seedBoard, watchSends, whileAgentWorks } from './fixtures/video-canvas';
 
 // A film's storyboard: confirming it, changing it before and after the film exists, comparing cuts
 // and the bundle a delivery leaves. The plan is written by the Agent's own scripts, and the reads,
@@ -48,6 +48,47 @@ function changes(app: OrkasTestApp, version: number): any[] {
     ? find(path.join(dir, entry.name)) : new RegExp(`^changes-${version}.*\\.json$`).test(entry.name) ? [path.join(dir, entry.name)] : []);
   return find(path.join(app.workspaceRoot, 'account-e2e')).map(json);
 }
+
+test('only confirms the storyboard the user has seen', async ({ orkas: app }) => {
+  const page = app.page!;
+  const task = await createCanvasTask(app, 'Two storyboard revisions');
+  const shots = ['open', 'turn'].map((id) => ({ id, frames: 50, purpose: id, subjects: [], action: `Move ${id}`, camera: 'Follow' }));
+  const { target, plan } = await seedBoard(app, task, { shots, plan: { production: { video: 'off' } } });
+  const services = await observeCanvasWrites(app);
+  await enterTask(app, task.cid);
+  await openCanvas(page, { width: 1760, height: 1000 });
+  await page.evaluate(() => {
+    const w = window as any;
+    w.__confirmedStoryboards = [];
+    w.sendInConversation = async (_cid: string, text: string) => {
+      w.__confirmedStoryboards.push(text);
+      return { started: true };
+    };
+  });
+  const sends = () => page.evaluate(() => (window as any).__confirmedStoryboards as string[]);
+  const { bar, card } = canvasParts(page);
+  const confirm = bar.locator('[data-action="confirm"]');
+  await expect(confirm).toBeEnabled();
+  await expect(card('scene:turn')).toContainText('Move turn');
+
+  const later = path.join(target, '../000002');
+  const updated = signed({ ...plan, number: 2, shots: [shots[0], { ...shots[1], action: 'New action' }] });
+  fs.mkdirSync(later);
+  fs.writeFileSync(path.join(later, 'board.json'), JSON.stringify(updated));
+  await confirm.click();
+
+  await expect(page.getByRole('status').filter({ hasText: 'This plan has changed' })).toBeVisible();
+  await expect(card('scene:turn')).toContainText('New action');
+  await expect(confirm).toBeEnabled();
+  expect((await services.calls('videoCanvas.review')).filter(({ payload }) => payload.action === 'approve')).toEqual([]);
+  expect(await sends()).toEqual([]);
+
+  await confirm.click();
+  await expect.poll(sends).toHaveLength(1);
+  const approvals = (await services.calls('videoCanvas.review')).filter(({ payload }) => payload.action === 'approve');
+  expect(approvals).toHaveLength(1);
+  expect(approvals[0].payload.revision).toBe(updated.revision);
+});
 
 test('a storyboard waits for the user, and what they change in it goes to the chat as one file', async ({ modelOrkas: app }, testInfo) => {
   const page = app.page!;

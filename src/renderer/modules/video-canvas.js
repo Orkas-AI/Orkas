@@ -3182,7 +3182,8 @@
   async function _confirm() {
     const target = _target();
     const key = _filmKey();
-    if (_askingAgent.has(key)) return;
+    const seen = _video()?.board?.revision;
+    if (!seen || _askingAgent.has(key)) return;
     _askingAgent.add(key);
     _drawNext();
     try {
@@ -3190,10 +3191,14 @@
       await refresh();
       if (!_acceptsTarget(target) || _filmKey() !== key || _nextStep().kind !== 'confirm') return;
       const { id: video, board } = _video();
+      // Written since by the Agent: the user looks at it first.
+      if (board.revision !== seen) return void _warn(_tr('board.stale'));
       const about = { video, revision: board.revision, action: 'models' };
       await _fetch(_answerKey('videoCanvas.review', about), 'videoCanvas.review', about);
-      if (!_acceptsTarget(target) || !_video()) return;
-      const review = _reviewOf(_video());
+      if (!_acceptsTarget(target) || _filmKey() !== key) return;
+      const current = _video();
+      if (current?.board?.revision !== seen) return void _warn(_tr('board.stale'));
+      const review = _reviewOf(current);
       const answer = review && review.ok ? await global.orkas.invoke('videoCanvas.review', {
         cid: target.cid, dir: target.dir, video, revision: board.revision, action: 'approve', route: review.route || '',
       }).catch(() => null) : null;
