@@ -239,6 +239,59 @@ test('a storyboard waits for the user, and what they change in it goes to the ch
   await expect(page.locator('#chat-history .chat-message.assistant [data-role="final"]')).toHaveCount(2, { timeout: 30_000 });
 });
 
+test('storyboard edits not saved yet wait in their own task, and go when it is deleted', async ({ orkas: app }) => {
+  const page = app.page!;
+  const shots = ['open', 'turn'].map((id) => ({ id, frames: 50, purpose: id, subjects: [], action: `Move ${id}`, camera: 'Follow' }));
+  const first = await createCanvasTask(app, 'Lamp');
+  const second = await createCanvasTask(app, 'Chair');
+  // Both keep their film under the same names.
+  const lamp = await seedBoard(app, first, { title: 'Lamp', shots, plan: { production: { video: 'off' } } });
+  await seedBoard(app, second, { title: 'Chair', shots, plan: { production: { video: 'off' } } });
+  const { bar } = canvasParts(page);
+  const { layer, frame, press, key } = storyboard(page);
+  const unsaved = 'The storyboard has edits you haven’t saved';
+  const show = async (task: CanvasTask) => {
+    await enterTask(app, task.cid);
+    await openCanvas(page, { width: 1760, height: 1000 });
+  };
+
+  await show(first);
+  await fromMenu(page, 'Open storyboard');
+  await frame('open').locator('[data-b="edit"]').click();
+  await key('camera').fill('Pan left');
+  await press('save').click();
+  // One shot is changed and another is still being written when the user leaves.
+  await frame('turn').locator('[data-b="edit"]').click();
+  await key('action').fill('The lamp turns');
+
+  await show(second);
+  await expect(bar).toContainText('Look over the storyboard, then confirm it');
+  await expect(layer).toBeHidden();
+  await fromMenu(page, 'Open storyboard');
+  await frame('turn').locator('[data-b="edit"]').click();
+  await expect(key('action')).toHaveValue('Move turn');
+
+  await show(first);
+  await expect(bar).toContainText(unsaved);
+  await expect(key('action')).toHaveValue('The lamp turns');
+  await press('save').click();
+  await press('review').click();
+  await expect(layer).toContainText('Pan left');
+  await expect(layer).toContainText('The lamp turns');
+  // Left with nothing open, the edits still wait.
+  await press('back').click();
+  await show(second);
+  await show(first);
+  await expect(layer).toBeHidden();
+  await expect(bar).toContainText(unsaved);
+  expect(json(path.join(lamp.target, 'board.json'))).toEqual(lamp.board);
+
+  await show(second);
+  await page.evaluate((cid) => (window as any).VideoCanvas.forget(cid), first.cid);
+  await show(first);
+  await expect(bar).toContainText('Look over the storyboard, then confirm it');
+});
+
 test('cuts are compared on their own clocks, and a saved film takes a storyboard edit at once', async ({ orkas: app }, testInfo) => {
   const page = app.page!;
   const task = await createCanvasTask(app, 'Aurora');

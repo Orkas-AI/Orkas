@@ -2108,6 +2108,7 @@
     target: _target,
     active: _acceptsTarget,
     card: _cardOf,
+    shown: _video,
     followRevisions: true,
     edit: (target, edit) => _send('videoCanvas.edit', target, { edit }),
     media: _mediaUrl,
@@ -4111,6 +4112,7 @@
     _pendingByCid.set(cid, new Map());
     _savePending(cid);
     _pendingByCid.delete(cid);
+    _boards?.discard(cid);
     for (const [key, { target }] of [..._unsavedWords]) if (target.cid === cid) _unsavedWords.delete(key);
   }
 
