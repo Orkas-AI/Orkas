@@ -1,5 +1,6 @@
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { PDFDocument } from 'pdf-lib';
 import sharp from 'sharp';
 import { expect, test, OrkasTestApp } from './fixtures/orkas';
 
@@ -483,6 +484,61 @@ test('video uses the full window and restores floating actions on pointer, keybo
   await clip.screenshot({ path: info.outputPath('bounded-shot-preview.png') });
   await orkas.closePreview(clip);
 
+});
+
+test('the preview toolbar never covers the controls of a web page, an application or the PDF reader', async ({ orkas }, info) => {
+  const page = orkas.page!;
+  const cid = (await orkas.invoke<any>('conversations.create', { title: 'Page controls' })).conversation.conversation_id;
+  // A page whose own buttons sit where the toolbar used to float.
+  const html = `<!doctype html><style>body{margin:0;font:14px sans-serif}
+    header{display:flex;justify-content:flex-end;gap:8px;padding:12px;border-bottom:1px solid #ddd}
+    button{height:32px}main{min-height:calc(100vh - 57px)}</style>
+    <header><button>Refresh</button><button>Export</button><button id="save">Save</button></header><main>Page</main>
+    <script>save.onclick = () => { save.textContent = 'Saved'; };</script>`;
+  const file = orkas.createWorkspaceFile('page-controls.html', html);
+  const pdf = path.join(orkas.userWorkspaceRoot, 'page-controls.pdf');
+  const document = await PDFDocument.create();
+  document.addPage([600, 800]).drawText('PDF page', { x: 60, y: 700 });
+  writeFileSync(pdf, await document.save());
+  const artifact: any = await orkas.electronApp!.evaluate(async (_electron, args) =>
+    (await (process as any).mainModule.require(args.module).createArtifact('account-e2e', args.cid, 'commander', {
+      title: 'Page controls', files: [{ path: 'index.html', content: args.html }],
+    })), { module: path.resolve(__dirname, '../../src/main/features/chat_artifacts.ts'), cid, html });
+  expect(artifact.ok).toBe(true);
+  const openFile = (target: string) => page.evaluate(args =>
+    (window as any).openChatFileViewer(args.target, args.name, { cid: args.cid }), { target, name: path.basename(target), cid });
+  const cases = [
+    { name: 'html', open: () => openFile(file), frame: '.chat-file-viewer-html' },
+    { name: 'artifact', open: () => page.evaluate(source => (window as any).openChatArtifactViewer(source),
+      { cid, artifactId: artifact.artifactId, title: 'Page controls' }), frame: '.chat-artifact-viewer-frame' },
+    { name: 'pdf', open: () => openFile(pdf), frame: '.chat-file-viewer-pdf' },
+  ];
+  for (const { name, open, frame } of cases) {
+    const preview = await orkas.openPreview(open);
+    const content = preview.locator(frame);
+    await expect(content).toBeVisible();
+    await expect(preview.locator('#preview-loading')).toBeHidden();
+    if (name !== 'pdf') await expect(content.contentFrame().locator('#save')).toBeVisible();
+    const native = await orkas.electronApp!.browserWindow(preview);
+    for (const width of [1040, 480]) {
+      await native.evaluate((win, width) => win.setContentSize(width, 640), width);
+      await expect.poll(() => preview.evaluate(() => innerWidth)).toBe(width);
+      await preview.screenshot({ path: info.outputPath(`page-controls-${name}-${width}.png`) });
+      const actions = preview.locator('.chat-file-viewer-actions:visible');
+      const box = (await content.boundingBox())!, toolbar = (await actions.boundingBox())!;
+      expect.soft(toolbar.y + toolbar.height, `${name} ${width}`).toBeLessThanOrEqual(box.y);
+      expect.soft(Math.round(box.y + box.height), `${name} ${width}`).toBe(640);
+      expect.soft(toolbar.x).toBeGreaterThanOrEqual(0);
+      expect.soft(toolbar.x + toolbar.width).toBeLessThanOrEqual(width);
+      await expect.soft(actions).toHaveCSS('opacity', '1');
+    }
+    if (name !== 'pdf') {
+      // The rightmost page button takes a real pointer click.
+      await content.contentFrame().locator('#save').click({ timeout: 5_000 });
+      await expect(content.contentFrame().locator('#save')).toHaveText('Saved');
+    }
+    await orkas.closePreview(preview);
+  }
 });
 
 test('presentation fills the native window and retains its slide content on resize', async ({ orkas }, info) => {

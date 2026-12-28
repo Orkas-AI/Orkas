@@ -56,16 +56,23 @@ type Record = { win: BrowserWindow; owner: WebContents; uid: string; source: Pre
 const records = new Map<number, Record>();
 const owners = new Map<WebContents, { windows: Set<BrowserWindow>; dispose: () => void }>();
 const log = createLogger('preview-windows');
+/** Row the preview window keeps above a web page (`preview.css`). */
+export const PREVIEW_TOOLBAR_HEIGHT = 40;
 function restoreReferenceViewport(win:BrowserWindow,source:PreviewSource){
   if(source.kind!=='file'&&source.kind!=='image')return;
   const v=source.options.regionReference?.viewport;if(!v)return;
+  // A saved viewport is the area the content had, without the toolbar row.
+  const contentHeight = v.height + (source.kind === 'file' && /\.html?$/i.test(source.path)
+    ? Math.round(PREVIEW_TOOLBAR_HEIGHT * v.zoom) : 0);
   const originalWindowSize = process.platform === 'win32' ? v.windowSize : undefined;
   const [width, height] = originalWindowSize ? win.getSize() : [];
   // At fractional Windows DPI, reapplying the same content size can resize a
   // matching native window and change the exact captured layout and pixels.
-  if (!originalWindowSize || width !== originalWindowSize.width || height !== originalWindowSize.height) {
+  // A window captured before the row existed is too short for the same page.
+  if (!originalWindowSize || width !== originalWindowSize.width || height !== originalWindowSize.height
+      || (contentHeight !== v.height && Math.abs(win.getContentSize()[1] - contentHeight) > 2)) {
     const area = screen.getDisplayMatching(win.getBounds()).workArea;
-    win.setContentSize(Math.min(v.width, area.width), Math.min(v.height, area.height));
+    win.setContentSize(Math.min(v.width, area.width), Math.min(contentHeight, area.height));
   }
   win.webContents.setZoomFactor(v.zoom);
 }

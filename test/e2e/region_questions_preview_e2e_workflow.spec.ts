@@ -25,6 +25,8 @@ const samples = [
   {name:'source.py',bytes:()=>Buffer.from('# Native source code\nSELECTED_FACT = 42\n\n'+'# preserve scrolling and literal code\n'.repeat(80))},
   {name:'source.csv',bytes:()=>Buffer.from('name,value\nSELECTED_FACT,42\nnext,53\n')},
   {name:'source.html',bytes:()=>Buffer.from('<!doctype html><html><body style="margin:24px;font:20px sans-serif"><h1>Native HTML</h1><p>SELECTED_FACT</p><div style="height:900px;background:#ddeeff">Original rendered page</div></body></html>')},
+  // Its layout follows the window height, so a reference only resolves when the page gets its original area back.
+  {name:'full-height.html',bytes:()=>Buffer.from('<!doctype html><html><body style="margin:0;font:20px sans-serif"><section style="height:100vh;background:#ddeeff">SELECTED_FACT</section><footer style="height:200px">Footer</footer></body></html>')},
   {name:'source-cid.png',bytes:()=>sharp({create:{width:600,height:400,channels:4,background:'#ddeeff'}}).png().toBuffer()},
   {name:'source.png',bytes:()=>sharp({create:{width:600,height:400,channels:4,background:'#ddeeff'}}).png().toBuffer()},
   {name:'source.tsv',bytes:()=>Buffer.from('name\tvalue\nSELECTED_FACT\t42\nnext\t53\n')},
@@ -85,6 +87,7 @@ for(const sample of samples)test('native non-media selection '+sample.name,async
   await form.locator('textarea').fill('Explain this selected rendered content');
   await expect(form.getByRole('button',{name:'Submit',exact:true})).toBeEnabled({timeout:30_000});
   await preview.screenshot({path:info.outputPath(sample.name+'-inline.png')});
+  const pageHeight=sample.name==='full-height.html'?(await preview.locator('iframe').boundingBox())!.height:0;
   const sourceFrame=sample.name==='source.xls'?await preview.locator('iframe').getAttribute('src'):null;
   if(sample.name==='source.xls'){
     // The saved crop and reopened reference must agree with a visible notice
@@ -118,6 +121,11 @@ for(const sample of samples)test('native non-media selection '+sample.name,async
   const reference=await app.openPreview(()=>main.locator('.region-question-links button').last().click());
   await expect(reference.locator('.region-question-highlight.is-target')).toBeVisible({timeout:30_000});
   await reference.screenshot({path:info.outputPath(sample.name+'-reference.png')});
+  if(pageHeight){
+    const {location}=await app.invoke<any>('regionQuestions.call',{action:'locate',cid,batchId:batch.id,regionId:batch.items[0].region.id});
+    expect(location.previewViewport.height).toBe(pageHeight);
+    expect((await reference.locator('iframe').boundingBox())!.height).toBe(pageHeight);
+  }
   if(sample.name==='source.png')expect(existsSync(resolved.path)).toBe(false);
   else if(sample.name==='source.md')expect(readFileSync(resolved.path,'utf8')).toBe('Replaced after submission');
   else expect(readFileSync(resolved.path)).toEqual(bytes);

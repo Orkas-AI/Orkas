@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
 import * as path from 'node:path';
 
 const runtime = vi.hoisted(() => ({ windows: [] as any[], hook: null as any, nextId: 0, unsubscribe: vi.fn(), bus: null as any }));
@@ -25,6 +26,7 @@ vi.mock('electron', async () => {
     isDestroyed = () => this.dead;
     getBounds = () => ({ x: 0, y: 0, width: 1200, height: 800 });
     getSize = () => [this.options.width, this.options.height];
+    getContentSize = () => [1026, 723];
     setContentSize = vi.fn();
     loadFile = vi.fn(async () => {});
     destroy() { if (!this.dead) { this.dead = true; this.webContents.emit('destroyed'); this.emit('closed'); } }
@@ -43,7 +45,7 @@ vi.mock('../../../src/main/features/group_chat/region-question-source', () => ({
 vi.mock('../../../src/main/features/group_chat/region-question-preview',()=>({previewImageSourcePath:region.imagePath}));
 
 import { BrowserWindow } from 'electron';
-import { openPreview, initializePreview, closePreview, setPreviewDirty, requestPreviewOwner, resolvePreviewOwner, isPreviewContents, readyPreview, replacePreview } from '../../../src/main/features/preview_windows';
+import { PREVIEW_TOOLBAR_HEIGHT, openPreview, initializePreview, closePreview, setPreviewDirty, requestPreviewOwner, resolvePreviewOwner, isPreviewContents, readyPreview, replacePreview } from '../../../src/main/features/preview_windows';
 import { notifySavedAppReplaced } from '../../../src/main/features/saved-app-replacements';
 import { chatMediaLocalUrl } from '../../../src/main/util/chat-media-url';
 import { RegionStateError } from '../../../src/main/features/group_chat/region-question-state';
@@ -86,6 +88,16 @@ describe('independent preview ownership and lifecycle', () => {
     expect(preview.webContents.setZoomFactor).toHaveBeenCalledWith(1);
     if (preserve) expect(preview.setContentSize).not.toHaveBeenCalled();
     else expect(preview.setContentSize).toHaveBeenCalledWith(1026, 723);
+  });
+  it.each([1, 1.5])('gives a web page its saved area back below the toolbar row at zoom %s', async zoom => {
+    const css = readFileSync(path.resolve(__dirname, '../../../src/renderer/preview.css'), 'utf8');
+    expect(css).toMatch(new RegExp(`\\.has-docked-actions \\.chat-file-viewer-header,[^}]*min-height: ${PREVIEW_TOOLBAR_HEIGHT}px;`));
+    const main = new BrowserWindow({});
+    // The outer size still matches a window captured before the row existed.
+    const viewport = { width: 1026, height: 723, zoom, windowSize: { width: 1040, height: 760 } };
+    await openPreview('user-a', main.webContents, { kind: 'file', path: path.resolve('fixture', 'source.html'),
+      title: 'Source', options: { cid: 'original', regionReference: { cid: 'original', batchId: 'batch-a', regionId: 'region-a', viewport } } });
+    expect(runtime.windows.at(-1).setContentSize).toHaveBeenCalledWith(1026, 723 + PREVIEW_TOOLBAR_HEIGHT * zoom);
   });
   it.each(['source_unavailable', 'permission_denied'])('returns a typed region %s rejection without dispatching to another owner', async code => {
     const main = new BrowserWindow({});
