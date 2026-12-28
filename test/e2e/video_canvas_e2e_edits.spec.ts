@@ -86,6 +86,44 @@ test('finishes an input method composition while a canvas edit refreshes the sam
   }
 });
 
+test('keeps a refused text edit with its own task when two films use the same names', async ({ orkas: app }) => {
+  const page = app.page!;
+  const first = await createCanvasTask(app, 'Lamp');
+  const second = await createCanvasTask(app, 'Chair');
+  const filmFor = (value: string) => ({
+    ...LAMP, scenes: [{ ...LAMP.scenes[0], text: { headline: { value } } }, ...LAMP.scenes.slice(1)],
+  });
+  const lamp = await seedFilm(app, first.workspace, filmFor('Lamp headline'));
+  const chair = await seedFilm(app, second.workspace, filmFor('Chair headline'));
+  const services = await observeCanvasWrites(app);
+  const show = async (cid: string) => {
+    await enterTask(app, cid);
+    await openCanvas(page, { width: 1760, height: 1000 });
+    await canvasParts(page).face('scene:open').click();
+  };
+  const { field, toast } = canvasParts(page);
+  const textOf = (film: typeof lamp) => film.manifest().scenes[0].text.headline.value;
+
+  await services.refuse('set_text');
+  await show(first.cid);
+  await field('text').fill('Keep this with the lamp');
+  await field('text').press('Enter');
+  await expect(toast("Your words aren't saved yet. Try again.")).toBeVisible();
+  expect(textOf(lamp)).toBe('Lamp headline');
+
+  await show(second.cid);
+  await expect(field('text')).toHaveValue('Chair headline');
+  expect(textOf(chair)).toBe('Chair headline');
+  expect((await services.calls('videoCanvas.edit')).filter(({ payload }) => payload.cid === second.cid)).toEqual([]);
+
+  await services.refuse();
+  await show(first.cid);
+  await expect.poll(() => textOf(lamp)).toBe('Keep this with the lamp');
+  await expect(field('text')).toHaveValue('Keep this with the lamp');
+  expect(textOf(chair)).toBe('Chair headline');
+  expect((await services.calls('videoCanvas.edit')).filter(({ payload }) => payload.cid === second.cid)).toEqual([]);
+});
+
 test('a shot\'s own menu trims it, moves it, plays it and saves it', async ({ orkas: app }, testInfo) => {
   const { page, task, film, bar, face, note, act, menu, toast, order, clipOf, choose } = await openFilm(app);
 

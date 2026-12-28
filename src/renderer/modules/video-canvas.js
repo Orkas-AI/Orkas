@@ -341,7 +341,7 @@
 
   function _forgetChange(take) {
     _pendingMap().delete(_pendingKey(take));
-    _drafts.delete(`prompt:${_dir}|${take.asset_id}`);
+    _drafts.delete(`prompt:${_cid}|${_dir}|${take.asset_id}`);
     _fieldRevision += 1;
     _savePending();
     _render();
@@ -1437,7 +1437,7 @@
     if (item.kind === 'removed') return '';
     if (maker && maker.draft) {
       return _fieldHtml({
-        label: _tr('take.prompt'), value: maker.draft.prompt, rows: 3, key: `draft-prompt:${_dir}|${maker.draft.id}`, commit: 'draft',
+        label: _tr('take.prompt'), value: maker.draft.prompt, rows: 3, key: `draft-prompt:${_cid}|${_dir}|${maker.draft.id}`, commit: 'draft',
         data: { draft: maker.draft.id }, disabled: readOnly, placeholder: _tr('shot_empty'),
       });
     }
@@ -1445,7 +1445,7 @@
       const words = maker.pending && maker.pending.prompt !== undefined ? maker.pending.prompt : maker.take.prompt;
       return _fieldHtml({
         label: _tr('take.prompt'), hint: maker.redoable && !readOnly ? _tr('redo_if_changed') : '', value: words, rows: 3,
-        key: `prompt:${_dir}|${maker.take.asset_id}`, commit: 'prompt', disabled: readOnly || !maker.redoable,
+        key: `prompt:${_cid}|${_dir}|${maker.take.asset_id}`, commit: 'prompt', disabled: readOnly || !maker.redoable,
       });
     }
     const design = item.scene ? item.scene.design : item.plan;
@@ -1453,7 +1453,7 @@
     return ['action', 'camera'].filter((slot) => item.scene || design[slot]).map((slot) => _fieldHtml({
       label: _tr(`board.${slot}`), hint: slot === 'action' && !readOnly && _isRemade(item) ? _tr('redo_if_changed') : '',
       value: design[slot] || '', rows: slot === 'action' ? 2 : 1,
-      key: `design:${_dir}|${_video().id}|${item.id}|${slot}`, commit: 'design',
+      key: `design:${_cid}|${_dir}|${_video().id}|${item.id}|${slot}`, commit: 'design',
       data: { scene: item.id, slot }, disabled: readOnly || !item.scene,
       placeholder: slot === 'action' && !readOnly ? _tr('shot_empty') : '',
     })).join('');
@@ -1471,7 +1471,7 @@
       const name = texts.length > 1 ? _tr('words', { n: index + 1 }) : _tr('board.screen');
       return _fieldHtml({
         ...(listed ? { name } : { label: name }), value: text.value,
-        key: `text:${_dir}|${_video().id}|${scene.id}|${text.slot}`, commit: 'text', data: { scene: scene.id, slot: text.slot },
+        key: `text:${_cid}|${_dir}|${_video().id}|${scene.id}|${text.slot}`, commit: 'text', data: { scene: scene.id, slot: text.slot },
         disabled: readOnly, placeholder: _tr('no_words'),
       });
     }).join('');
@@ -1491,7 +1491,7 @@
       ? _pageRowHtml('words', _tr('words_on_screen'), _tr('words_count', { n: scene.texts.length })) : _screenFields(item, readOnly, false);
     const narration = !scene.narration ? '' : scene.narration_editable
       ? _fieldHtml({
-        label: _tr('narration_label'), value: scene.narration, rows: 2, key: `narration:${_dir}|${_video().id}|${scene.id}`,
+        label: _tr('narration_label'), value: scene.narration, rows: 2, key: `narration:${_cid}|${_dir}|${_video().id}|${scene.id}`,
         commit: 'narration', data: { scene: scene.id }, disabled: readOnly,
       })
       : _rowHtml(_tr('narration_label'), `<span class="video-canvas-words">${_h(scene.narration)}</span>`);
@@ -1797,7 +1797,7 @@
     if (card.key === VM.PRODUCT_CARD_KEY) {
       _patch(note, 'facts', JSON.stringify([card.facts, visit]), card.facts.map((fact, index) => _fieldHtml({
         label: index ? '' : _tr('fact_text'), hint: fact.source === 'unverified' ? _tr('fact_unverified') : '', value: fact.text,
-        key: `fact:${_dir}|${fact.id}`, commit: 'fact', data: { fact: fact.id }, disabled: readOnly,
+        key: `fact:${_cid}|${_dir}|${fact.id}`, commit: 'fact', data: { fact: fact.id }, disabled: readOnly,
       })).join('') + _remarkHtml(_tr('product_hint')));
       return;
     }
@@ -2531,7 +2531,7 @@
     return false;
   }
 
-  const _unsavedOf = (draft) => _unsavedWords.get(`draft-prompt:${_dir}|${draft.id}`);
+  const _unsavedOf = (draft) => _unsavedWords.get(`draft-prompt:${_cid}|${_dir}|${draft.id}`);
   /** Words of the film on screen that are not saved, a new shot's only when the shot is in it. */
   function _unsavedHere() {
     if (!_unsavedWords.size) return null;
@@ -2772,7 +2772,7 @@
     if (!_acceptsTarget(target)) return;
     if (!result || !result.ok) _warn(_refusalMessage(result));
     if (_noteKey === draft.key) _closeNote();
-    for (const kept of [_drafts, _unsavedWords]) kept.delete(`draft-prompt:${target.dir}|${draft.id}`);
+    for (const kept of [_drafts, _unsavedWords]) kept.delete(`draft-prompt:${target.cid}|${target.dir}|${draft.id}`);
     await refresh();
   }
 
@@ -2947,7 +2947,7 @@
     if (!draft) {
       // The words, footage and settings went with the request, and the new result carries them.
       _pendingMap(target.cid).delete(_pendingKey(take, target.dir));
-      _drafts.delete(`prompt:${target.dir}|${take.asset_id}`);
+      _drafts.delete(`prompt:${target.cid}|${target.dir}|${take.asset_id}`);
       _savePending(target.cid);
     }
     return { ok: true, event };
@@ -3990,7 +3990,7 @@
       if (event.kind === 'new_shot' && event.shot) {
         // The clip takes the new shot's place, and its open note.
         if (event.dir === _dir && _noteKey === event.shot) _noteKey = `shot:${event.shot.slice('draft:'.length)}`;
-        _drafts.delete(`draft-prompt:${event.dir}|${event.shot.slice('draft:'.length)}`);
+        _drafts.delete(`draft-prompt:${event.cid}|${event.dir}|${event.shot.slice('draft:'.length)}`);
       }
       const target = _target();
       const read = refresh();
