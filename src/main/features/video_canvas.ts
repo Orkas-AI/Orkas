@@ -10,7 +10,6 @@
  * the rest.
  */
 import { createHash, randomBytes } from 'node:crypto';
-import type { Stats } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -22,7 +21,7 @@ import { bundledFfmpegPaths } from '../util/bundled-runtime';
 import { fileEditLock } from '../util/locks';
 import { logErrorSummary, maskId } from '../util/log-redact';
 import { isPathAllowed } from '../util/path-sandbox';
-import { sha256OfFileStream } from '../util/sha256';
+import { rememberedSha256 } from '../util/sha256';
 import { resolveLocalMediaPath } from './chat_attachments';
 import { getConversationWorkspacePath } from './group_chat/conv_workspace';
 import { importProductionFile } from './video_production_spend';
@@ -756,45 +755,6 @@ function narrationVoice(scene: VideoScene, rowOf: ReadonlyMap<string, VideoAsset
  * named the voice in fields of its own; the Agent still knows the voice it used. A scene with
  * neither has no words to change.
  */
-/** Narration audio hashes by file, kept while the file is the same one (the oldest go first). */
-const NARRATION_HASHES_KEPT = 2048;
-const narrationHashes = new Map<string, { stamp: string; sha256: string }>();
-
-function fileStamp(stat: Stats): string {
-  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-}
-
-/** sha256 of a narration file; hashed again only when the file changed. */
-async function narrationSha256(fileAbs: string): Promise<string | null> {
-  const before = await fs.stat(fileAbs).catch(() => null);
-  if (!before?.isFile()) {
-    narrationHashes.delete(fileAbs);
-    // As before: an unreadable file has no hash.
-    return sha256OfFileStream(fileAbs).catch(() => null);
-  }
-  const stamp = fileStamp(before);
-  const known = narrationHashes.get(fileAbs);
-  if (known?.stamp === stamp) {
-    narrationHashes.delete(fileAbs);
-    narrationHashes.set(fileAbs, known);
-    return known.sha256;
-  }
-  const sha256 = await sha256OfFileStream(fileAbs).catch(() => null);
-  const after = await fs.stat(fileAbs).catch(() => null);
-  // Kept only for bytes that did not change while they were read.
-  if (sha256 && after && fileStamp(after) === stamp) {
-    narrationHashes.delete(fileAbs);
-    narrationHashes.set(fileAbs, { stamp, sha256 });
-    while (narrationHashes.size > NARRATION_HASHES_KEPT) narrationHashes.delete(narrationHashes.keys().next().value as string);
-  }
-  return sha256;
-}
-
-/** Test hook: forget the narration hashes kept so far. */
-export function resetNarrationHashesForTest(): void {
-  narrationHashes.clear();
-}
-
 async function heardNarration(
   productionAbs: string,
   scenes: readonly VideoScene[],
@@ -808,7 +768,7 @@ async function heardNarration(
     if (!row) continue;
     const fileAbs = path.resolve(productionAbs, row.path);
     // Hashed again only when the file changed: every read of the canvas checks each line.
-    const sha256 = anyDelivered && isPathAllowed(fileAbs, [productionAbs]) ? await narrationSha256(fileAbs) : null;
+    const sha256 = anyDelivered && isPathAllowed(fileAbs, [productionAbs]) ? await rememberedSha256(fileAbs) : null;
     const words = (sha256 && delivered[sha256]) || (typeof row.prompt === 'string' && row.prompt.trim() ? [row.prompt] : []);
     if (words.length) heard.set(scene.id, words);
   }

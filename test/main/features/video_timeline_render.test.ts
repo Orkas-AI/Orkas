@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
-import { syncBuiltinESMExports } from 'node:module';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
@@ -1219,6 +1219,37 @@ describe('delivering a file the timeline has moved on from', () => {
       return Math.hypot(sine, cosine) / (pcm.length / 2);
     });
   }
+
+  // 2026-12-23 review: every read of the canvas read the whole file of every clip that is heard.
+  it('reads the sound of a delivered film again only when its file changed', async () => {
+    const root = makeRoot();
+    const p = setup(root, { manifest: timeline([{ id: 'a', clips: [{ id: 'c1', asset: 'clip', in: 0, dur: 1, audio: 'keep' }] }]) });
+    const silent = path.join(root, 'silent.mp4');
+    fs.renameSync(p.clip, silent);
+    ffmpeg(['-i', silent, '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2', '-c:v', 'copy', '-c:a', 'aac', '-shortest', p.clip]);
+    expect(await renderVideoTimeline(p.options())).toMatchObject({ ok: true });
+    expect(await deliver(p, root)).toMatchObject({ ok: true });
+    const nodeFs = createRequire(import.meta.url)('node:fs') as typeof fs;
+    const streams = nodeFs.createReadStream;
+    let reads = 0;
+    const spy = vi.spyOn(nodeFs, 'createReadStream').mockImplementation(((file: fs.PathLike, ...rest: unknown[]) => {
+      if (String(file) === p.clip) reads += 1;
+      return (streams as (...args: unknown[]) => fs.ReadStream)(file, ...rest);
+    }) as typeof streams);
+    syncBuiltinESMExports();
+    try {
+      for (let time = 0; time < 3; time += 1) expect(await timelineAheadOfDelivery(p.options())).toBe(false);
+      expect(reads).toBe(1);
+      // Same size and time, other bytes.
+      const { mtime } = fs.statSync(p.clip);
+      const bytes = fs.readFileSync(p.clip);
+      bytes[bytes.length - 1] ^= 1;
+      fs.writeFileSync(p.clip, bytes);
+      fs.utimesSync(p.clip, mtime, mtime);
+      expect(await timelineAheadOfDelivery(p.options())).toBe(true);
+      expect(reads).toBe(2);
+    } finally { spy.mockRestore(); syncBuiltinESMExports(); }
+  });
 
   it('cancels an in-progress asset fingerprint before rendering any frames', async () => {
     const root = makeRoot();

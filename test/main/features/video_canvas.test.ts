@@ -42,6 +42,7 @@ vi.mock('../../../src/main/features/tts_capabilities', async (importOriginal) =>
 });
 
 import { bundledFfmpegPaths } from '../../../src/main/util/bundled-runtime';
+import { forgetHashesForTest } from '../../../src/main/util/sha256';
 import {
   applyVideoCanvasDraftChange,
   applyVideoCanvasEdit,
@@ -49,7 +50,6 @@ import {
   productionRevision,
   readVideoCanvasProductions,
   readVideoCanvasVoices,
-  resetNarrationHashesForTest,
   saveVideoCanvasLayout,
   videoUpToDate,
   type VideoCanvasDraftChange,
@@ -1287,7 +1287,7 @@ describe('changing narration and the voice', () => {
   });
 
   it('hashes a delivered line again only when its audio changed, whatever its name', async () => {
-    resetNarrationHashesForTest();
+    forgetHashesForTest();
     writeLedger([writtenByAgent('voice-hook'), writtenByAgent('voice-body'), RECORDING]);
     deliver({ 'voice-hook': 'Bright light for late nights.', 'voice-body': 'It charges in an hour.' });
     const nodeFs = createRequire(import.meta.url)('node:fs') as typeof fs;
