@@ -21,8 +21,7 @@
   border-radius: 0; box-shadow: none;
 }
 .preview-window .saved-app-viewer-header { display: none; }
-.preview-window .chat-file-viewer-header,
-.preview-window .chat-artifact-viewer-header { display: contents; }
+.preview-window .chat-file-viewer-header { display: contents; }
 .preview-window .chat-file-viewer-actions,
 .preview-window .chat-lightbox-actions {
   position: absolute; top: 12px; right: 12px; --orkas-ui-layer: chrome; z-index: 4;
@@ -33,6 +32,19 @@
 .preview-window .chat-file-viewer-actions:focus-within,
 .preview-window .chat-lightbox-actions:hover,
 .preview-window .chat-lightbox-actions:focus-within { opacity: 1; }
+/* Web pages, applications and the PDF reader put their own buttons in the top
+   corner, so their toolbar gets a row above the content instead of floating.
+   PREVIEW_TOOLBAR_HEIGHT in main/features/preview_windows.ts is this height. */
+.preview-window .chat-file-viewer.has-docked-actions .chat-file-viewer-header,
+.preview-window .chat-artifact-viewer-header {
+  display: flex; justify-content: flex-end;
+  box-sizing: border-box; min-height: 40px; padding: 5px 12px;
+}
+.preview-window .has-docked-actions .chat-file-viewer-actions,
+.preview-window .chat-artifact-viewer-header .chat-file-viewer-actions {
+  position: static; max-width: 100%; padding: 0;
+  border: 0; background: none; box-shadow: none; opacity: 1;
+}
 .preview-window .chat-lightbox-actions:not(:has(> button:not([hidden]):not(.chat-lightbox-close))) { display: none; }
 .preview-window .chat-lightbox-actions > button {
   background: transparent; box-shadow: none;

@@ -41,7 +41,7 @@ it('clamps hostile HTML geometry to the independently measured iframe and never 
   const {resolve}=await import('node:path');
   const {chatMediaLocalUrl}=await import('../../../../src/main/util/chat-media-url');
   const file=resolve('source.html');
-  const identity={path:file,frame:true,frameUrl:chatMediaLocalUrl(file),viewport:{width:1000,height:800},offset:{x:100,y:80,width:300,height:200},frameClip:{x:100,y:80,width:300,height:200}};
+  const identity={path:file,frame:true,frameUrl:chatMediaLocalUrl(file),viewport:{width:1000,height:800},toolbarHeight:40,offset:{x:100,y:80,width:300,height:200},frameClip:{x:100,y:80,width:300,height:200}};
   const geometry={format:'preview',rotation:0,pageCount:1,clip:{x:-1000,y:-1000,width:10000,height:10000},viewport:{width:300,height:200},pages:[{page:1,x:-1180,y:-1200,width:10240,height:10240}],layout:{width:10240,height:10240,spans:[{text:'OUTSIDE_CANARY',x:.126,y:.126,width:.005,height:.005}]}};
   const png=await sharp({create:{width:160,height:80,channels:4,background:'#ddeeff'}}).png().toBuffer();
   const frame={name:'orkas-region-preview',url:identity.frameUrl,executeJavaScript:vi.fn(async()=>structuredClone(geometry))};
@@ -52,6 +52,8 @@ it('clamps hostile HTML geometry to the independently measured iframe and never 
   expect(sender.capturePage).toHaveBeenCalledWith({x:200,y:160,width:160,height:80});
   expect(crop.text).toBe('');
   expect(crop.png).toEqual(png);
+  // The saved viewport is the page's own area, not the toolbar row above it.
+  expect(crop.viewport).toEqual({width:1000,height:760,zoom:1});
 });
 
 it('preserves a hidden worksheet when the native preview has a fractional width', async () => {

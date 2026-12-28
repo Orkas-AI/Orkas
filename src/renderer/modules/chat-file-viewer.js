@@ -681,7 +681,7 @@ function _teardownViewerContent(reason = 'replaced') {
     _viewerBody.innerHTML = '';
   }
   if (_viewerMdActions) _viewerMdActions.innerHTML = '';
-  if (_viewerEl) _viewerEl.classList.remove('is-markdown', 'is-text', 'is-office', 'is-office-fit', 'is-html-canvas');
+  if (_viewerEl) _viewerEl.classList.remove('is-markdown', 'is-text', 'is-office', 'is-office-fit', 'is-html-canvas', 'has-docked-actions');
 }
 
 function _typesetViewerMarkdown() {
@@ -936,6 +936,8 @@ async function _openViewerShell(displayName, opts) {
   if (opts && opts.kind === 'markdown') el.classList.add('is-markdown');
   if (opts && opts.kind === 'text') el.classList.add('is-text');
   if (opts && opts.kind === 'office') el.classList.add('is-office');
+  // These documents bring their own buttons; see preview.css.
+  if (kind === 'html' || kind === 'pdf') el.classList.add('has-docked-actions');
   el.classList.add('is-open');
   el.setAttribute('aria-hidden', 'false');
   if (!_viewerKeyHandler) {

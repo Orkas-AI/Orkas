@@ -58,9 +58,11 @@ const identityScript = `(() => {
     if(right<=left||bottom<=top)return null;
     frameClip={x:left,y:top,width:right-left,height:bottom-top};
   }
-  return {path:typeof _viewerCurrentPath==='undefined'?null:_viewerCurrentPath,frame:!!f,frameClip,frameUrl:f?.src,viewport:{width:innerWidth,height:innerHeight},offset:r?{x:r.x,y:r.y,width:r.width,height:r.height}:null};
+  return {path:typeof _viewerCurrentPath==='undefined'?null:_viewerCurrentPath,frame:!!f,frameClip,frameUrl:f?.src,viewport:{width:innerWidth,height:innerHeight},
+    toolbarHeight:document.querySelector('.preview-window .chat-file-viewer.has-docked-actions')?host.getBoundingClientRect().top:0,
+    offset:r?{x:r.x,y:r.y,width:r.width,height:r.height}:null};
 })()`;
-export async function previewIdentity(sender: WebContents,userId?:string): Promise<{path:string;cid?:string; image?:boolean; frame?:boolean; frameUrl?:string; frameClip?:Box; viewport?:{width:number;height:number}; imageState?:{scale:number;tx:number;ty:number}; offset?:{x:number;y:number;width:number;height:number}}> {
+export async function previewIdentity(sender: WebContents,userId?:string): Promise<{path:string;cid?:string; image?:boolean; frame?:boolean; frameUrl?:string; frameClip?:Box; viewport?:{width:number;height:number}; toolbarHeight?:number; imageState?:{scale:number;tx:number;ty:number}; offset?:{x:number;y:number;width:number;height:number}}> {
   if(typeof sender.executeJavaScript!=='function')fail();
   const identity=await probe(sender,()=>sender.executeJavaScript(identityScript));
   if(!identity||typeof identity.path!=='string'||!previewFormat(identity.path)) fail();
@@ -265,7 +267,8 @@ export async function capturePreviewRegion(sender: WebContents, page:number, rec
     const meta = await imageMetadata(png);
     if (meta.width !== clip.width || meta.height !== clip.height) fail();
     const zoom=typeof sender.getZoomFactor==='function'?sender.getZoomFactor():1;
-    const viewport=identity.viewport?{width:Math.round(identity.viewport.width*zoom),height:Math.round(identity.viewport.height*zoom),zoom}:undefined;
+    // Saved without the toolbar row: this is the area to give the page back.
+    const viewport=identity.viewport?{width:Math.round(identity.viewport.width*zoom),height:Math.round((identity.viewport.height-(identity.toolbarHeight||0))*zoom),zoom}:undefined;
     const viewportOrigin: PreviewViewportOrigin = { ...((geometry as any).scrollOrigin || {
       x: (geometry.clip.x - p.x) / p.width, y: (geometry.clip.y - p.y) / p.height, width: 0, height: 0,
     }) };
