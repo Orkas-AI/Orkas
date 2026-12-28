@@ -144,10 +144,13 @@ async function loadModuleWithRunner(opts: {
 
 /** Load with a stubbed agent catalog. The tmp workspace has no agents on
  *  disk, so cycle-ordering behaviour needs more than the `_default` bucket. */
-async function loadModuleWithAgents(agentIds: string[]) {
+async function loadModuleWithAgents(agentIds: string[], cliAgentIds: string[] = []) {
   vi.resetModules();
   vi.doMock('../../../src/main/features/agents', () => ({
-    listAgents: async () => agentIds.map((id) => ({ agent_id: id, enabled: true })),
+    listAgents: async () => [
+      ...cliAgentIds.map((id) => ({ agent_id: id, enabled: true, runtime: { kind: 'cli', cli: 'claude' } })),
+      ...agentIds.map((id) => ({ agent_id: id, enabled: true })),
+    ],
   }));
   const users = await import('../../../src/main/features/users');
   users.activateUser(TEST_UID);
@@ -313,6 +316,22 @@ describe('reflection-orchestrator › pickAgentsForCycle', () => {
 // ── runOneCycle ──────────────────────────────────────────────────────────
 
 describe('reflection-orchestrator › runOneCycle', () => {
+  it('leaves external CLI Agents to their own memory, whatever they left unread', async () => {
+    const mod = await loadModuleWithAgents(['writer'], ['claude-code', 'codex']);
+    // Reviewed by an earlier version, and never reviewed at all.
+    writeReflectionState(TEST_UID, { 'claude-code': new Date(NOW - 48 * HOUR).toISOString() });
+    const scanned: string[] = [];
+    const reviewed: string[] = [];
+    await mod.runOneCycle(TEST_UID, {
+      now: () => NOW, isIdle: () => true,
+      isDirty: async (_uid, agentId) => { scanned.push(agentId); return true; },
+      reflect: async (_uid, agentId) => { reviewed.push(agentId); return { outcome: 'reflected', through: null, conversationCount: 1 } as never; },
+    });
+    expect([...new Set(reviewed)].sort()).toEqual([mod.DEFAULT_AGENT_ID, 'writer'].sort());
+    expect(scanned).not.toContain('claude-code');
+    expect(scanned).not.toContain('codex');
+  });
+
   const NOW = Date.parse('2026-05-21T12:00:00Z');
 
   it('returns 0 when no agents are eligible', async () => {
