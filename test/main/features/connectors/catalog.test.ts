@@ -145,6 +145,7 @@ describe('connector catalog', () => {
       ['stripe', 'Stripe', 'developer', 'https://mcp.stripe.com'],
       ['supabase', 'Supabase', 'developer', 'https://mcp.supabase.com/mcp'],
       ['close', 'Close', 'productivity', 'https://mcp.close.com/mcp'],
+      ['atomicmail', 'Atomic Mail', 'communication', 'https://mcp.atomicmail.ai/mcp'],
       ['webflow', 'Webflow', 'productivity', 'https://mcp.webflow.com/mcp'],
     ];
 

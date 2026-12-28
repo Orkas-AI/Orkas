@@ -1109,6 +1109,7 @@
   "connectors.catalog.apaleo.description": "檢視住宿物業及房型；管理飯店客房單位。",
   "connectors.catalog.asana.description": "管理專案、工作、子工作及留言。",
   "connectors.catalog.asin-data-api.description": "管理 Amazon 商品資料收集請求，並查看收集目的地。",
+  "connectors.catalog.atomicmail.description": "搜尋收件匣並閱讀郵件。授權傳送後，還能寄送新郵件或在同一討論串中回覆。",
   "connectors.catalog.atlassian.description": "連接 Jira、Confluence 及其他 Atlassian 工作資料，以搜尋、讀取及更新議題、頁面及專案脈絡。",
   "connectors.catalog.attio.description": "尋找及更新 CRM 紀錄、筆記及後續追蹤工作。",
   "connectors.catalog.base-shop.description": "連接日本 BASE 商店，以讀取商品、訂單及庫存，並在確認後更新品項或款式庫存。需要已核准的 BASE 開發者應用程式。",

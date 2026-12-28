@@ -2416,6 +2416,33 @@ describe('OAuth refresh ownership', () => {
       .toContain('get_search_console_performance');
   });
 
+  it.each([false, true])('limits Atomic Mail discovery to the granted scopes (send: %s)', async (send) => {
+    const reads = ['read_inbox', 'read_message', 'search_messages'];
+    const writes = ['send_email', 'reply_to_message'];
+    mocks.dcr.startMcpDcrOAuth = vi.fn(async () => ({
+      grant: {
+        access_token: 'test-token', refresh_token: null, expires_at: Date.now() + 3600000,
+        scopes: send ? ['mail.read', 'mail.send'] : ['mail.read'], token_type: 'Bearer',
+      },
+      client: {
+        client_id: 'test-client', authorization_endpoint: 'https://auth.atomicmail.ai/oauth/authorize',
+        token_endpoint: 'https://auth.atomicmail.ai/oauth/token',
+      },
+    }));
+    mocks.mcp.listTools = vi.fn(async () =>
+      [...reads, ...writes, 'jmap_request', 'run_preset'].map(name => ({ name, description: name, input_schema: {} })));
+    const registry = await import('../../../../src/main/features/connectors/registry');
+    const manager = await import('../../../../src/main/features/connectors/manager');
+    await manager.connectViaOAuth(TEST_UID, 'atomicmail');
+    const tools = registry.load(TEST_UID).connections.atomicmail.tools_cache;
+    expect(tools.map(tool => tool.name)).toEqual(send ? [...reads, ...writes] : reads);
+    await expect(manager.callTool(TEST_UID, 'atomicmail', 'jmap_request', {})).rejects.toThrow('connector_tool_not_allowed');
+    if (!send) {
+      await expect(manager.callTool(TEST_UID, 'atomicmail', 'send_email', {})).rejects.toMatchObject({ code: 'missing_required_scopes' });
+    }
+    expect(mocks.mcp.callTool).not.toHaveBeenCalled();
+  });
+
   it('filters remote commerce tools at discovery and denies direct calls outside catalog policy', async () => {
     mocks.dcr.startMcpDcrOAuth = vi.fn(async () => ({
       grant: {

@@ -1109,6 +1109,7 @@
   "connectors.catalog.apaleo.description": "Consulta propiedades y tipos de habitación; gestiona unidades hoteleras.",
   "connectors.catalog.asana.description": "Gestiona proyectos, tareas, subtareas y comentarios.",
   "connectors.catalog.asin-data-api.description": "Gestiona solicitudes de recopilación de datos de productos de Amazon e inspecciona los destinos de recopilación.",
+  "connectors.catalog.atomicmail.description": "Busca y lee correos en tu bandeja de entrada. Con permiso de envío, envía mensajes y responde en el mismo hilo.",
   "connectors.catalog.atlassian.description": "Conecta Jira, Confluence y otros datos de trabajo de Atlassian para buscar, leer y actualizar incidencias, páginas y contexto de proyectos.",
   "connectors.catalog.attio.description": "Busca y actualiza registros de CRM, notas y tareas de seguimiento.",
   "connectors.catalog.base-shop.description": "Conecta una tienda japonesa de BASE para leer productos, pedidos y existencias, y actualizar las existencias de artículos o variantes con confirmación. Requiere una aplicación de desarrollador de BASE aprobada.",

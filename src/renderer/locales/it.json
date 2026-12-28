@@ -1109,6 +1109,7 @@
   "connectors.catalog.apaleo.description": "Visualizza strutture e tipologie di camere; gestisci le unità alberghiere.",
   "connectors.catalog.asana.description": "Gestisci progetti, attività, sottoattività e commenti.",
   "connectors.catalog.asin-data-api.description": "Gestisci le richieste di raccolta dei dati dei prodotti Amazon ed esamina le destinazioni della raccolta.",
+  "connectors.catalog.atomicmail.description": "Cerca e leggi le email in arrivo. Con il permesso di invio, puoi scrivere nuovi messaggi e rispondere nella stessa conversazione.",
   "connectors.catalog.atlassian.description": "Collega Jira, Confluence e altri dati di lavoro di Atlassian per cercare, leggere e aggiornare segnalazioni, pagine e informazioni di contesto dei progetti.",
   "connectors.catalog.attio.description": "Trova e aggiorna record CRM, note e attività di follow-up.",
   "connectors.catalog.base-shop.description": "Collega un negozio BASE giapponese per leggere prodotti, ordini e scorte e aggiornare le scorte di articoli o varianti previa conferma. Richiede un'app sviluppatore BASE approvata.",

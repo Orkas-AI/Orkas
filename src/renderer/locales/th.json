@@ -1109,6 +1109,7 @@
   "connectors.catalog.apaleo.description": "ดูที่พักและประเภทห้อง จัดการหน่วยห้องพักของโรงแรม",
   "connectors.catalog.asana.description": "จัดการโปรเจกต์ งาน งานย่อย และความคิดเห็น",
   "connectors.catalog.asin-data-api.description": "จัดการคำขอเก็บข้อมูลสินค้า Amazon และตรวจสอบปลายทางการเก็บข้อมูล",
+  "connectors.catalog.atomicmail.description": "ค้นหาและอ่านอีเมลในกล่องจดหมาย เมื่อได้รับสิทธิ์ส่ง คุณจะส่งอีเมลใหม่และตอบกลับในชุดข้อความเดิมได้",
   "connectors.catalog.atlassian.description": "เชื่อมต่อ Jira, Confluence และข้อมูลงานอื่นๆ ของ Atlassian เพื่อค้นหา อ่าน และอัปเดตปัญหา หน้า และบริบทของโปรเจกต์",
   "connectors.catalog.attio.description": "ค้นหาและอัปเดตระเบียน CRM บันทึกย่อ และงานติดตามผล",
   "connectors.catalog.base-shop.description": "เชื่อมต่อร้าน BASE ในญี่ปุ่นเพื่ออ่านสินค้า คำสั่งซื้อ และสต็อก และอัปเดตสต็อกสินค้าหรือตัวเลือกสินค้าหลังยืนยัน ต้องมีแอปนักพัฒนา BASE ที่ได้รับอนุมัติ",

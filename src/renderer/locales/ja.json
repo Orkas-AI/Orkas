@@ -1109,6 +1109,7 @@
   "connectors.catalog.apaleo.description": "施設や客室タイプを確認し、客室情報を管理します。",
   "connectors.catalog.asana.description": "プロジェクト、タスク、サブタスク、コメントを管理します。",
   "connectors.catalog.asin-data-api.description": "Amazon 商品データの収集リクエストを管理し、収集先を確認します。",
+  "connectors.catalog.atomicmail.description": "受信トレイでメールを検索して読みます。送信を許可すると、新規メールの送信や同じスレッドでの返信もできます。",
   "connectors.catalog.atlassian.description": "Jira、Confluence などの Atlassian 業務データに接続し、課題、ページ、プロジェクト情報を検索・読み取り・更新します。",
   "connectors.catalog.attio.description": "顧客レコード、メモ、フォローアップタスクを検索・更新します。",
   "connectors.catalog.base-shop.description": "BASE ショップの商品・注文・在庫を参照し、確認後に商品またはバリエーションの在庫を更新します。承認済み開発者アプリが必要です。",
