@@ -141,6 +141,37 @@ describe('agent detail return navigation', () => {
     expect(element('agents-detail-view').style.display).toBe('none');
   });
 
+  it('keeps the AI Team editor across tab changes until Back explicitly closes it', async () => {
+    const { context, element, setView } = loadNavigation('agents');
+    await context.openAgentDetail('agent-a');
+    context._selectedAgent = { id: 'agent-a' };
+    context._agentEditing = true;
+
+    for (const view of ['skills', 'new-chat', 'agents']) {
+      context._resetAgentsDetailForNavigation();
+      setView(view);
+    }
+    expect(context._exitAgentEditMode).not.toHaveBeenCalled();
+    expect(context._selectedAgent?.id).toBe('agent-a');
+    expect(element('agents-detail-view').style.display).toBe('flex');
+    expect(element('panel-agents').classList.contains('resource-detail-overlay')).toBe(false);
+
+    context._returnFromAgentsDetailView();
+    expect(context._exitAgentEditMode).toHaveBeenCalledTimes(1);
+    expect(element('agents-grid-view').style.display).toBe('flex');
+    expect(context._selectedAgent).toBeNull();
+  });
+
+  it('still dismisses an editor opened as a temporary project overlay', async () => {
+    const { context, element } = loadNavigation('project', 'project-a');
+    await context.openAgentDetail('agent-a');
+    context._agentEditing = true;
+    context._resetAgentsDetailForNavigation();
+    expect(context._exitAgentEditMode).toHaveBeenCalledTimes(1);
+    expect(element('panel-agents').classList.contains('resource-detail-overlay')).toBe(false);
+    expect(element('agents-grid-view').style.display).toBe('flex');
+  });
+
   it('dismisses an open detail before explicit navigation so the tab reopens on its grid', async () => {
     const { context, element } = loadNavigation('conversation', 'conversation-a');
 

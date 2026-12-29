@@ -217,6 +217,55 @@ test.describe('agents and skills', () => {
     )).toContain("This is the Agent's default capability boundary");
   });
 
+  test('keeps AI Team authoring and subsequent edits across sidebar navigation', async ({ modelOrkas: app }, info) => {
+    const page = app.page!;
+    let release!: () => void;
+    const waitFor = new Promise<void>(resolve => { release = resolve; });
+    app.setModelRequestScript(() => ({
+      text: 'Workflow ready.\n\n<agent><workflow>Review the draft.</workflow></agent>',
+      waitFor,
+    }));
+    await openSidebarEntry(page, '#agents-btn');
+    await page.locator('#create-agent-btn').click();
+    await page.locator('#agent-name-input').fill('DraftReviewer');
+    await page.locator('#agent-desc-input').fill('Review drafts for clarity.');
+    await page.locator('#agent-save-btn').click();
+
+    const input = page.locator('#agents-chat-input');
+    const name = page.locator('#agents-detail-name-input');
+    try {
+      await expect.poll(() => app.modelRequests.length).toBe(1);
+      await input.fill('Keep the summary short.');
+      await openSidebarEntry(page, '#new-chat-btn');
+      await expect(page.locator('#new-chat-input')).toBeVisible();
+    } finally {
+      release();
+    }
+    await expect(page.locator('#agents-chat-messages [data-role="final"]').last()).toContainText('Workflow ready.');
+    await expect(page.locator('#new-chat-input')).toBeVisible();
+    await openSidebarEntry(page, '#agents-btn');
+    await expect(name).toBeVisible();
+    await expect(name).toHaveValue('DraftReviewer');
+    await expect(input).toHaveValue('Keep the summary short.');
+    await expect(page.locator('#agents-detail-workflow')).toHaveText('Review the draft.');
+    expect(app.modelRequests).toHaveLength(1);
+
+    await page.locator('#agent-edit-btn').click();
+    await expect(input).toBeHidden();
+    await page.locator('#agent-edit-btn').click();
+    await expect(input).toBeVisible();
+    await name.fill('DraftReviewerV2');
+    await openSidebarEntry(page, '#skills-btn');
+    await expect(page.locator('#panel-skills')).toBeVisible();
+    await openSidebarEntry(page, '#agents-btn');
+    await expect(name).toBeVisible();
+    await expect(name).toHaveValue('DraftReviewerV2');
+    await page.screenshot({ path: info.outputPath('agent-editor.png') });
+    await page.locator('#agents-back-btn').click();
+    await expect(page.locator('#agents-grid-view')).toBeVisible();
+    await expect(page.locator('.agent-card-name', { hasText: 'DraftReviewerV2' })).toBeVisible();
+  });
+
   test('keeps Agent configuration after a truncated edit and retries on the original Agent', async ({ modelOrkas: app }) => {
     const seed = {
       name: 'ReleaseEditor',
