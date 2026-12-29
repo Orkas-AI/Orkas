@@ -1465,6 +1465,7 @@ describe('conversation sidebar task row actions', () => {
     [[], false, false],
     [[{ kind: 'todo' }], true, false],
     [[{ kind: 'automation' }], false, true],
+    [[{ kind: 'automation', header_only: true }], false, false],
     [[{ kind: 'todo' }, { kind: 'automation' }], true, true],
   ])('shows each associated source beside its conversation title (%#)', (task_links, todo, auto) => {
     const context = loadConversationRenderer();

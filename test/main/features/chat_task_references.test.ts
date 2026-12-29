@@ -75,6 +75,7 @@ describe('conversation task navigation projection', () => {
       { conversation_id: 'active' },
     ]);
     expect(result.get('global')).toEqual([
+      { ...auto, title: 'Daily review', header_only: true },
       { ...todo, project_id: '', title: 'Completed review' },
     ]);
     expect(result.get('project')).toEqual([{ ...todo, title: 'Completed review' }]);
@@ -87,5 +88,26 @@ describe('conversation task navigation projection', () => {
     expect(listAutoTaskSearchRows).toHaveBeenCalledExactlyOnceWith('account-a');
     vi.mocked(activeRunTaskId).mockReturnValue('');
     expect((await conversationTaskLinks('account-a', [{ conversation_id: 'active' }])).get('active')).toEqual([]);
+  });
+
+  it('keeps all bound shortcuts across run end and pause, without duplicates or cross-project links', async () => {
+    const rows = [{ conversation_id: 'chat', project_id: 'p_one' }];
+    const first = { id: auto.task_id, title: 'Daily', content: '', enabled: true,
+      project_id: 'p_one', conversation_id: 'chat' };
+    const second = { ...first, id: 'at_1234abce', title: 'Weekly', enabled: false };
+    const moved = { ...first, id: 'at_1234abcf', project_id: 'p_two' };
+    vi.mocked(listTaskSearchRows).mockResolvedValue([]);
+    vi.mocked(listAutoTaskSearchRows).mockResolvedValue([second, moved, first]);
+    const links = async () => (await conversationTaskLinks('account-a', rows)).get('chat');
+    const daily = { ...auto, project_id: 'p_one', title: first.title };
+    const weekly = { ...daily, task_id: second.id, title: second.title, header_only: true };
+    vi.mocked(activeRunTaskId).mockReturnValue(first.id);
+    expect(await links()).toEqual([daily, weekly]);
+    vi.mocked(activeRunTaskId).mockReturnValue('');
+    expect(await links()).toEqual([{ ...daily, header_only: true }, weekly]);
+    vi.mocked(listAutoTaskSearchRows).mockResolvedValue([second, moved]);
+    expect(await links()).toEqual([weekly]);
+    vi.mocked(listAutoTaskSearchRows).mockResolvedValue([moved]);
+    expect(await links()).toEqual([]);
   });
 });
