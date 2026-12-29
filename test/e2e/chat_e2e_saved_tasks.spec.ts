@@ -350,13 +350,17 @@ test('keeps saved automation and todo shortcuts usable live and after restart', 
   expect(globalTodos.tasks).toEqual([]);
   await app.invoke('projects.tasks.create', { projectId: project.project.project_id, content: 'Another release check' });
   await expect(page.locator('#chat-history [data-saved-task-key]')).toHaveCount(2);
-  await expect(page.locator('#chat-header-task-links')).toBeHidden();
+  const header = () => page.locator('#chat-header [data-header-task-id]');
+  await expect(header()).toHaveAttribute('data-header-task-id', automation.task_id);
+  await expect(header()).toHaveText(/Auto.*Nightly review/);
+  await page.screenshot({ path: testInfo.outputPath('bound-before-run-en.png') });
   const projectIcon = () => page.locator('#chat-header-meta svg.chat-header-meta-project-icon');
   await expect(projectIcon()).toHaveClass(/\bis-folder\b/);
   await expect(projectIcon()).toBeInViewport();
   await expect(page.locator('#chat-header-meta [data-header-project-id]')).toHaveText('Release review');
   await page.screenshot({ path: testInfo.outputPath('conversation-project-folder-en.png') });
   await page.evaluate(() => (window as any).setLang('zh'));
+  await expect(header()).toHaveText(/自动化.*Nightly review/);
   await expect(page.locator('#chat-history [data-saved-task-key] .chat-msg-created-agent-label').first()).toContainText('打开');
   await page.evaluate(() => (window as any).setLang('en'));
   await expect(page.locator('#chat-history [data-saved-task-key] .chat-msg-created-agent-label').first()).toContainText('Open');
@@ -440,8 +444,9 @@ test('keeps saved automation and todo shortcuts usable live and after restart', 
   await page.locator('[data-project-tab="tasks"]').click();
   await page.locator(`#project-tasks-list .conv-item[data-cid="${cid}"]`).click();
   await expect(page.locator('#chat-history [data-saved-task-key]')).toHaveCount(2);
-  await expect(page.locator('#chat-header-task-links')).toBeHidden();
-  await page.locator('#chat-history [data-saved-task-key]', { hasText: 'Nightly review' }).click();
+  await expect(header()).toHaveAttribute('data-header-task-id', automation.task_id);
+  await header().focus();
+  await page.keyboard.press('Enter');
   await expectAutomationFocused();
 
   app.clearModelToolScenario();
@@ -457,6 +462,16 @@ test('keeps saved automation and todo shortcuts usable live and after restart', 
   await expect(page.locator('#chat-history .chat-message.assistant .markdown-body').last())
     .toContainText('The nightly review is complete.');
   await expect(page.locator('#chat-history [data-saved-task-key]', { hasText: 'Nightly review' })).toBeVisible();
+  await expect(page.locator('#chat-send-btn')).not.toHaveClass(/\bstreaming\b/);
+  await app.invoke('autoTasks.setEnabled', { taskId: automation.task_id, enabled: false });
+  await page.evaluate(() => (window as any).loadConversations({ fresh: true }));
+  await expect(header()).toHaveAttribute('data-header-task-id', automation.task_id);
+  await header().click();
+  await expectAutomationFocused();
+  await app.invoke('autoTasks.delete', { taskId: automation.task_id });
+  await page.evaluate((id) => (window as any).setView('conversation', id), cid);
+  await expect(header()).toHaveCount(0);
+  await expect(executionMessage).toHaveCount(1);
 });
 
 test('shows conversation source icons and header shortcuts together without crowding navigation', async ({ orkas: app }, testInfo) => {

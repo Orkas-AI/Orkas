@@ -1866,6 +1866,10 @@ describe('run conversation', () => {
     openConversation('cid_source');
     const firstId = await createdFrom('cid_source');
     const secondId = await createdFrom('cid_source', { content: 'summarize feedback' });
+    const boundIds = async () => (await listTaskSearchRows(TEST_UID))
+      .filter(row => row.conversation_id === 'cid_source').map(row => row.id).sort();
+    expect(await boundIds()).toEqual([firstId, secondId].sort());
+
 
     expect(await runTaskNow(TEST_UID, firstId)).toEqual({ ok: true, cid: 'cid_source' });
     expect(await runTaskNow(TEST_UID, secondId)).toEqual({ ok: true, cid: 'cid_source' });
@@ -1885,6 +1889,7 @@ describe('run conversation', () => {
     expect(await getTask(TEST_UID, secondId)).toMatchObject({
       conversation_id: 'cid_source', run_count: 1, last_run: { cid: 'cid_source' },
     });
+    expect(await boundIds()).toEqual([firstId, secondId].sort());
   });
 
   it.each([false, true])('keeps a saved creation-chat binding (previously run: %s)', async (previouslyRun) => {
@@ -1918,6 +1923,10 @@ describe('run conversation', () => {
       last_run: { cid: 'cid_week_4', started_at: '2026-05-15T09:00:00.000Z', ended_at: '2026-05-15T09:04:00.000Z', status: 'completed' },
     }));
     openConversation('cid_week_4', undefined, taskId);
+    expect(await listTaskSearchRows(TEST_UID)).toContainEqual(expect.objectContaining({
+      id: taskId, conversation_id: 'cid_week_4',
+    }));
+
 
     expect(await runTaskNow(TEST_UID, taskId)).toEqual({ ok: true, cid: 'cid_week_4' });
     expect(autoRuntime.createConversation).not.toHaveBeenCalled();

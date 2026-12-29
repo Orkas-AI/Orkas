@@ -6692,7 +6692,8 @@ function _renderConversationSidebarItem(c, opts = {}) {
   const title = escapeHtml(c.title || t('chat.new_conv_title'));
   const editing = _conversationRowRendersRenameInput(c.conversation_id, opts.listId);
   const isPinned = !!c.pinned_at;
-  const isFromAuto = !!c.origin_auto_task_id || (Array.isArray(c.task_links) && c.task_links.some(task => task.kind === 'automation'));
+  const isFromAuto = !!c.origin_auto_task_id || (Array.isArray(c.task_links)
+    && c.task_links.some(task => task.kind === 'automation' && !task.header_only));
   const isFromTodo = Array.isArray(c.task_links) && c.task_links.some(task => task.kind === 'todo');
   const hidePin = !!opts.hidePin;
   const menuLabel = escapeHtml(t('common.more'));

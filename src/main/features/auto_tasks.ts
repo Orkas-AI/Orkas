@@ -805,9 +805,13 @@ export async function listAutomationRunsForUpdates(uid: string, projectId?: stri
   return rows.filter(row => row.last_run || row.launchFailures?.length);
 }
 
-type TaskSearchRow = Pick<AutoTask, 'id' | 'title' | 'content' | 'enabled' | 'project_id'>;
+function boundConversationId(task: AutoTask): string | undefined {
+  return task.conversation_id || task.last_run?.cid;
+}
+
+type TaskSearchRow = Pick<AutoTask, 'id' | 'title' | 'content' | 'enabled' | 'project_id' | 'conversation_id'>;
 const _searchSnapshots = new FileSnapshotCache<TaskSearchRow>(
-  row => 256 + 2 * ((row.title?.length || 0) + row.content.length),
+  row => 256 + 2 * ((row.title?.length || 0) + row.content.length + (row.conversation_id?.length || 0)),
 );
 
 /** Read-only search projections do not need scheduler device migration or
@@ -818,7 +822,7 @@ export async function listTaskSearchRows(uid: string): Promise<TaskSearchRow[]> 
       _searchSnapshots.read(loc.configFile, async () => {
         const task = await _readOne(uid, loc.taskId, loc);
         return task ? { id: task.id, title: task.title, content: task.content,
-          enabled: task.enabled, project_id: task.project_id } : null;
+          enabled: task.enabled, project_id: task.project_id, conversation_id: boundConversationId(task) } : null;
       })
     ));
     return rows.filter((row): row is TaskSearchRow => row !== null);
@@ -2278,7 +2282,7 @@ async function _launchTask(
     return retryStillAllowed();
   };
   const title = _buildFireTitle(task, catchUp);
-  const boundCid = task.conversation_id || task.last_run?.cid;
+  const boundCid = boundConversationId(task);
   let retriedLookup = false;
   if (boundCid) {
     const readBoundConversation = () => chats.getBoundAutomationConversation(uid, boundCid, task.project_id || null);

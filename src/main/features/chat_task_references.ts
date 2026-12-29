@@ -9,7 +9,7 @@ interface TaskReference {
   fallback_global?: boolean;
 }
 
-export type ConversationTaskLink = Omit<TaskReference, 'fallback_global'> & { title: string };
+export type ConversationTaskLink = Omit<TaskReference, 'fallback_global'> & { title: string; header_only?: true };
 
 /** Read-only sidebar/header projection. One cached task inventory per displayed
  * scope, never one scan per conversation or a new persisted association. */
@@ -18,21 +18,37 @@ export async function conversationTaskLinks(uid: string, rows: Array<{
 }>): Promise<Map<string, ConversationTaskLink[]>> {
   const links = new Map(rows.map(row => [row.conversation_id, [] as ConversationTaskLink[]]));
   if (!rows.length) return links;
-  const automationIds = new Map(rows.map(row => [row.conversation_id,
-    autoTasks.activeRunTaskId(uid, row.conversation_id) || row.origin_auto_task_id || '']));
-  const automations = [...automationIds.values()].some(Boolean) ? await autoTasks.listTaskSearchRows(uid) : [];
+  const automations = await autoTasks.listTaskSearchRows(uid);
   const byId = new Map(automations.map(task => [task.id, task]));
+  const bound = new Map<string, string[]>();
+  for (const task of automations) {
+    const cid = task.conversation_id;
+    if (!cid || !links.has(cid)) continue;
+    const ids = bound.get(cid) || [];
+    ids.push(task.id);
+    bound.set(cid, ids);
+  }
   const scopes = new Map<string, Set<string>>();
   for (const row of rows) {
     const pid = row.project_id || '';
     const cids = scopes.get(pid) || new Set<string>();
     cids.add(row.conversation_id);
     scopes.set(pid, cids);
-    // A saved future target is not a fired task. Reused ordinary conversations
-    // belong to an automation only while that run is actually in progress.
-    const task = byId.get(automationIds.get(row.conversation_id) || '');
-    if (task) links.get(row.conversation_id)!.push({ kind: 'automation', task_id: task.id,
-      project_id: task.project_id || '', title: (task.title || task.content || '').slice(0, 160) });
+    // A saved destination supports navigation even before the first run.
+    // Only a run or its original conversation also gets the sidebar clock.
+    const cid = row.conversation_id;
+    const active = autoTasks.activeRunTaskId(uid, cid);
+    const destinations = links.get(cid)!;
+    const ids = new Set([active, row.origin_auto_task_id, ...(bound.get(cid) || [])]);
+    for (const id of ids) {
+      const task = id && byId.get(id);
+      if (!task) continue;
+      const source = id === active || id === row.origin_auto_task_id;
+      if (!source && (task.project_id || '') !== pid) continue;
+      destinations.push({ kind: 'automation', task_id: task.id, project_id: task.project_id || '',
+        title: (task.title || task.content || '').slice(0, 160), ...(!source && { header_only: true as const }) });
+    }
+    destinations.sort((a, b) => a.title.localeCompare(b.title) || a.task_id.localeCompare(b.task_id));
   }
   for (const [pid, cids] of scopes) {
     for (const task of await projectTasks.listTaskSearchRows(uid, pid)) {
