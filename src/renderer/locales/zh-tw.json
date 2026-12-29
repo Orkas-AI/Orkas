@@ -1139,6 +1139,7 @@
   "connectors.catalog.crowdin.description": "管理翻譯專案、檔案、字串及工作。",
   "connectors.catalog.customer-io.description": "查看 Customer.io 訊息、區隔、內容及工作區資料、停用個人檔案的訊息接收，並觸發群發。",
   "connectors.catalog.dart.description": "管理工作、文件、留言及工時紀錄。",
+  "connectors.catalog.depot.description": "排查失敗的 CI 執行與容器建置，比較用量，並搜尋 Depot 文件。",
   "connectors.catalog.dialpad.description": "檢視聯絡人及通話逐字稿；撥打電話及傳送 SMS。",
   "connectors.catalog.dingtalk.description": "授權官方 DingTalk DWS CLI，以處理訊息、聯絡人、行事曆、文件、試算表、工作、簽核、出勤、郵件及知識庫。",
   "connectors.catalog.discord.description": "將重要訊息、警示及報表傳送至 Discord，讓團隊掌握一致資訊。",

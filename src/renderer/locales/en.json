@@ -1139,6 +1139,7 @@
   "connectors.catalog.crowdin.description": "Manage translation projects, files, strings, and tasks.",
   "connectors.catalog.customer-io.description": "Inspect Customer.io messages, segments, content, and workspace data, suppress profiles, and trigger broadcasts.",
   "connectors.catalog.dart.description": "Manage tasks, documents, comments, and time entries.",
+  "connectors.catalog.depot.description": "Investigate failed CI runs and container builds, compare usage, and search the Depot docs.",
   "connectors.catalog.dialpad.description": "View contacts and call transcripts; place calls and send SMS.",
   "connectors.catalog.dingtalk.description": "Authorize the official DingTalk DWS CLI for messages, contacts, calendar, docs, sheets, tasks, approvals, attendance, mail, and wiki.",
   "connectors.catalog.discord.description": "Send important messages, alerts, and reports to Discord so your team can stay in sync.",

@@ -1139,6 +1139,7 @@
   "connectors.catalog.crowdin.description": "번역 프로젝트, 파일, 문자열, 작업을 관리합니다.",
   "connectors.catalog.customer-io.description": "Customer.io 메시지, 세그먼트, 콘텐츠, 작업 공간 데이터를 확인하고 프로필 수신을 차단하며 일괄 발송을 시작합니다.",
   "connectors.catalog.dart.description": "작업, 문서, 댓글, 시간 기록을 관리합니다.",
+  "connectors.catalog.depot.description": "실패한 CI 실행과 컨테이너 빌드를 조사하고, 사용량을 비교하고, Depot 문서를 검색합니다.",
   "connectors.catalog.dialpad.description": "연락처와 통화 내용을 조회하고 전화를 걸고 SMS를 보냅니다.",
   "connectors.catalog.dingtalk.description": "공식 DingTalk DWS CLI에 메시지, 연락처, 캘린더, 문서, 스프레드시트, 작업, 승인, 근태, 메일, 위키 사용 권한을 부여합니다.",
   "connectors.catalog.discord.description": "중요한 메시지, 알림, 보고서를 Discord로 보내 팀이 최신 정보를 공유하도록 합니다.",

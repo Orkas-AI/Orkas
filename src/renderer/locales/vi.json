@@ -1139,6 +1139,7 @@
   "connectors.catalog.crowdin.description": "Quản lý dự án dịch, tệp, chuỗi và tác vụ.",
   "connectors.catalog.customer-io.description": "Kiểm tra tin nhắn, phân khúc, nội dung và dữ liệu không gian làm việc Customer.io, chặn gửi tin đến hồ sơ và kích hoạt gửi tin hàng loạt.",
   "connectors.catalog.dart.description": "Quản lý tác vụ, tài liệu, bình luận và bản ghi thời gian.",
+  "connectors.catalog.depot.description": "Tìm hiểu các lần chạy CI và bản dựng container bị lỗi, so sánh mức sử dụng và tìm kiếm trong tài liệu Depot.",
   "connectors.catalog.dialpad.description": "Xem danh bạ và bản chép lời cuộc gọi; gọi điện và gửi SMS.",
   "connectors.catalog.dingtalk.description": "Ủy quyền cho DingTalk DWS CLI chính thức để dùng tin nhắn, danh bạ, lịch, tài liệu, bảng tính, tác vụ, phê duyệt, chấm công, thư và wiki.",
   "connectors.catalog.discord.description": "Gửi tin nhắn quan trọng, cảnh báo và báo cáo đến Discord để nhóm luôn nắm thông tin thống nhất.",

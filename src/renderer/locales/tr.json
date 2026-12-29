@@ -1139,6 +1139,7 @@
   "connectors.catalog.crowdin.description": "Çeviri projelerini, dosyaları, dizeleri ve görevleri yönetin.",
   "connectors.catalog.customer-io.description": "Customer.io mesajlarını, segmentlerini, içeriğini ve çalışma alanı verilerini inceleyin, profillere gönderimi engelleyin ve toplu gönderimleri tetikleyin.",
   "connectors.catalog.dart.description": "Görevleri, belgeleri, yorumları ve zaman kayıtlarını yönetin.",
+  "connectors.catalog.depot.description": "Başarısız CI çalıştırmalarını ve konteyner derlemelerini inceleyin, kullanımı karşılaştırın ve Depot belgelerinde arama yapın.",
   "connectors.catalog.dialpad.description": "Kişileri ve çağrı dökümlerini görüntüleyin; arama yapın ve SMS gönderin.",
   "connectors.catalog.dingtalk.description": "Mesajlar, kişiler, takvim, belgeler, elektronik tablolar, görevler, onaylar, devam takibi, posta ve wiki için resmî DingTalk DWS CLI aracını yetkilendirin.",
   "connectors.catalog.discord.description": "Ekibinizin uyum içinde çalışması için Discord'a önemli mesajlar, uyarılar ve raporlar gönderin.",

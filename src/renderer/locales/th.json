@@ -1139,6 +1139,7 @@
   "connectors.catalog.crowdin.description": "จัดการโปรเจกต์แปลภาษา ไฟล์ สตริง และงาน",
   "connectors.catalog.customer-io.description": "ตรวจสอบข้อความ เซกเมนต์ เนื้อหา และข้อมูลพื้นที่ทำงานใน Customer.io ระงับการส่งข้อความไปยังโปรไฟล์ และเรียกใช้การส่งข้อความกระจาย",
   "connectors.catalog.dart.description": "จัดการงาน เอกสาร ความคิดเห็น และบันทึกเวลา",
+  "connectors.catalog.depot.description": "ตรวจสอบการรัน CI และการบิลด์คอนเทนเนอร์ที่ล้มเหลว เปรียบเทียบการใช้งาน และค้นหาเอกสารของ Depot",
   "connectors.catalog.dialpad.description": "ดูรายชื่อติดต่อและข้อความถอดเสียงการโทร โทรออกและส่ง SMS",
   "connectors.catalog.dingtalk.description": "อนุญาตสิทธิ์ให้ DingTalk DWS CLI อย่างเป็นทางการสำหรับข้อความ รายชื่อติดต่อ ปฏิทิน เอกสาร ชีต งาน การอนุมัติ การลงเวลาเข้างาน อีเมล และวิกิ",
   "connectors.catalog.discord.description": "ส่งข้อความสำคัญ การแจ้งเตือน และรายงานไปยัง Discord เพื่อให้ทีมของคุณรับรู้ข้อมูลตรงกัน",

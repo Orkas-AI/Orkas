@@ -1139,6 +1139,7 @@
   "connectors.catalog.crowdin.description": "管理翻译项目、文件、字符串和任务。",
   "connectors.catalog.customer-io.description": "查看 Customer.io 消息、分群、内容与工作区信息，抑制客户档案并触发广播。",
   "connectors.catalog.dart.description": "管理任务、文档、评论和工时记录。",
+  "connectors.catalog.depot.description": "排查失败的 CI 运行和容器构建，对比用量，并搜索 Depot 文档。",
   "connectors.catalog.dialpad.description": "查看联系人和通话转录，拨打电话并发送短信。",
   "connectors.catalog.dingtalk.description": "通过钉钉官方 DWS CLI 用户授权，读写消息、通讯录、日程、文档、表格、待办、审批、考勤、邮件和知识库。",
   "connectors.catalog.discord.description": "将重要消息、通知和报告发送到 Discord，让团队及时跟进。",
