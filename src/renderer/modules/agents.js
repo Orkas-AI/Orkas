@@ -1010,6 +1010,8 @@ function _returnFromAgentsDetailView() {
 }
 
 function _resetAgentsDetailForNavigation() {
+  // AI Team owns this editor. Hiding the panel keeps its edit chat and draft.
+  if (_agentEditing && _agentDetailReturnTarget?.view === 'agents') return;
   const detail = document.getElementById('agents-detail-view');
   const panel = document.getElementById('panel-agents');
   const isOpen = detail && detail.style.display !== 'none';

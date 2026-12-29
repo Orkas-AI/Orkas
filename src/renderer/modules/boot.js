@@ -413,12 +413,10 @@ function setView(view, cid, opts = {}) {
   }
   const restoreTaskCleanup = window.TaskCleanupNavigation?.beforeNavigate(view, cid, opts) === true;
   if (currentView === 'conversation' && view !== 'conversation') window.VideoCanvas?.pause?.();
-  // A resource detail opened from another page is only a transient overlay.
-  // Any explicit sidebar/programmatic navigation dismisses it first, so a
-  // later visit to AI Team or Skills always starts from its list.
   if (typeof _closeProjectDriverHint === 'function') _closeProjectDriverHint();
   if (typeof _closeTodoAssignPicker === 'function') _closeTodoAssignPicker();
   if (typeof _closeTodoDetail === 'function') _closeTodoDetail(false);
+  // Dismiss transient resource overlays. AI Team keeps its editor mounted.
   if (typeof _resetAgentsDetailForNavigation === 'function') {
     _resetAgentsDetailForNavigation();
   }
