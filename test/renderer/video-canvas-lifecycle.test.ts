@@ -92,3 +92,47 @@ describe('video canvas transport recovery', () => {
     expect(error).not.toHaveBeenCalled();
   });
 });
+
+describe('storyboard confirmation model selection', () => {
+  it('drops an unsent confirmation if the selected model changes during the refresh', async () => {
+    const target = { cid: 'conversation-a', dir: 'ad', lifetime: 1 };
+    const film = { id: 'main', board: { revision: 'board-a', title: 'Lamp', number: 1 } };
+    let route = 'first';
+    let startCheck!: () => void;
+    const checking = new Promise<void>(resolve => { startCheck = resolve; });
+    let finishCheck!: (value: { ok: boolean }) => void;
+    const modelCheck = new Promise<{ ok: boolean }>(resolve => { finishCheck = resolve; });
+    const fetchModel = vi.fn().mockImplementationOnce(() => {
+      startCheck();
+      return modelCheck;
+    }).mockResolvedValue({ ok: true });
+    const approve = vi.fn().mockResolvedValue({ ok: true });
+    const send = vi.fn().mockResolvedValue(true);
+    const warn = vi.fn();
+    const start = source.indexOf('  async function _confirm()');
+    const end = source.indexOf('  async function _resolveDelivery(', start);
+    const confirm = runInNewContext(source.slice(start, end) + '\n_confirm', {
+      _target: () => target, _filmKey: () => 'main', _acceptsTarget: () => true,
+      _video: () => film, _filmVisit: 1, _cid: target.cid,
+      _reviewOf: () => ({ ok: true, route }), _askingAgent: new Set(), _drawNext: vi.fn(),
+      _settle: async () => true, refresh: async () => {}, _nextStep: () => ({ kind: 'confirm' }),
+      _answerKey: () => 'model-query', _fetch: fetchModel, global: { orkas: { invoke: approve } },
+      _tellVideoStudio: send, _warn: warn, _tr: (key: string) => key,
+    });
+
+    const pending = confirm();
+    await checking;
+    route = 'second';
+    finishCheck({ ok: true });
+    await pending;
+    expect(approve).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith('board.stale');
+
+    await confirm();
+    expect(approve).toHaveBeenCalledExactlyOnceWith('videoCanvas.review', expect.objectContaining({
+      action: 'approve', revision: 'board-a', route: 'second',
+    }));
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+});

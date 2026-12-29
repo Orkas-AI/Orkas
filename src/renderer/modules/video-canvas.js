@@ -108,6 +108,7 @@
   let _servicesRevision = 0;
   const _making = new Set();
   const _askingAgent = new Set();
+  let _filmVisit = 0;
   const _reviews = new Map();
   const _reviewRoutes = new Map();
   const _reviewShown = new Map();
@@ -2174,6 +2175,7 @@
 
   function _showFilm(dir, videoKey) {
     if (dir === _dir && videoKey === _videoKey) return;
+    _filmVisit += 1;
     _leaveNote();
     // A length just stepped to is this film's, whose shots can share their names with the next one's.
     _finishStep();
@@ -3182,26 +3184,34 @@
   async function _confirm() {
     const target = _target();
     const key = _filmKey();
-    const seen = _video()?.board?.revision;
-    if (!seen || _askingAgent.has(key)) return;
+    if (_askingAgent.has(key)) return;
+    const film = _video();
+    if (!film?.board) return;
+    const picked = _reviewOf(film);
+    if (!picked?.ok) return;
+    const visit = _filmVisit;
+    const video = film.id;
+    const revision = film.board.revision;
+    const route = picked.route || '';
+    // Leaving and coming back to the same cut still cancels an unsent click.
+    const current = () => _acceptsTarget(target) && visit === _filmVisit && _video()?.id === video;
     _askingAgent.add(key);
     _drawNext();
     try {
-      if (!await _settle(target)) return;
+      if (!await _settle(target) || !current()) return;
       await refresh();
-      if (!_acceptsTarget(target) || _filmKey() !== key || _nextStep().kind !== 'confirm') return;
-      const { id: video, board } = _video();
-      // Written since by the Agent: the user looks at it first.
-      if (board.revision !== seen) return void _warn(_tr('board.stale'));
-      const about = { video, revision: board.revision, action: 'models' };
-      await _fetch(_answerKey('videoCanvas.review', about), 'videoCanvas.review', about);
-      if (!_acceptsTarget(target) || _filmKey() !== key) return;
-      const current = _video();
-      if (current?.board?.revision !== seen) return void _warn(_tr('board.stale'));
-      const review = _reviewOf(current);
-      const answer = review && review.ok ? await global.orkas.invoke('videoCanvas.review', {
-        cid: target.cid, dir: target.dir, video, revision: board.revision, action: 'approve', route: review.route || '',
-      }).catch(() => null) : null;
+      if (!current() || _nextStep().kind !== 'confirm') return;
+      const { board } = _video();
+      if (board.revision !== revision) return void _warn(_tr('board.stale'));
+      const about = { video, revision, action: 'models' };
+      const checked = await _fetch(_answerKey('videoCanvas.review', about), 'videoCanvas.review', about);
+      if (!current() || _nextStep().kind !== 'confirm') return;
+      if (_video().board.revision !== revision) return void _warn(_tr('board.stale'));
+      const review = _reviewOf(_video());
+      if (!checked?.ok || !review?.ok || (review.route || '') !== route) return void _warn(_tr('board.stale'));
+      const answer = await global.orkas.invoke('videoCanvas.review', {
+        cid: target.cid, dir: target.dir, video, revision, action: 'approve', route,
+      }).catch(() => null);
       if (!answer || !answer.ok) {
         if (!_acceptsTarget(target)) return;
         _warn(_tr('board.stale'));
@@ -3211,7 +3221,7 @@
       if (!await _tellVideoStudio(target.cid, _tr('board.approve', { name: board.title, n: board.number })) && _acceptsTarget(target)) _warn(_tr('error.failed'));
     } finally {
       _askingAgent.delete(key);
-      if (_acceptsTarget(target)) _drawNext();
+      if (target.cid === _cid) _drawNext();
     }
   }
 
