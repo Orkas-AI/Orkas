@@ -90,6 +90,59 @@ test('only confirms the storyboard the user has seen', async ({ orkas: app }) =>
   expect(approvals[0].payload.revision).toBe(updated.revision);
 });
 
+test('cancels an unsent storyboard approval after leaving and returning to its film', async ({ orkas: app }) => {
+  const page = app.page!;
+  const task = await createCanvasTask(app, 'Switching between films');
+  const shots = ['open', 'turn'].map(id => ({ id, frames: 50, purpose: id, subjects: [], action: `Move ${id}`, camera: 'Follow' }));
+  const { production, target, plan } = await seedBoard(app, task, {
+    title: 'Desk lamp', shots, plan: { production: { video: 'off' } },
+  });
+  const other = path.join(production, 'videos/short/direction/000001');
+  fs.cpSync(target, other, { recursive: true });
+  fs.writeFileSync(path.join(other, 'board.json'), JSON.stringify(signed({ ...plan, title: 'Short cut' })));
+
+  const services = await observeCanvasWrites(app);
+  await enterTask(app, task.cid);
+  await openCanvas(page, { width: 1760, height: 1000 });
+  await page.evaluate(() => {
+    const w = window as any;
+    w.__approvalSends = [];
+    w.sendInConversation = async (_cid: string, text: string) => {
+      w.__approvalSends.push(text);
+      return { started: true };
+    };
+  });
+  const sends = () => page.evaluate<string[]>('window.__approvalSends');
+  const confirm = canvasParts(page).bar.locator('[data-action="confirm"]');
+  const picker = page.locator('#video-canvas-production').getByRole('combobox');
+  await expect(picker).toContainText('Desk lamp');
+  await expect(confirm).toBeEnabled();
+
+  const modelReads = async () => (await services.calls('videoCanvas.review'))
+    .filter(({ payload }) => payload.action === 'models' && payload.video === 'main');
+  const approvals = async () => (await services.calls('videoCanvas.review')).filter(({ payload }) => payload.action === 'approve');
+  const count = (await modelReads()).length;
+  await services.hold('videoCanvas.review');
+  try {
+    await confirm.click();
+    await expect.poll(async () => (await modelReads()).length).toBeGreaterThan(count);
+    for (const title of ['Short cut', 'Desk lamp']) {
+      await picker.click();
+      await page.getByRole('option', { name: title }).click();
+      await expect(picker).toContainText(title);
+    }
+  } finally {
+    await services.release('videoCanvas.review');
+  }
+
+  await expect(confirm).toBeEnabled();
+  expect(await approvals()).toEqual([]);
+  expect(await sends()).toEqual([]);
+  await confirm.click();
+  await expect.poll(sends).toHaveLength(1);
+  expect(await approvals()).toMatchObject([{ payload: { video: 'main', action: 'approve' } }]);
+});
+
 test('a storyboard waits for the user, and what they change in it goes to the chat as one file', async ({ modelOrkas: app }, testInfo) => {
   const page = app.page!;
   const task = await createCanvasTask(app, 'Aurora');
