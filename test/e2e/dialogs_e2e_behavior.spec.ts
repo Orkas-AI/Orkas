@@ -163,6 +163,10 @@ test.describe('shared dialog behavior', () => {
     await expect(appPage.locator('#chat-attachments .chat-attach-chip')).toHaveCount(6);
     for (const size of [{ width: 1440, height: 1000 }, { width: 900, height: 600 }]) {
       await appPage.setViewportSize(size);
+      // Read the board's position after bringing its separately scrolling panel into view.
+      const boardPanel = appPage.locator('#chat-task-board');
+      await boardPanel.scrollIntoViewIfNeeded();
+      await expect(boardPanel.locator('.chat-queue-item').first()).toBeInViewport();
       const measure = () => appPage.evaluate(() => {
         const rect = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
         const board = rect('#chat-task-board');

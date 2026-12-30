@@ -11781,28 +11781,28 @@ button.ci-attach-row-open { cursor: pointer; }
   max-width: 100%;
   margin: 0 0 8px;
 }
-/* Keep a task row accessible when the attachments tray fills the composer. */
-.chat-composer-panels:has(#chat-attachments:not(:empty)) {
+/* Keep a task row reachable above the draft attachments. */
+.chat-composer-panels:has(+ .chat-input-area > #chat-attachments:not(:empty)) {
   display: flex;
   flex-direction: column;
 }
-.chat-composer-panels:has(#chat-attachments:not(:empty)) > #chat-task-board:has(> .chat-queue-list:not(:empty)) {
+.chat-composer-panels:has(+ .chat-input-area > #chat-attachments:not(:empty)) > #chat-task-board:has(> .chat-queue-list:not(:empty)) {
   display: flex;
   flex-direction: column;
   min-height: 108px;
 }
-#chat-task-board:has(> .chat-queue-list:not(:empty)) + .chat-input-overlay > .chat-attachments {
+#chat-attachments {
+  min-height: 26px;
   max-height: 18vh;
   overflow-y: auto;
 }
-.chat-composer-panels > .chat-input-overlay {
-  position: static;
-  transform: none;
-}
-.chat-composer-panels .chat-attachments:not(:empty) { margin-bottom: 8px; }
+#chat-attachments > .chat-attach-chip { min-width: 0; }
 #panel-conversation .chat-input-wrapper > .chat-input-area {
   width: 80%;
   flex: 0 0 auto;
+}
+#panel-conversation .chat-input-wrapper > .chat-input-area:has(> #chat-attachments:not(:empty)) {
+  max-height: 50vh;
 }
 #chat-cli-questions[hidden] { display: none; }
 #chat-cli-questions .cli-question-panel {
