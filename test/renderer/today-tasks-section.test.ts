@@ -6,7 +6,7 @@
 // one navigates like any other sidebar copy, and that the empty/rename/delete
 // paths do not disturb the other lists.
 
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vm from 'node:vm';
@@ -90,6 +90,7 @@ function loadTodayTasksRenderer() {
   const trackedClicks: Array<[string, Record<string, unknown>]> = [];
   const projectReloads: unknown[] = [];
   const windowListeners = new Map<string, Function[]>();
+  const documentListeners = new Map<string, Function[]>();
   let unreadRefreshes = 0;
   const context: any = {
     console, setTimeout, clearTimeout, setInterval, clearInterval,
@@ -118,7 +119,9 @@ function loadTodayTasksRenderer() {
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     document: {
       readyState: 'loading',
-      addEventListener() {},
+      addEventListener(type: string, listener: Function) {
+        documentListeners.set(type, [...(documentListeners.get(type) || []), listener]);
+      },
       querySelector: () => null,
       querySelectorAll: (selector: string) => {
         if (selector === '.conv-item') return allRows();
@@ -137,6 +140,9 @@ function loadTodayTasksRenderer() {
     window: {
       addEventListener(type: string, listener: Function) {
         windowListeners.set(type, [...(windowListeners.get(type) || []), listener]);
+      },
+      removeEventListener(type: string, listener: Function) {
+        windowListeners.set(type, (windowListeners.get(type) || []).filter((item) => item !== listener));
       },
       dispatchEvent(event: any) {
         for (const listener of windowListeners.get(event.type) || []) listener(event);
@@ -172,6 +178,12 @@ function loadTodayTasksRenderer() {
     recentToggle,
     unreadRefreshes: () => unreadRefreshes,
     setNow: (date: Date) => { clock = date.getTime(); },
+    // A mouse press on a sidebar row (or, with `inSidebar` false, elsewhere).
+    mouseDown: ({ button = 0, inSidebar = true } = {}) => {
+      const target = { closest: () => (inSidebar ? { closest: () => ({}) } : null) };
+      for (const listener of documentListeners.get('mousedown') || []) listener({ type: 'mousedown', button, target });
+    },
+    windowEvent: (type: string) => context.window.dispatchEvent({ type }),
   };
 }
 
@@ -572,5 +584,81 @@ describe('sidebar Today aggregate', () => {
 
     expect(h.container.innerHTML).toBe(before);
     expect(vm.runInContext('_conversationInlineRenameDraft', h.context)).toBe('typing…');
+  });
+});
+
+// The browser sends a click only while the pressed row is still on the page, so
+// the lists must not replace their rows between mouse down and mouse up.
+describe('pressing a sidebar row while the lists refresh', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  function pressedSidebar(options?: { button?: number; inSidebar?: boolean }) {
+    vi.useFakeTimers();
+    const h = loadTodayTasksRenderer();
+    h.context.conversations.push({ conversation_id: 'first', title: 'one', last_active_at: at(HOUR) });
+    h.context.renderConversationList();
+    const pressed = [h.container.rows[0], h.conversationList.rows[0]];
+    h.mouseDown(options);
+    const refresh = () => {
+      h.context.conversations.push({ conversation_id: 'second', title: 'two', last_active_at: at(2 * HOUR) });
+      h.context.renderConversationList();
+    };
+    return { ...h, pressed, refresh, rowsNow: () => [h.container.rows[0], h.conversationList.rows[0]] };
+  }
+
+  it('keeps the pressed rows until release, then shows the refresh with its live dots', () => {
+    const h = pressedSidebar();
+    h.context.pendingConvs.set('second', { aborted: false });
+    h.refresh();
+    h.context.renderConversationList();
+    expect(h.rowsNow()).toEqual(h.pressed);
+    h.windowEvent('mouseup');
+    // The click follows the release at once and still reaches the pressed row.
+    expect(h.rowsNow()).toEqual(h.pressed);
+    h.windowEvent('click');
+    h.pressed[0].click();
+    expect(h.navigations).toEqual([['conversation', 'first']]);
+    vi.advanceTimersByTime(0);
+    for (const list of [h.container, h.conversationList]) {
+      expect(list.cids()).toEqual(['second', 'first']);
+      expect(list.rows[0].badges()).toEqual(['conv-status-badge is-streaming']);
+    }
+    // Refreshes work normally again.
+    h.context.conversations.push({ conversation_id: 'third', title: 'three', last_active_at: at(3 * HOUR) });
+    h.context.renderConversationList();
+    expect(h.container.cids()).toEqual(['third', 'second', 'first']);
+  });
+
+  it('lets the click itself repaint at once', () => {
+    const h = pressedSidebar();
+    h.refresh();
+    h.windowEvent('mouseup');
+    h.windowEvent('click');
+    h.context.renderConversationList();
+    expect(h.container.cids()).toEqual(['second', 'first']);
+    const painted = h.rowsNow();
+    vi.advanceTimersByTime(0);
+    expect(h.rowsNow()).toEqual(painted); // not painted a second time
+  });
+
+  it.each([
+    ['the window loses focus', (h: ReturnType<typeof pressedSidebar>) => { h.windowEvent('blur'); vi.advanceTimersByTime(0); }],
+    ['the release never arrives', () => { vi.advanceTimersByTime(2000); }],
+  ])('shows the refresh when %s', (_name, end) => {
+    const h = pressedSidebar();
+    h.refresh();
+    expect(h.container.cids()).toEqual(['first']);
+    end(h);
+    expect(h.container.cids()).toEqual(['second', 'first']);
+    expect(h.conversationList.cids()).toEqual(['second', 'first']);
+  });
+
+  it.each([
+    ['a right click', { button: 2 }],
+    ['a press outside the lists', { inSidebar: false }],
+  ])('does not delay a refresh for %s', (_name, options) => {
+    const h = pressedSidebar(options);
+    h.refresh();
+    expect(h.container.cids()).toEqual(['second', 'first']);
   });
 });

@@ -245,4 +245,44 @@ test.describe('manual task receipt and sidebar refresh', () => {
       if (cid) await orkas.invoke('groupChat.abort', { cid });
     }
   });
+
+  // A task that starts running refreshes these lists several times within a
+  // second. A refresh between mouse down and mouse up must not lose the click.
+  test('opens the pressed row when the lists refresh before the release', async ({ orkas }) => {
+    const page = orkas.page!;
+    const { project } = await orkas.invoke<{ project: { project_id: string } }>('projects.create', { name: 'Pressed project' });
+    const pid = project.project_id;
+    const loose = await createConversation(orkas, 'Pressed loose task');
+    const nested = await createConversation(orkas, 'Pressed project task', pid);
+    await page.evaluate(async (projectId) => {
+      const host = window as any;
+      await host.loadProjects(true);
+      await host.loadConversations({ fresh: true });
+      if (!(0, eval)('_projectsExpanded')[projectId]) await host._toggleProjectExpand(projectId);
+    }, pid);
+    const row = (list: string, cid: string) => page.locator(`#${list} .conv-item[data-cid="${cid}"]`);
+    const opened = (cid: string) => page.evaluate(id => (0, eval)('currentView') === 'conversation'
+      && (0, eval)('currentCid') === id, cid);
+    const targets: Array<[string, ReturnType<typeof row>, () => Promise<boolean>]> = [
+      ['Recent Tasks', row('today-list', loose.conversation_id), () => opened(loose.conversation_id)],
+      ['a project task', row('projects-list', nested.conversation_id), () => opened(nested.conversation_id)],
+      ['Tasks', row('conversation-list', loose.conversation_id), () => opened(loose.conversation_id)],
+      ['a project', page.locator(`#projects-list .project-row[data-pid="${pid}"] .project-name`), () => page.evaluate(id =>
+        (0, eval)('currentView') === 'project' && (0, eval)('_projectSidebarPid') === id, pid)],
+    ];
+    for (const [index, [name, target, isOpen]] of targets.entries()) {
+      const title = `Finished during press ${index}`;
+      const box = (await target.boundingBox())!;
+      await page.mouse.move(box.x + Math.min(60, box.width / 2), box.y + box.height / 2);
+      await page.mouse.down();
+      const renamed = await page.evaluate(([cid, next]) =>
+        (window as any)._saveConversationTitle(cid, next), [loose.conversation_id, title]);
+      expect(renamed).toBe(true);
+      await page.mouse.up();
+      await expect.poll(isOpen, { message: `A click in ${name} opens it` }).toBe(true);
+      // The refresh that waited for the release is on screen afterwards.
+      await expect(row('today-list', loose.conversation_id)).toContainText(title);
+      await expect(row('conversation-list', loose.conversation_id)).toContainText(title);
+    }
+  });
 });
