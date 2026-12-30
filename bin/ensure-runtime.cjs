@@ -350,12 +350,20 @@ function pythonVersionSuffix(spec) {
   return m ? `${m[1]}.${m[2]}` : '';
 }
 
+// chmod also updates ctime when the mode already matches. Keep a ready
+// runtime stable for other test checkpoints running in this checkout.
+function ensureFileMode(file, mode) {
+  if (mode == null) return;
+  try {
+    const stat = fs.statSync(file);
+    if (stat.isFile() && (stat.mode & 0o7777) !== mode) fs.chmodSync(file, mode);
+  } catch { /* best-effort */ }
+}
+
 function writeFileIfChanged(file, content, mode) {
   try {
     if (fs.readFileSync(file, 'utf8') === content) {
-      if (mode != null) {
-        try { fs.chmodSync(file, mode); } catch { /* best-effort */ }
-      }
+      ensureFileMode(file, mode);
       return;
     }
   } catch {
@@ -363,9 +371,7 @@ function writeFileIfChanged(file, content, mode) {
   }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, content, 'utf8');
-  if (mode != null) {
-    try { fs.chmodSync(file, mode); } catch { /* best-effort */ }
-  }
+  ensureFileMode(file, mode);
 }
 
 function createPythonPipShims(dir, spec, asset, opts) {
@@ -400,15 +406,10 @@ function createPythonPipShims(dir, spec, asset, opts) {
 
 function doctorDir(dir, kind, spec, asset, opts) {
   const executable = relPath(dir, asset.executable);
-  if (isFile(executable)) {
-    try { fs.chmodSync(executable, 0o755); } catch { /* best-effort */ }
-  }
+  ensureFileMode(executable, 0o755);
   if (kind === 'python') {
     for (const rel of ['python/bin/python', 'python/bin/python3', 'bin/python', 'bin/python3']) {
-      const p = relPath(dir, rel);
-      if (isFile(p)) {
-        try { fs.chmodSync(p, 0o755); } catch { /* best-effort */ }
-      }
+      ensureFileMode(relPath(dir, rel), 0o755);
     }
     createPythonPipShims(dir, spec, asset, opts);
   }

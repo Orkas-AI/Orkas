@@ -210,6 +210,29 @@ describe('ensure-runtime.cjs', () => {
     expect(out.results[0].dir).toBe(dir);
   });
 
+  it.skipIf(process.platform === 'win32')('repairs executable modes once and preserves checkpoint inputs on later runs', () => {
+    const key = `${process.platform}-${process.arch}`;
+    const manifest = writeManifest(key, 'python/bin/python3');
+    const root = path.join(tmpDir, 'runtime');
+    const dir = path.join(root, 'python', key);
+    const bin = path.join(dir, 'python', 'bin');
+    fs.mkdirSync(bin, { recursive: true });
+    const exe = path.join(bin, 'python3');
+    fs.writeFileSync(exe, '');
+    fs.symlinkSync('python3', path.join(bin, 'python'));
+    writeMarker(dir, 'python', key, 'python-test.tar.gz', 'abc123', 123);
+    const ensure = () => expect(runEnsureMutable(root, manifest, key).status).toBe(0);
+    ensure();
+    const files = [exe, path.join(bin, 'pip'), path.join(bin, 'pip3')];
+    for (const file of files) fs.chmodSync(file, 0o644);
+    ensure();
+    for (const file of files) expect(fs.statSync(file).mode & 0o7777).toBe(0o755);
+    const timestamps = () => files.map(file => fs.statSync(file, { bigint: true }).ctimeNs);
+    const ready = timestamps();
+    ensure();
+    expect(timestamps()).toEqual(ready);
+  });
+
   it('repairs ready Windows Python runtimes with pip command shims', () => {
     const key = 'win32-x64';
     const executable = 'python/python.exe';
