@@ -520,6 +520,67 @@ test('an accepted delayed send preserves a newer identical draft and a switched 
   } finally { await app.dispose(); }
 });
 
+test('keeps draft attachments inside the task composer and scrolls long lists above the text', async ({}, info) => {
+  const orkas = new OrkasTestApp(info, { configuredModel: false });
+  try {
+    await orkas.launch();
+    const page = orkas.page!;
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const { conversation } = await orkas.invoke<{ conversation: { conversation_id: string } }>('conversations.create', { title: 'Review notes' });
+    const navigationReady = page.waitForEvent('console', {
+      predicate: message => message.text().includes('conversation detail turn navigation ready'),
+    });
+    await page.evaluate(cid => (window as any).setView('conversation', cid), conversation.conversation_id);
+    await navigationReady;
+    const input = page.locator('#chat-input');
+    const card = page.locator('.chat-input-area').filter({ has: input });
+    const files = page.locator('#chat-attachments');
+    const remove = files.locator('.chat-attach-remove');
+    const attach = async (names: string[]) => {
+      await orkas.selectFilesOnNextDialog(names.map(name => orkas.createFixtureFile(name, 'Notes for ' + name)));
+      await page.locator('#chat-attach-btn').click();
+      await expect(remove).toHaveCount(names.length);
+    };
+    await input.fill('Review these notes');
+    const cardHeight = () => card.evaluate(el => {
+      if (!(el instanceof HTMLElement)) throw new Error('Expected an HTML composer card');
+      return el.offsetHeight;
+    });
+    const restingHeight = await cardHeight();
+    await attach(['notes.txt']);
+    const bounds = (await card.boundingBox())!;
+    const row = (await files.boundingBox())!;
+    expect(row.y).toBeGreaterThan(bounds.y);
+    expect(row.y + row.height).toBeLessThanOrEqual((await input.boundingBox())!.y);
+    await card.screenshot({ path: info.outputPath('task-draft.png') });
+    await remove.click();
+    await expect(files).toBeHidden();
+    await expect.poll(cardHeight).toBe(restingHeight);
+    await card.screenshot({ path: info.outputPath('task-draft-no-files.png') });
+
+    await page.setViewportSize({ width: 900, height: 600 });
+    await attach(Array.from({ length: 12 }, (_, i) => `project-review-notes-for-chapter-${i}.txt`));
+    await remove.last().scrollIntoViewIfNeeded();
+    expect(await files.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+    await expect(remove.last()).toBeInViewport({ ratio: 1 });
+    await expect(input).toBeInViewport({ ratio: 1 });
+    await expect(page.locator('#chat-send-btn')).toBeInViewport({ ratio: 1 });
+    await card.screenshot({ path: info.outputPath('task-draft-scroll.png') });
+    await remove.last().click();
+    await expect(remove).toHaveCount(11);
+    await expect(input).toHaveText('Review these notes');
+    await page.setViewportSize({ width: 640, height: 480 });
+    await input.fill('Review each chapter in order.\n'.repeat(18));
+    await page.screenshot({ path: info.outputPath('task-draft-long.png') });
+    await expect(page.locator('#chat-send-btn')).toBeInViewport({ ratio: 1 });
+    await expect(files).toBeInViewport({ ratio: 1 });
+    await expect(card).toBeInViewport({ ratio: 1 });
+    expect(await files.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await remove.last().scrollIntoViewIfNeeded();
+    await expect(remove.last()).toBeInViewport({ ratio: 1 });
+  } finally { await orkas.dispose(); }
+});
+
 test('a rejected background send does not mix its text with a newer attachment-only draft', async ({}, info) => {
   const app = new OrkasTestApp(info, { modelStub: true });
   try {
