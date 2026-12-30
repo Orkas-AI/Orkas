@@ -176,6 +176,7 @@ function renderProjectsSection() {
   if (currentView !== 'project') _projectSidebarRevealPid = '';
   const container = document.getElementById('projects-list');
   if (!container) return;
+  if (typeof _sidebarPaintHeldForPress === 'function' && _sidebarPaintHeldForPress(renderProjectsSection)) return;
   if (typeof _conversationInlineRenameBlocksRender === 'function'
       && _conversationInlineRenameBlocksRender(container)) {
     if (typeof _refreshAllConvBadges === 'function') _refreshAllConvBadges();

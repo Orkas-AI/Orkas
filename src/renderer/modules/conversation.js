@@ -6767,6 +6767,45 @@ function _conversationInlineRenameBlocksRender(container) {
   return true;
 }
 
+// Every sidebar list repaint replaces its rows. A repaint between mouse down and
+// mouse up removes the pressed row, so the browser sends no click and the task
+// or project does not open. Nothing in the lists repaints until the click runs.
+const _SIDEBAR_PRESS_HOLD_MAX_MS = 2000; // a lost mouse release must not freeze the lists
+let _sidebarPress = null;
+
+function _sidebarPaintHeldForPress(paint) {
+  if (!_sidebarPress) return false;
+  if (_sidebarPress.held) _sidebarPress.waiting.add(paint);
+  else _sidebarPress.waiting.delete(paint);
+  return _sidebarPress.held;
+}
+
+function _holdSidebarPaintsForPress(event) {
+  if (event.button !== 0 || _sidebarPress
+      || !event.target?.closest?.('.conv-item, .project-row, button')?.closest('.sidebar-conversation-nav')) return;
+  const press = _sidebarPress = { held: true, waiting: new Set(), timer: null };
+  const finish = () => {
+    if (_sidebarPress !== press) return;
+    _sidebarPress = null;
+    clearTimeout(press.timer);
+    window.removeEventListener('mouseup', afterRelease, true);
+    window.removeEventListener('click', beforeClick, true);
+    window.removeEventListener('blur', afterRelease);
+    if (!press.waiting.size) return;
+    press.waiting.forEach(paint => paint());
+    _refreshAllConvBadges();
+  };
+  // The click is dispatched right after mouseup in the same task; paint after it.
+  const afterRelease = () => { setTimeout(finish, 0); };
+  // The click's own handler may repaint and then read or focus the new rows.
+  const beforeClick = () => { press.held = false; };
+  press.timer = setTimeout(finish, _SIDEBAR_PRESS_HOLD_MAX_MS);
+  window.addEventListener('mouseup', afterRelease, true);
+  window.addEventListener('click', beforeClick, true);
+  window.addEventListener('blur', afterRelease);
+}
+document.addEventListener('mousedown', _holdSidebarPaintsForPress, true);
+
 function _clearConversationInlineRenameState(cid) {
   if (cid && _conversationInlineRenameCid !== cid) return;
   _conversationInlineRenameCid = null;
@@ -7296,6 +7335,7 @@ function _bindConversationSidebarItems(container, opts = {}) {
 }
 
 function _renderUnprojectedConversationList() {
+  if (_sidebarPaintHeldForPress(_renderUnprojectedConversationList)) return;
   const container = document.getElementById('conversation-list');
   if (!container || _conversationInlineRenameBlocksRender(container)) return;
   // Conversations with a project_id are rendered nested under their project

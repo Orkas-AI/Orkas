@@ -51,6 +51,7 @@ function _todayTaskRows(now) {
 function renderTodayTasksSection() {
   const container = document.getElementById('today-list');
   if (!container) return;
+  if (typeof _sidebarPaintHeldForPress === 'function' && _sidebarPaintHeldForPress(renderTodayTasksSection)) return;
   // An inline rename that lives in this list keeps its editor mounted; the
   // owning submit/cancel path renders again. Other lists refresh normally.
   if (typeof _conversationInlineRenameBlocksRender === 'function'
