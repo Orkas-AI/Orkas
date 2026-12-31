@@ -357,7 +357,7 @@ vi.mock('electron', () => {
   const fakeSession = {
     registerPreloadScript: vi.fn(),
     protocol: { handle: vi.fn((scheme: string, handler: (request: Request) => Response) => { electronMock.protocolHandlers[scheme] = handler; }) },
-    webRequest: { onBeforeRequest: (handler: any) => { electronMock.beforeRequest = handler; }, onBeforeSendHeaders: vi.fn(),
+    webRequest: { onResponseStarted: vi.fn(), onBeforeRequest: (handler: any) => { electronMock.beforeRequest = handler; }, onBeforeSendHeaders: vi.fn(),
       onErrorOccurred: (_filter: unknown, handler: any) => { electronMock.requestError = handler; },
       onCompleted: (_filter: unknown, handler: any) => { electronMock.requestCompleted = handler; } },
     setPermissionCheckHandler: vi.fn(),
@@ -419,6 +419,7 @@ import {
   screenshotModelWebAssist,
   readModelWebAssistValue,
   openControlledWebAssist,
+  createModelPageVideoBrowser,
   openModelWebAssist,
   openWebAssist,
   layoutWebAssist,
@@ -663,6 +664,35 @@ describe('Web Assist controlled connector lifecycle', () => {
         })).toMatchObject({ ok: true });
       } finally { read.release(); await read.pending; }
     });
+  });
+
+  it.each(['failure', 'ended', 'released', 'ready'] as const)('page video waits for cache migration before creating a session (%s)', async outcome => {
+    const cid = 'video-cache';
+    const { renderer } = electronMock;
+    bindWebAssistConversation('u1', cid, renderer);
+    beginBrowserTaskRun('u1', cid, 'save');
+    let finish!: () => void;
+    vi.mocked(prepareWebAssistCache).mockImplementationOnce(() => new Promise<void>((resolve, reject) => {
+      finish = () => outcome === 'failure' ? reject(new Error('Fixture migration failure')) : resolve();
+    }));
+    const calls = vi.mocked(session.fromPath).mock.calls.length;
+    const browser = createModelPageVideoBrowser('u1', cid)!;
+    try {
+      const opening = browser.open('https://example.com/movie');
+      const during = vi.mocked(session.fromPath).mock.calls.length;
+      if (outcome === 'ended') finishBrowserTaskRun('u1', cid, 'save');
+      if (outcome === 'released') browser.release();
+      finish();
+      const result = await opening;
+      expect(during).toBe(calls);
+      expect(result.ok).toBe(outcome === 'ready');
+      if (outcome === 'ready') expect(vi.mocked(session.fromPath).mock.calls.length).toBeGreaterThan(calls);
+      else expect(vi.mocked(session.fromPath).mock.calls.length).toBe(calls);
+    } finally {
+      browser.release();
+      finishBrowserTaskRun('u1', cid, 'save');
+      closeWebAssist(renderer);
+    }
   });
 
   it.each(['open', 'blank'] as const)('%s waits for cache migration and retries a failed preparation without creating a session', async entry => {

@@ -4360,10 +4360,12 @@ export function createModelPageVideoBrowser(
   conversationId: string,
   lifetime: WebAssistActionLifetime = {},
 ): PageVideoBrowser | null {
-  if (!safeId(userId) || !safeId(conversationId) || !boundSender(userId, conversationId)
-    || !browserTaskRunId(userId, conversationId)) return null;
-  // Armed before the page opens, so its first media responses are seen too.
-  const capture = armWebAssistMediaCapture(session.fromPath(userWebAssistProfileDir(userId), { cache: true }));
+  if (!safeId(userId) || !safeId(conversationId)) return null;
+  const sender = boundSender(userId, conversationId);
+  const runId = browserTaskRunId(userId, conversationId);
+  if (!sender || !runId) return null;
+  let capture: ReturnType<typeof armWebAssistMediaCapture> | undefined;
+  let released = false;
   const contentsFor = (tabId: string): WebContents | null => {
     const resolved = taskTab(userId, conversationId, tabId);
     const contents = resolved.ok ? resolved.tab.view?.webContents : undefined;
@@ -4371,6 +4373,14 @@ export function createModelPageVideoBrowser(
   };
   return {
     async open(url) {
+      const owner = BrowserWindow.fromWebContents(sender);
+      // Session creation starts Chromium's disk cache. Arm the observer only
+      // after migration, but still before the first navigation.
+      if (!owner || released || !await prepareBrowserCache(userId, sender, owner)
+        || released || lifetime.signal?.aborted || lifetime.isActive?.() === false
+        || boundSender(userId, conversationId) !== sender
+        || browserTaskRunId(userId, conversationId) !== runId) return { ok: false };
+      capture ??= armWebAssistMediaCapture(userBrowserSession(userId));
       const opened = await openModelWebAssist(userId, conversationId, { url, retention: 'temporary' });
       return opened.ok === true && typeof opened.active_tab_id === 'string' ? { ok: true, tabId: opened.active_tab_id } : { ok: false };
     },
@@ -4390,7 +4400,7 @@ export function createModelPageVideoBrowser(
     },
     media(tabId) {
       const contents = contentsFor(tabId);
-      return contents ? capture.media(contents.id) : [];
+      return contents && capture ? capture.media(contents.id) : [];
     },
     download(tabId, url, savePath, limits) {
       const contents = contentsFor(tabId);
@@ -4407,11 +4417,15 @@ export function createModelPageVideoBrowser(
       if (!resolved.ok || !contents) return null;
       const loadError = resolved.tab.errorCode === 'page_load_failed' ? resolved.tab.loadError : undefined;
       const read = loadError ? null : await webAssistEvaluate(contents, PAGE_SHOWN_SCRIPT).catch(() => null);
-      return pageShown({ ...read, url: contents.getURL(), httpStatus: capture.documentStatus(contents.id), loadError });
+      return pageShown({ ...read, url: contents.getURL(), httpStatus: capture?.documentStatus(contents.id) ?? null, loadError });
     },
     keepOpen(tabId) { retainModelWebAssistTab(userId, conversationId, tabId, 'handoff'); return true; },
     close(tabId) { closeModelWebAssistTab(userId, conversationId, tabId); },
-    release() { capture.release(); },
+    release() {
+      released = true;
+      capture?.release();
+      capture = undefined;
+    },
   };
 }
 
