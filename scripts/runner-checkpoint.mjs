@@ -158,8 +158,10 @@ export async function runRunnerCheckpoint(lane, argv, { cwd, env, python } = {})
     prefix = [path.join(path.dirname(require.resolve('playwright/package.json')), 'cli.js')];
     const reporter = path.join(here, 'checkpoint-reporter.ts');
     discoveryArgs = (selection, report) => ['test', '--config', 'playwright.config.ts', '--list', `--reporter=${reporter}`, ...selection];
+    // The line reporter writes the current test title to stderr even for
+    // an empty worker write. List forwards the original bytes to the audit.
     batchArgs = (batch, batches, selection, report) => ['test', '--config', 'playwright.config.ts',
-      `--reporter=line,${reporter}`, `--output=${report}.artifacts`,
+      `--reporter=list,${reporter}`, `--output=${report}.artifacts`,
       ...testFiles.filter((_, index) => index % batches === batch - 1)
         .map(file => `^${file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`)];
   }
