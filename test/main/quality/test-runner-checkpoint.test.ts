@@ -216,6 +216,21 @@ it.each(['python', 'e2e'] as const)('%s resumes failed work, preserves evidence 
   expect(attempts.some(file => JSON.parse(fs.readFileSync(path.join(base, file), 'utf8')).exitCode === 1)).toBe(true);
 }, 120_000);
 
+it('keeps the E2E worker stderr empty on a zero-byte write and rejects a real diagnostic', () => {
+  const f = fixture('e2e');
+  f.add('b', false, "process.stderr.write('');");
+  const empty = f.run();
+  expect(empty.status, empty.stdout + empty.stderr).toBe(0);
+  const root = path.join(f.pc, 'test-results/checkpoints');
+  const log = fs.readdirSync(root, { recursive: true }).map(String).find(file => file.endsWith('batch-2.stderr.log'))!;
+  expect(fs.readFileSync(path.join(root, log), 'utf8')).toBe('');
+
+  f.add('b', false, "process.stderr.write(''); process.stderr.write('unexpected worker message\\n');");
+  const failure = f.run(true);
+  expect(failure.status, failure.stdout + failure.stderr).toBe(1);
+  expect(failure.stdout).toContain('log analysis FAIL');
+}, 120_000);
+
 it.each(['python', 'e2e'] as const)('%s rejects unclassified stderr and surfaces structured warnings', kind => {
   const f = fixture(kind);
   f.add('b', false, kind === 'python' ? "sys.stderr.write('unclassified probe\\n')" : "process.stderr.write('unclassified probe\\n');");
