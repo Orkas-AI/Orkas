@@ -2571,6 +2571,8 @@ function createEditOfficeTool(opts: OfficeToolsOpts): AgentTool {
         workPath = path.join(tempDir, path.basename(finalPath));
         workCwd = path.dirname(workPath);
         releaseLocks = await acquireFileLocks([sourceAbs, finalPath]);
+        // The workspace lock cannot prevent another editor from saving.
+        const original = finalPath === sourceAbs ? await officeFileSnapshot(sourceAbs, ctx.signal) : null;
         fs.copyFileSync(sourceAbs, workPath);
         const plan = editObservationPlan(ops, sourceExt);
         const reads = plan.paths.map(path => ({ command: 'get', path }));
@@ -2617,7 +2619,11 @@ function createEditOfficeTool(opts: OfficeToolsOpts): AgentTool {
         ctx.signal?.throwIfAborted();
         if (finalPath === sourceAbs) {
           if (fs.existsSync(finalPath)) await closeOfficeFile(finalPath, finalCwd);
+          const conflict = !original || await officeFileSnapshot(finalPath, ctx.signal) !== original;
           ctx.signal?.throwIfAborted();
+          if (conflict) {
+            return errResult('E_OFFICE_OUTPUT_CONFLICT', 'The original file changed, disappeared or could not be verified during editing. The edit was not applied.');
+          }
           const before = observeFileBefore(finalPath);
           fs.renameSync(workPath, finalPath);
           committedChange = observeCommittedFile(finalPath, before, { binary: true });
