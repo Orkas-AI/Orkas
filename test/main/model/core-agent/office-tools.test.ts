@@ -2913,7 +2913,7 @@ describe('Office built-in tools', () => {
     expect(onFileWritten).not.toHaveBeenCalledWith(source);
   });
 
-  it('keeps an in-place edit uncommitted until the destination resident has closed', async () => {
+  it.each(['stable', 'changed', 'removed'])('checks the original after closing the destination resident (%s)', async action => {
     const file = path.join(h.workspace, 'inspected.xlsx');
     fs.writeFileSync(file, 'original-workbook');
     produced.add(file);
@@ -2940,11 +2940,23 @@ describe('Office built-in tools', () => {
       await vi.waitFor(() => expect(closingDestination).toBe(true));
       expect(fs.readFileSync(file, 'utf8')).toBe('original-workbook');
       expect(onFileWritten).not.toHaveBeenCalled();
+      if (action === 'changed') fs.writeFileSync(file, 'manually-modified');
+      if (action === 'removed') fs.unlinkSync(file);
     } finally {
       releaseResident();
       await edit;
     }
-    expect((await edit).isError).toBeUndefined();
+    const result = await edit;
+    if (action !== 'stable') {
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain('E_OFFICE_OUTPUT_CONFLICT');
+      expect(onFileWritten).not.toHaveBeenCalled();
+      expect(result.observations?.fileChanges).toBeUndefined();
+      if (action === 'removed') expect(fs.existsSync(file)).toBe(false);
+      else expect(fs.readFileSync(file, 'utf8')).toBe('manually-modified');
+      return;
+    }
+    expect(result.isError).toBeUndefined();
     expect(fs.readFileSync(file, 'utf8')).toBe('validated-edit');
     expect(onFileWritten).toHaveBeenCalledWith(file);
   });
