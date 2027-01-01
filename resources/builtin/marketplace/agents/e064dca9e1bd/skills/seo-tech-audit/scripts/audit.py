@@ -15,7 +15,7 @@ import argparse
 import json
 import re
 import sys
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 # severity → health-score weight (deducted from 100)
 _WEIGHT = {"critical": 25, "high": 12, "medium": 6, "low": 2}
@@ -29,27 +29,36 @@ def _norm_url(u: str) -> str:
     if not u:
         return ""
     s = urlsplit(u.strip())
+    scheme = s.scheme.lower()
     host = (s.hostname or "").lower()
+    # Keep the boundary between an IPv6 host and its port unambiguous.
+    if ":" in host:
+        host = "[{}]".format(host)
     path = (s.path or "/").rstrip("/") or "/"
-    port = "" if (not s.port or s.port in (80, 443)) else ":%d" % s.port
-    return "{}://{}{}{}".format(s.scheme.lower(), host, port, path)
+    default_port = {"http": 80, "https": 443}.get(scheme)
+    port = "" if s.port is None or s.port == default_port else ":%d" % s.port
+    # Queries can identify different pages. Keep them verbatim: sorting or
+    # decoding parameters would assume server semantics we have not measured.
+    return urlunsplit((scheme, host + port, path, s.query, ""))
 
 
 _TRACKING_PARAM = re.compile(r"^(?:utm_[a-z0-9_]*|gclid|fbclid|msclkid)$", re.I)
 
 
 def _norm_alternate_url(u: str) -> str:
-    """`_norm_url` plus the query string. Sites that route locales by query
-    (`/?lang=ja`) give every language the same path, so a path-only compare
-    finds every variant in the set. Tracking parameters are dropped."""
+    """Match locale-query variants without tracking parameters.
+
+    Unlike canonical comparison, hreflang comparison uses sorted query pairs.
+    """
     base = _norm_url(u)
     if not base:
         return ""
+    parts = urlsplit(base)
     pairs = sorted(
-        (key, value) for key, value in parse_qsl(urlsplit(u.strip()).query, keep_blank_values=True)
+        (key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
         if not _TRACKING_PARAM.match(key)
     )
-    return base + ("?" + urlencode(pairs) if pairs else "")
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(pairs), ""))
 
 
 # Google reads an hreflang value only as an ISO 639-1 language, an optional
