@@ -1244,6 +1244,78 @@ describe('features/connectors/manager authorization recovery', () => {
     }
   });
 
+  it.each(['invoke', 'close'])('keeps the new grant when an old local API auth response finishes during %s', async phase => {
+    const registry = await import('../../../../src/main/features/connectors/registry');
+    const manager = await import('../../../../src/main/features/connectors/manager');
+    const id = 'shopify-admin';
+    mocks.mcp.listTools.mockResolvedValue([{ name: 'execute_read', description: 'Read', input_schema: {} }]);
+    const connect = () => manager.connectViaOAuth(TEST_UID, id, { connectionParameters: {} });
+    const invoke = () => manager.callTool(TEST_UID, id, 'execute_read', { action: 'products.list' });
+    const result = { isError: true, _meta: { orkas: { errorCode: 'E_TOOL_CALL_AUTH' } }, content: [] };
+    await connect();
+    const { callTool: tool, close } = mocks.mcp;
+    let entered!: () => void;
+    let release!: () => void;
+    const waiting = new Promise<void>(resolve => { entered = resolve; });
+    const resume = new Promise<void>(resolve => { release = resolve; });
+    const pause = () => { entered(); return resume; };
+    tool.mockImplementationOnce(async () => {
+      if (phase === 'invoke') await pause();
+      return result;
+    });
+    if (phase === 'close') close.mockImplementationOnce(pause);
+    const failed = expect(invoke()).resolves.toBe(result);
+    try {
+      await waiting;
+      await connect();
+      release();
+      await failed;
+      const current = registry.load(TEST_UID).connections[id];
+      expect(current.auth_error).toBeUndefined();
+      expect(current.status.kind).toBe('connected');
+      await invoke();
+      expect(tool).toHaveBeenCalledTimes(2);
+    } finally {
+      release();
+      await manager.shutdownAll();
+    }
+  });
+
+  it.each(['invoke', 'close'])('keeps the recovered connection when an old failure finishes during %s', async phase => {
+    const registry = await import('../../../../src/main/features/connectors/registry');
+    const manager = await import('../../../../src/main/features/connectors/manager');
+    await registry.upsert(TEST_UID, githubInstance());
+    const refresh = () => manager.refreshTools(TEST_UID, 'github');
+    const invoke = () => manager.callTool(TEST_UID, 'github', 'github_search_repositories', {});
+    const status = async () => registry.load(TEST_UID).connections.github.status;
+    await refresh();
+    const { callTool: tool, close } = mocks.mcp;
+    let entered!: () => void;
+    let release!: () => void;
+    const waiting = new Promise<void>(resolve => { entered = resolve; });
+    const resume = new Promise<void>(resolve => { release = resolve; });
+    const pause = () => { entered(); return resume; };
+    tool.mockImplementationOnce(async () => {
+      if (phase === 'invoke') await pause();
+      throw new Error('connection reset');
+    });
+    if (phase === 'close') close.mockImplementationOnce(pause);
+    const failed = expect(invoke()).rejects.toThrow('connection reset');
+    try {
+      await waiting;
+      await refresh();
+      expect(await status()).toMatchObject({ kind: 'connected' });
+      release();
+      await failed;
+      expect(await status()).toMatchObject({ kind: 'connected' });
+      await invoke();
+      expect(tool).toHaveBeenCalledTimes(2);
+    } finally {
+      release();
+      await manager.shutdownAll();
+    }
+  });
+
   it('invalidates and degrades a live connection after a tool-call timeout', async () => {
     const registry = await import('../../../../src/main/features/connectors/registry');
     const manager = await import('../../../../src/main/features/connectors/manager');

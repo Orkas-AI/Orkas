@@ -786,9 +786,11 @@ function _dropMissingScopeInstanceSoon(uid: string, inst: ConnectorInstance, rea
 
 async function _markAuthorizationError(uid: string, id: string, message: string, reason: string): Promise<void> {
   const runtimeKey = _runtimeKey(uid, id);
+  const epoch = _runtimeEpoch;
   const conn = _conns.get(runtimeKey);
   if (conn) {
     try { await conn.close(); } catch { /* swallow */ }
+    if (epoch !== _runtimeEpoch || _conns.get(runtimeKey) !== conn) return;
     _conns.delete(runtimeKey);
   }
   const at = _now();
@@ -2365,7 +2367,7 @@ export async function callTool(
       'storefront_permission_denied', 'storefront_binding_mismatch', 'storefront_invalid_credentials',
       'storefront_network_failed', 'storefront_timeout', 'storefront_upstream_error', 'storefront_rate_limit',
     ].includes(adapterCode);
-    if (entry?.auth_mode === 'local_api' && adapterResult?.isError && actionableAdapterCode) {
+    if (entry?.auth_mode === 'local_api' && _conns.get(runtimeKey) === conn && adapterResult?.isError && actionableAdapterCode) {
       const authorizationFailure = ['E_TOOL_CALL_AUTH', 'storefront_permission_denied', 'storefront_binding_mismatch', 'storefront_invalid_credentials'].includes(adapterCode);
       if (authorizationFailure) {
         await _markAuthorizationError(uid, id, 'connector_reconnect_required', 'local_api_tool_auth_failed');
@@ -2376,7 +2378,7 @@ export async function callTool(
           Object.assign(new Error(adapterCode), { code: adapterCode, retryable: true }),
           'local_api_tool_call');
       }
-    } else if (entry?.auth_mode === 'local_api' && !adapterResult?.isError
+    } else if (entry?.auth_mode === 'local_api' && _conns.get(runtimeKey) === conn && !adapterResult?.isError
       && registry.load(uid).connections[id]?.status.kind === 'degraded') {
       await registry.update(uid, id, cur => ({ ...cur, status: { kind: 'connected', since: _now() }, updated_at: _nowIso() }));
     }
@@ -2387,15 +2389,14 @@ export async function callTool(
     const transient = !cancelled && _isTransientConnectorFailure(err);
     const hardAuth = !cancelled && !!entry
       && (_isGoogleAuthFailure(entry, err) || _isDcrAuthFailure(entry, err));
-    const invalidate = cancelled || transient || hardAuth;
+    // A replacement may be installed while the failed connection is closing.
+    const invalidate = (cancelled || transient || hardAuth) && _conns.get(runtimeKey) === conn;
     if (invalidate) {
-      const current = _conns.get(runtimeKey);
-      if (current === conn) {
-        _conns.delete(runtimeKey);
-        try { await current.close(); } catch { /* close already logs */ }
-      }
+      _conns.delete(runtimeKey);
+      try { await conn.close(); } catch { /* close already logs */ }
     }
-    if (transient) {
+    const recordFailure = invalidate && runtimeEpoch === _runtimeEpoch && !_conns.has(runtimeKey);
+    if (recordFailure && transient) {
       try {
         const current = registry.load(uid).connections[id] || inst;
         await _markDegradedOnTransientFailure(uid, current, err, 'tool_call');
@@ -2405,7 +2406,7 @@ export async function callTool(
           error: logErrorSummary(statusErr),
         });
       }
-    } else if (hardAuth) {
+    } else if (recordFailure && hardAuth) {
       try { await _markAuthorizationError(uid, id, (err as Error).message, 'tool_call_auth_failed'); }
       catch { /* primary tool error still wins */ }
     }
