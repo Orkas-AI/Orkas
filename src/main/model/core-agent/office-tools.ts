@@ -770,6 +770,13 @@ function officeFileIdentity(file: string): string | undefined {
   }
 }
 
+// A callback or preview can yield to another editor after the bytes are published.
+function assertPublishedVersion(file: string, version: string | undefined): void {
+  if (!version || officeFileIdentity(file) !== version) {
+    throw new OfficeCliError('E_OFFICE_OUTPUT_CONFLICT', 'The published file changed or disappeared before delivery.');
+  }
+}
+
 /** Shared create pipeline: uniquify → create → batch-fill → preview → emit.
  *  The OfficeCLI resident is reaped in a `finally`. Caller has already checked
  *  the permission gate, engine availability, extension, and output sandbox. */
@@ -931,6 +938,7 @@ async function runCreate(
       published = true;
       committedChange = observeCommittedFile(finalPath, { exists: false }, { binary: true });
     }
+    const publishedVersion = officeFileIdentity(finalPath);
     // Publication is already durable. Register the saved artifact before
     // fallible bookkeeping/backup cleanup so a later error cannot hide it
     // from the turn's produced-file delivery. Keep that error and no-replay
@@ -941,6 +949,7 @@ async function runCreate(
     }
     await journal.finish(operation, 'published');
     if (backupPath) fs.rmSync(backupPath, { force: true });
+    assertPublishedVersion(finalPath, publishedVersion);
 
     const n = args.unitCount;
     const base = `${args.noun} created: ${finalPath} (${n} ${args.unit}${n === 1 ? '' : 's'})`;
@@ -2572,7 +2581,12 @@ function createEditOfficeTool(opts: OfficeToolsOpts): AgentTool {
         workCwd = path.dirname(workPath);
         releaseLocks = await acquireFileLocks([sourceAbs, finalPath]);
         // The workspace lock cannot prevent another editor from saving.
-        const original = finalPath === sourceAbs ? await officeFileSnapshot(sourceAbs, ctx.signal) : null;
+        const inPlace = finalPath === sourceAbs;
+        // Another editor may have changed the owned version while we waited for the lock.
+        if (inPlace && !opts.hasProducedPath?.(sourceAbs)) {
+          return errResult('E_OFFICE_OUTPUT_CONFLICT', 'The original file changed, disappeared or could not be verified during editing. The edit was not applied.');
+        }
+        const original = inPlace ? await officeFileSnapshot(sourceAbs, ctx.signal) : null;
         fs.copyFileSync(sourceAbs, workPath);
         const plan = editObservationPlan(ops, sourceExt);
         const reads = plan.paths.map(path => ({ command: 'get', path }));
@@ -2644,11 +2658,15 @@ function createEditOfficeTool(opts: OfficeToolsOpts): AgentTool {
         }
         outputPublished = true;
 
-        const preview = input.preview === true ? (await renderToImage(finalPath, finalCwd, '1', ctx.signal)).image : undefined;
+        // Use the Office identity check because automatic copies temporarily have two links.
+        const publishedVersion = officeFileIdentity(finalPath);
         if (opts.onFileWritten) {
           try { await opts.onFileWritten(finalPath); }
           catch (err) { log.warn('onFileWritten callback failed', { path: logPathRef(finalPath), error: logErrorRef(err) }); }
         }
+        assertPublishedVersion(finalPath, publishedVersion);
+        const preview = input.preview === true ? (await renderToImage(finalPath, finalCwd, '1', ctx.signal)).image : undefined;
+        if (input.preview === true) assertPublishedVersion(finalPath, publishedVersion);
         const sourceNote = sourceWasProduced && finalPath === sourceAbs
           ? ''
           : `; source preserved: ${sourceAbs}`;

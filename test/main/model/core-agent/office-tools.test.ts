@@ -2913,6 +2913,68 @@ describe('Office built-in tools', () => {
     expect(onFileWritten).not.toHaveBeenCalledWith(source);
   });
 
+  it('does not claim a replacement as the newly created Office revision', async () => {
+    onFileWritten.mockImplementationOnce(name => { fs.writeFileSync(name, 'outside-user-save'); });
+    const result = await getTool('create_xlsx').execute({
+      path: 'new.xlsx', sheets: [{ name: 'Summary', rows: [['Draft']] }], preview: false,
+    }, ctx());
+    expect(result.content).toContain('E_OFFICE_OUTPUT_CONFLICT');
+    expect(result.content).not.toContain('<office-artifact>');
+    expect(creationReceipt(result)).toMatchObject({ publication: 'published', retry_available: false });
+    expect(fs.readFileSync(path.join(h.workspace, 'new.xlsx'), 'utf8')).toBe('outside-user-save');
+  });
+
+  it.each(['stable', 'waiting', 'preview', 'deleted'])('checks edit authority through lock and preview (%s)', async action => {
+    const { fileEditLock } = await import('../../../../src/main/util/locks');
+    const { readProducedFileVersion } = await import('../../../../src/main/model/core-agent/task-file-ownership');
+    const file = path.join(h.workspace, 'report.xlsx');
+    fs.writeFileSync(file, 'original');
+    let owned = readProducedFileVersion(file);
+    const registrations: (string | null)[] = [];
+    let observed!: () => void;
+    const selected = new Promise<void>(done => { observed = done; });
+    const tool = createOfficeTools({
+      userId: 'user-1', cid: 'conversation-1',
+      creationStateDir: path.join(tmpDir, 'office-creation-state'),
+      hasProducedPath: name => {
+        observed();
+        return name === file && !!owned && owned === readProducedFileVersion(name);
+      },
+      onFileWritten: name => {
+        owned = readProducedFileVersion(name);
+        registrations.push(owned ? fs.readFileSync(name, 'utf8') : null);
+      },
+    }).find(t => t.name === 'edit_office')!;
+    h.runOfficeCli.mockImplementation(async (args: string[]) => {
+      if (args[0] === 'batch') fs.writeFileSync(args[1], 'revised!');
+      return {code: 0, stdout: 'ok', stderr: ''};
+    });
+    h.renderOfficePageToPng.mockImplementation(async () => {
+      if (action === 'preview') fs.writeFileSync(file, 'outside-user-save');
+      if (action === 'deleted') fs.unlinkSync(file);
+      return Buffer.from('png-bytes');
+    });
+    const release = await fileEditLock(file).acquire();
+    const edit = tool.execute({ path: file, preview: true,
+      operations: [{ action: 'set', path: '/Sheet1/A1', props: { value: 'new' } }],
+    }, ctx());
+    try {
+      await selected;
+      if (action === 'waiting') fs.writeFileSync(file, 'outside-user-save');
+    } finally { release(); }
+    const result = await edit;
+    const saved = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
+    const canRefine = !!owned && owned === readProducedFileVersion(file);
+    expect(registrations).toEqual(action === 'waiting' ? [] : ['revised!']);
+    expect(saved).toBe(action === 'stable' ? 'revised!' : action === 'deleted' ? null : 'outside-user-save');
+    expect(canRefine).toBe(action === 'stable');
+    if (action !== 'stable') {
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain('E_OFFICE_OUTPUT_CONFLICT');
+      expect(result.content).not.toContain('<office-artifact>');
+    } else expect(result.isError).toBeUndefined();
+  });
+
   it.each(['stable', 'changed', 'removed'])('checks the original after closing the destination resident (%s)', async action => {
     const file = path.join(h.workspace, 'inspected.xlsx');
     fs.writeFileSync(file, 'original-workbook');
