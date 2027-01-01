@@ -2489,6 +2489,9 @@
     if (draft && draft.value === value) _drafts.delete(key);
     else if (draft) draft.original = value;
     if (!_acceptsTarget(target)) return true;
+    // Input can start a new draft before the pending refresh repaints the field.
+    const current = field.isConnected ? field : _noteEl()?.querySelector(`[data-draft-key="${CSS.escape(key)}"]`);
+    if (current) current.dataset.original = value;
     await refresh();
     // Its picture no longer follows its words, so it is made again. An update waits for this.
     const item = edit.kind === 'set_design' && _acceptsTarget(target) && (_video() || {}).id === edit.video ? _itemOf(`scene:${edit.scene}`) : null;

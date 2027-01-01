@@ -86,6 +86,30 @@ test('finishes an input method composition while a canvas edit refreshes the sam
   }
 });
 
+test('saves consecutive edits to the same field while the first refresh is pending', async ({ orkas: app }) => {
+  const { face, field, film, services } = await openFilm(app, LAMP, true);
+  if (!services) throw new Error('Canvas write fixture unavailable');
+  const headline = field('text').first();
+  const saved = () => film.manifest().scenes[0].text.headline.value;
+  try {
+    await face('scene:open').click();
+    const initialReads = (await services.calls('videoCanvas.read')).length;
+    await services.hold('videoCanvas.read');
+    await headline.fill('First save');
+    await headline.press('Enter');
+    await expect.poll(saved).toBe('First save');
+    await expect.poll(async () => (await services.calls('videoCanvas.read')).length).toBeGreaterThan(initialReads);
+
+    await headline.fill('Second save');
+    await headline.press('Enter');
+    await services.release('videoCanvas.read');
+    await expect.poll(saved).toBe('Second save');
+    await expect(headline).toHaveValue('Second save');
+  } finally {
+    await services.restore();
+  }
+});
+
 test('keeps a refused text edit with its own task when two films use the same names', async ({ orkas: app }) => {
   const page = app.page!;
   const first = await createCanvasTask(app, 'Lamp');
