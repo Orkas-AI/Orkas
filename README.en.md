@@ -262,7 +262,7 @@ No. Orkas runs on your machine and calls the models you choose — the built-in 
 Yes. Add PDFs and documents to your local Library; Orkas can search them and answer with citations to source passages, so you can open the original and check. The index is built on your machine.
 
 **Can I use local models like Ollama or LM Studio?**
-Yes. Open **Account settings → Models → Chat → Add model → Custom**, select **OpenAI-compatible** or **Anthropic-compatible**, and enter the base URL, exact model ID, and API key. Choose the saved model from the task's model control.
+Yes. Open **Account settings → Models → Chat → Add model → Custom**, select **OpenAI-compatible** or **Anthropic-compatible**, and enter the base URL, exact model ID, and API key. Choose the saved model from the task's model control. A hosted gateway works too: for MartLLM, pick **OpenAI-compatible** with base URL `https://api.martllm.com/v1` and model ID `deepseek/deepseek-v3.2`, or **Anthropic-compatible** with `https://api.martllm.com` and `anthropic/claude-sonnet-4.6`.
 
 **Where are my API keys and data stored?**
 On your disk by default. Your own provider keys are encrypted locally and excluded from cloud sync. With your own keys, model calls go straight from your machine to the provider; the built-in Orkas model uses Orkas's managed service. Optional cloud sync and shared projects in the packaged app store the selected data on Orkas servers. [Security and data handling →](https://orkas.ai/security/?source=gh-orkas)
