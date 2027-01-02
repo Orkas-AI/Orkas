@@ -1139,6 +1139,7 @@
   "connectors.catalog.crowdin.description": "أدِر مشاريع الترجمة والملفات والسلاسل النصية والمهام.",
   "connectors.catalog.customer-io.description": "افحص رسائل Customer.io وشرائحه ومحتواه وبيانات مساحة العمل، وامنع الإرسال إلى الملفات الشخصية، وشغّل عمليات البث الجماعي.",
   "connectors.catalog.dart.description": "أدِر المهام والمستندات والتعليقات وسجلات الوقت.",
+  "connectors.catalog.depot.description": "حقّق في عمليات تشغيل CI وعمليات بناء الحاويات الفاشلة، وقارن الاستخدام، وابحث في وثائق Depot.",
   "connectors.catalog.dialpad.description": "اعرض جهات الاتصال ونصوص المكالمات؛ وأجرِ المكالمات وأرسل رسائل SMS.",
   "connectors.catalog.dingtalk.description": "فوّض أداة DingTalk DWS CLI الرسمية للرسائل وجهات الاتصال والتقويم والمستندات وجداول البيانات والمهام والموافقات والحضور والبريد والويكي.",
   "connectors.catalog.discord.description": "أرسل الرسائل المهمة والتنبيهات والتقارير إلى Discord ليبقى فريقك على اطّلاع وتنسيق.",

@@ -1139,6 +1139,7 @@
   "connectors.catalog.crowdin.description": "Mengelola proyek terjemahan, file, string, dan tugas.",
   "connectors.catalog.customer-io.description": "Periksa pesan, segmen, konten, dan data ruang kerja Customer.io, tekan profil, dan memicu siaran.",
   "connectors.catalog.dart.description": "Mengelola tugas, dokumen, komentar, dan entri waktu.",
+  "connectors.catalog.depot.description": "Selidiki proses CI dan build kontainer yang gagal, bandingkan penggunaan, dan cari di dokumentasi Depot.",
   "connectors.catalog.dialpad.description": "Lihat kontak dan transkrip panggilan; melakukan panggilan dan mengirim SMS.",
   "connectors.catalog.dingtalk.description": "Otorisasi DingTalk DWS CLI resmi untuk pesan, kontak, kalender, dokumen, lembar, tugas, persetujuan, kehadiran, surat, dan wiki.",
   "connectors.catalog.discord.description": "Kirim pesan penting, peringatan, dan laporan ke Discord sehingga tim Anda dapat tetap sinkron.",

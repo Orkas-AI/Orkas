@@ -142,6 +142,7 @@ describe('connector catalog', () => {
       ['gitlab', 'GitLab', 'developer', 'https://gitlab.com/api/v4/mcp'],
       ['sentry', 'Sentry', 'developer', 'https://mcp.sentry.dev/mcp'],
       ['cloudflare', 'Cloudflare', 'developer', 'https://mcp.cloudflare.com/mcp'],
+      ['depot', 'Depot', 'developer', 'https://mcp.depot.dev/mcp'],
       ['stripe', 'Stripe', 'developer', 'https://mcp.stripe.com'],
       ['supabase', 'Supabase', 'developer', 'https://mcp.supabase.com/mcp'],
       ['close', 'Close', 'productivity', 'https://mcp.close.com/mcp'],

@@ -1139,6 +1139,7 @@
   "connectors.catalog.crowdin.description": "अनुवाद प्रोजेक्ट, फ़ाइलें, स्ट्रिंग और कार्य प्रबंधित करें।",
   "connectors.catalog.customer-io.description": "Customer.io संदेश, सेगमेंट, सामग्री और कार्यक्षेत्र डेटा जाँचें, प्रोफ़ाइल पर संदेश भेजना रोकें और सामूहिक प्रसारण शुरू करें।",
   "connectors.catalog.dart.description": "कार्य, दस्तावेज़, टिप्पणियाँ और समय प्रविष्टियाँ प्रबंधित करें।",
+  "connectors.catalog.depot.description": "विफल CI रन और कंटेनर बिल्ड की जाँच करें, उपयोग की तुलना करें और Depot दस्तावेज़ खोजें।",
   "connectors.catalog.dialpad.description": "संपर्क और कॉल ट्रांसक्रिप्ट देखें; कॉल करें और SMS भेजें।",
   "connectors.catalog.dingtalk.description": "संदेश, संपर्क, कैलेंडर, दस्तावेज़, शीट, कार्य, स्वीकृतियाँ, उपस्थिति, ईमेल और विकी के लिए आधिकारिक DingTalk DWS CLI को अधिकृत करें।",
   "connectors.catalog.discord.description": "Discord पर ज़रूरी संदेश, अलर्ट और रिपोर्ट भेजें ताकि आपकी टीम तालमेल में रहे।",

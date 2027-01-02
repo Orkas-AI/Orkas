@@ -1139,6 +1139,7 @@
   "connectors.catalog.crowdin.description": "翻訳プロジェクト、ファイル、文字列、タスクを管理します。",
   "connectors.catalog.customer-io.description": "Customer.io のメッセージ、セグメント、コンテンツ、ワークスペース情報を確認し、プロフィールへの配信を停止したり一斉配信を実行します。",
   "connectors.catalog.dart.description": "タスク、文書、コメント、作業時間を管理します。",
+  "connectors.catalog.depot.description": "失敗した CI 実行やコンテナビルドを調査し、使用量を比較し、Depot のドキュメントを検索します。",
   "connectors.catalog.dialpad.description": "連絡先や通話の文字起こしを確認し、発信や SMS 送信を行います。",
   "connectors.catalog.dingtalk.description": "公式 DingTalk DWS CLI を認証し、メッセージ、連絡先、カレンダー、文書、表、タスク、承認、勤怠、メール、Wiki を扱います。",
   "connectors.catalog.discord.description": "重要なメッセージ、通知、レポートを Discord に送り、チームで情報を共有します。",

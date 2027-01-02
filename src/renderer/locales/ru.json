@@ -1139,6 +1139,7 @@
   "connectors.catalog.crowdin.description": "Управляйте проектами перевода, файлами, строками и задачами.",
   "connectors.catalog.customer-io.description": "Просматривайте сообщения, сегменты, контент и данные рабочей области Customer.io, исключайте профили из рассылок и запускайте рассылки.",
   "connectors.catalog.dart.description": "Управляйте задачами, документами, комментариями и записями времени.",
+  "connectors.catalog.depot.description": "Разбирайтесь в причинах сбоев запусков CI и сборок контейнеров, сравнивайте использование и ищите в документации Depot.",
   "connectors.catalog.dialpad.description": "Просматривайте контакты и расшифровки звонков; звоните и отправляйте SMS.",
   "connectors.catalog.dingtalk.description": "Авторизуйте официальный DingTalk DWS CLI для сообщений, контактов, календаря, документов, таблиц, задач, согласований, учёта посещаемости, почты и вики.",
   "connectors.catalog.discord.description": "Отправляйте важные сообщения, оповещения и отчёты в Discord, чтобы команда оставалась в курсе.",
