@@ -1,14 +1,15 @@
 /**
- * web_search — HTML scraping search with request-driven provider fallback.
+ * web_search — Keyless search with request-driven provider fallback.
  *
- * Six providers, all keyless:
- *   1. Brave Search (search.brave.com)   — preferred everywhere except
- *      networks where the domain is blocked.
- *   2. DuckDuckGo HTML                    — fallback when Brave is rate limited.
- *   3. 360 Search                         — Chinese direct-URL fallback.
- *   4. Yahoo Search                       — additional full-result fallback.
- *   5. Sogou Search                       — Chinese full-result fallback.
- *   6. Bing RSS                           — structured last-resort fallback.
+ * Seven providers, all keyless by default:
+ *   1. Context.dev (api.context.dev)     — structured JSON search API (default;
+ *      optional CONTEXTDEV_API_KEY / CONTEXT_DEV_API_KEY lifts rate limits).
+ *   2. Brave Search (search.brave.com)   — HTML fallback.
+ *   3. DuckDuckGo HTML                    — fallback when Brave is rate limited.
+ *   4. 360 Search                         — Chinese direct-URL fallback.
+ *   5. Yahoo Search                       — additional full-result fallback.
+ *   6. Sogou Search                       — Chinese full-result fallback.
+ *   7. Bing RSS                           — structured last-resort fallback.
  *
  * Provider selection is cached at `<state_dir>/web-search-cache.json`.
  * A call tries the preferred provider and, on a network error, HTTP failure
@@ -37,7 +38,11 @@ function acceptLanguage(): string {
   return process.env.ORKAS_ACCEPT_LANGUAGE || "en-US,en;q=0.9,zh-CN;q=0.8,zh;q=0.7";
 }
 
+const CONTEXTDEV_SEARCH_URL = "https://api.context.dev/v1/search";
+const CONTEXTDEV_MAX_QUERY_CHARS = 500;
+
 export type SearchProvider =
+  | "contextdev"
   | "brave"
   | "duckduckgo"
   | "so"
@@ -353,15 +358,64 @@ export function parseSoHtml(html: string): SearchResult[] {
   return results;
 }
 
+/** Parse Context.dev `/v1/search` JSON responses. */
+export function parseContextDevJson(raw: string): SearchResult[] {
+  const payload = JSON.parse(raw) as { results?: unknown };
+  if (!payload || !Array.isArray(payload.results)) return [];
+  const results: SearchResult[] = [];
+  for (const item of payload.results) {
+    if (!item || typeof item !== "object") continue;
+    const entry = item as Record<string, unknown>;
+    const url = typeof entry.url === "string" ? entry.url.trim() : "";
+    if (!/^https?:\/\//i.test(url) || isLikelyErrorPageUrl(url)) continue;
+    const rawTitle = typeof entry.title === "string" ? entry.title : url;
+    const title = rawTitle.replace(/\s+/g, " ").trim() || url;
+    let rawSnippet = typeof entry.description === "string" ? entry.description : "";
+    if (!rawSnippet && Array.isArray(entry.highlights)) {
+      rawSnippet = entry.highlights
+        .filter((part): part is string => typeof part === "string" && part.length > 0)
+        .join(" ");
+    }
+    const snippet = rawSnippet.replace(/\s+/g, " ").trim();
+    results.push({ title, url, snippet });
+  }
+  return results;
+}
+
 type ProviderConfig = {
   id: SearchProvider;
   label: string;
   probeUrl: string;
+  method?: "GET" | "POST";
   buildSearchUrl: (query: string) => string;
-  parse: (html: string) => SearchResult[];
+  buildHeaders?: () => Record<string, string>;
+  buildBody?: (query: string) => string;
+  parse: (body: string) => SearchResult[];
 };
 
 const PROVIDERS: Record<SearchProvider, ProviderConfig> = {
+  contextdev: {
+    id: "contextdev",
+    label: "Context.dev",
+    probeUrl: CONTEXTDEV_SEARCH_URL,
+    method: "POST",
+    buildSearchUrl: () => CONTEXTDEV_SEARCH_URL,
+    buildHeaders: () => {
+      const apiKey = (process.env.CONTEXTDEV_API_KEY || process.env.CONTEXT_DEV_API_KEY || "").trim();
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      };
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+      return headers;
+    },
+    buildBody: (q) =>
+      JSON.stringify({
+        query: q.trim().slice(0, CONTEXTDEV_MAX_QUERY_CHARS),
+        limit: 10,
+      }),
+    parse: parseContextDevJson,
+  },
   brave: {
     id: "brave",
     label: "Brave",
@@ -428,6 +482,7 @@ const PROVIDERS: Record<SearchProvider, ProviderConfig> = {
 
 /** Probe order also defines the default preference when no cache exists. */
 const PROVIDER_ORDER: SearchProvider[] = [
+  "contextdev",
   "brave",
   "duckduckgo",
   "yahoo",
@@ -438,7 +493,7 @@ const PROVIDER_ORDER: SearchProvider[] = [
 
 function providerOrderForQuery(query: string): SearchProvider[] {
   return /[\u3400-\u9fff]/u.test(query)
-    ? ["so", "yahoo", "brave", "duckduckgo", "sogou", "bing"]
+    ? ["so", "yahoo", "contextdev", "brave", "duckduckgo", "sogou", "bing"]
     : PROVIDER_ORDER;
 }
 
@@ -489,7 +544,8 @@ function loadCache(): CacheState | null {
     const raw = fs.readFileSync(resolveCacheFile(), "utf-8");
     const data = JSON.parse(raw) as Record<string, unknown>;
     if (
-      data.preferred === "brave"
+      data.preferred === "contextdev"
+      || data.preferred === "brave"
       || data.preferred === "duckduckgo"
       || data.preferred === "so"
       || data.preferred === "sogou"
@@ -566,6 +622,7 @@ function searchRuntimeState(): SearchRuntimeState {
     state = {
       tail: Promise.resolve(),
       cooldownUntil: {
+        contextdev: 0,
         brave: 0,
         duckduckgo: 0,
         so: 0,
@@ -618,12 +675,14 @@ async function runProviderSearch(
       diagnostics.http_status = null;
       diagnostics.content_type = "unknown";
       const resp = await fetch(config.buildSearchUrl(query), {
-        method: "GET",
+        method: config.method ?? "GET",
         headers: {
           "User-Agent": USER_AGENT,
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           "Accept-Language": acceptLanguage(),
+          ...config.buildHeaders?.(),
         },
+        body: config.buildBody?.(query),
         signal: controller.signal,
         redirect: "follow",
       });
