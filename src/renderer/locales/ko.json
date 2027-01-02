@@ -1109,6 +1109,7 @@
   "connectors.catalog.apaleo.description": "숙박 시설과 객실 유형을 조회하고 호텔 객실 단위를 관리합니다.",
   "connectors.catalog.asana.description": "프로젝트, 작업, 하위 작업, 댓글을 관리합니다.",
   "connectors.catalog.asin-data-api.description": "Amazon 상품 데이터 수집 요청을 관리하고 수집 결과의 전송 대상을 확인합니다.",
+  "connectors.catalog.atomicmail.description": "받은편지함에서 이메일을 검색하고 읽습니다. 발송 권한이 있으면 메일을 보내거나 같은 대화에서 답장할 수 있습니다.",
   "connectors.catalog.atlassian.description": "Jira, Confluence 및 기타 Atlassian 업무 데이터를 연결해 이슈, 페이지, 프로젝트 맥락을 검색하고 읽고 업데이트합니다.",
   "connectors.catalog.attio.description": "CRM 레코드, 메모, 후속 작업을 찾고 업데이트합니다.",
   "connectors.catalog.base-shop.description": "일본 BASE 상점을 연결해 상품, 주문, 재고를 읽고 확인 후 상품 또는 옵션 재고를 업데이트합니다. 승인된 BASE 개발자 앱이 필요합니다.",

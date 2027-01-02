@@ -1109,6 +1109,7 @@
   "connectors.catalog.apaleo.description": "Lihat properti dan tipe kamar; kelola unit hotel.",
   "connectors.catalog.asana.description": "Mengelola proyek, tugas, subtugas, dan komentar.",
   "connectors.catalog.asin-data-api.description": "Mengelola permintaan pengumpulan data produk Amazon dan memeriksa tujuan pengumpulan.",
+  "connectors.catalog.atomicmail.description": "Cari dan baca email di kotak masuk. Dengan izin kirim, Anda bisa mengirim email dan membalas di utas yang sama.",
   "connectors.catalog.atlassian.description": "Hubungkan Jira, Confluence, dan data kerja Atlassian lainnya untuk mencari, membaca, dan memperbarui masalah, halaman, dan konteks proyek.",
   "connectors.catalog.attio.description": "Temukan dan perbarui catatan CRM, catatan, dan tugas tindak lanjut.",
   "connectors.catalog.base-shop.description": "Hubungkan toko BASE Jepang untuk membaca produk, pesanan, dan stok, dan perbarui item atau variasi stok dengan konfirmasi. Memerlukan aplikasi pengembang BASE yang disetujui.",

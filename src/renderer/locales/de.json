@@ -1109,6 +1109,7 @@
   "connectors.catalog.apaleo.description": "Sehen Sie Unterkünfte und Zimmertypen ein; verwalten Sie Hoteleinheiten.",
   "connectors.catalog.asana.description": "Verwalten Sie Projekte, Aufgaben, Unteraufgaben und Kommentare.",
   "connectors.catalog.asin-data-api.description": "Verwalten Sie Anfragen zur Erfassung von Amazon-Produktdaten und prüfen Sie die Erfassungsziele.",
+  "connectors.catalog.atomicmail.description": "Durchsuche deinen Posteingang und lies E-Mails. Mit Sendeberechtigung kannst du Nachrichten senden und im selben Verlauf antworten.",
   "connectors.catalog.atlassian.description": "Verbinden Sie Jira, Confluence und andere Atlassian-Arbeitsdaten, um Issues, Seiten und Projektkontext zu suchen, zu lesen und zu aktualisieren.",
   "connectors.catalog.attio.description": "Suchen und aktualisieren Sie CRM-Datensätze, Notizen und Folgeaufgaben.",
   "connectors.catalog.base-shop.description": "Verbinden Sie einen japanischen BASE-Shop, um Produkte, Bestellungen und Bestände zu lesen und Artikel- oder Variantenbestände mit Bestätigung zu aktualisieren. Erfordert eine genehmigte BASE-Entwickler-App.",

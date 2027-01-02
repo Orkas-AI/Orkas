@@ -1109,6 +1109,7 @@
   "connectors.catalog.apaleo.description": "Consulte propriedades e tipos de quarto e gerencie unidades.",
   "connectors.catalog.asana.description": "Gerencie projetos, tarefas, subtarefas e comentários.",
   "connectors.catalog.asin-data-api.description": "Gerencie solicitações de coleta de dados de produtos Amazon e consulte os destinos de coleta.",
+  "connectors.catalog.atomicmail.description": "Pesquise e leia e-mails na caixa de entrada. Com permissão de envio, envie mensagens e responda na mesma conversa.",
   "connectors.catalog.atlassian.description": "Conecte dados de trabalho Jira, Confluence e outros produtos Atlassian para pesquisar, ler e atualizar issues, páginas e contexto de projetos.",
   "connectors.catalog.attio.description": "Consulte e atualize registros de CRM, notas e tarefas de acompanhamento.",
   "connectors.catalog.base-shop.description": "Conecte uma loja japonesa BASE para consultar produtos, pedidos e estoque e alterar estoque de itens ou variações mediante confirmação. Exige app de desenvolvedor aprovado.",

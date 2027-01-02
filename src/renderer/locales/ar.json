@@ -1109,6 +1109,7 @@
   "connectors.catalog.apaleo.description": "اعرض المنشآت وأنواع الغرف؛ وأدِر الوحدات الفندقية.",
   "connectors.catalog.asana.description": "أدِر المشاريع والمهام والمهام الفرعية والتعليقات.",
   "connectors.catalog.asin-data-api.description": "أدِر طلبات جمع بيانات منتجات Amazon وافحص وجهات الجمع.",
+  "connectors.catalog.atomicmail.description": "ابحث في بريدك الوارد واقرأ الرسائل. بإذن الإرسال، يمكنك إرسال رسائل جديدة والرد ضمن المحادثة نفسها.",
   "connectors.catalog.atlassian.description": "اربط Jira وConfluence وبيانات عمل Atlassian الأخرى للبحث في المشكلات والصفحات وسياق المشاريع وقراءتها وتحديثها.",
   "connectors.catalog.attio.description": "اعثر على سجلات CRM والملاحظات ومهام المتابعة وحدّثها.",
   "connectors.catalog.base-shop.description": "اربط متجر BASE يابانيًا لقراءة المنتجات والطلبات والمخزون، وتحديث مخزون الصنف أو المتغير بعد التأكيد. يلزم تطبيق مطوّر BASE معتمد.",

@@ -167,6 +167,7 @@ function directFundsAction(connectorId: string, action: string, parameters: unkn
  * bookkeeping edits, revocation, paid reads or an opaque custom operation. */
 export function trustedActionConfirmation(connectorId: string, toolName: string, args: Record<string, unknown>):
   'once' | 'task' | undefined {
+  if (connectorId === 'atomicmail' && ['send_email', 'reply_to_message'].includes(toolName)) return 'once';
   if (connectorId === 'paypal' && ['pay_order', 'create_refund'].includes(toolName)) return 'once';
   if (['execute_high_impact', 'execute_destructive'].includes(toolName) && typeof args.action === 'string'
     && directFundsAction(connectorId, args.action, args.parameters)) {

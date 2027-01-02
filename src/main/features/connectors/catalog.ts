@@ -21,6 +21,7 @@ import { GOOGLE_ENTRIES } from './catalog-google';
 import { LOCAL_COMMERCE_ENTRIES } from './catalog-local-commerce';
 import { REMOTE_COMMERCE_ENTRIES } from './catalog-remote-commerce';
 import { JAPAN_COMMERCE_ENTRIES } from './catalog-japan-commerce';
+import { ATOMIC_MAIL_ENTRY } from './catalog-atomic-mail';
 import { OPENSEO_ENTRY } from './catalog-openseo';
 import { OFFICIAL_API_ENTRIES } from './catalog-official-apis';
 import type { CatalogEntry } from './types';
@@ -495,6 +496,7 @@ export const CONNECTOR_CATALOG: CatalogEntry[] = [
       proxy_target_url: 'https://www.bing.com/webmaster/api.svc/json',
     },
   },
+  ATOMIC_MAIL_ENTRY,
 ];
 
 let catalogSnapshot: { revision: number; byId: Map<string, CatalogEntry> } | undefined;

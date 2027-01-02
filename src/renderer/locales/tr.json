@@ -1109,6 +1109,7 @@
   "connectors.catalog.apaleo.description": "Tesisleri ve oda türlerini görüntüleyin; otel birimlerini yönetin.",
   "connectors.catalog.asana.description": "Projeleri, görevleri, alt görevleri ve yorumları yönetin.",
   "connectors.catalog.asin-data-api.description": "Amazon ürün verisi toplama taleplerini yönetin ve toplama hedeflerini inceleyin.",
+  "connectors.catalog.atomicmail.description": "Gelen kutunuzdaki e-postaları arayın ve okuyun. Gönderme izniyle yeni iletiler gönderebilir ve aynı ileti dizisinde yanıt verebilirsiniz.",
   "connectors.catalog.atlassian.description": "Sorunları, sayfaları ve proje bağlamını aramak, okumak ve güncellemek için Jira, Confluence ve diğer Atlassian iş verilerini bağlayın.",
   "connectors.catalog.attio.description": "CRM kayıtlarını, notları ve takip görevlerini bulun ve güncelleyin.",
   "connectors.catalog.base-shop.description": "Ürünleri, siparişleri ve stokları okumak, onayla ürün veya varyasyon stoklarını güncellemek için bir Japon BASE mağazasını bağlayın. Onaylı bir BASE geliştirici uygulaması gerekir.",

@@ -1109,6 +1109,7 @@
   "connectors.catalog.apaleo.description": "查询酒店和房型，管理客房资料。",
   "connectors.catalog.asana.description": "管理项目、任务、子任务和评论。",
   "connectors.catalog.asin-data-api.description": "管理 Amazon 商品数据采集请求并查看采集目标。",
+  "connectors.catalog.atomicmail.description": "搜索收件箱并阅读邮件。授权发送后，还可以发邮件和在原会话中回复。",
   "connectors.catalog.atlassian.description": "连接 Jira、Confluence 等 Atlassian 工作数据，搜索、读取并更新 issue、页面与项目上下文。",
   "connectors.catalog.attio.description": "查询和更新客户记录、笔记及跟进任务。",
   "connectors.catalog.base-shop.description": "连接日本 BASE 店铺，读取商品、订单及库存，确认后修改商品或规格库存。需要已获批的 BASE 开发者应用。",

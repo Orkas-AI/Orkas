@@ -1109,6 +1109,7 @@
   "connectors.catalog.apaleo.description": "प्रॉपर्टी और कमरों के प्रकार देखें; होटल की इकाइयाँ प्रबंधित करें।",
   "connectors.catalog.asana.description": "प्रोजेक्ट, कार्य, उपकार्य और टिप्पणियाँ प्रबंधित करें।",
   "connectors.catalog.asin-data-api.description": "Amazon उत्पाद डेटा संग्रह अनुरोध प्रबंधित करें और संग्रह गंतव्य जाँचें।",
+  "connectors.catalog.atomicmail.description": "इनबॉक्स में ईमेल खोजें और पढ़ें। भेजने की अनुमति मिलने पर नए ईमेल भेजें और उसी थ्रेड में जवाब दें।",
   "connectors.catalog.atlassian.description": "समस्याएँ, पेज और प्रोजेक्ट संदर्भ खोजने, पढ़ने और अपडेट करने के लिए Jira, Confluence और अन्य Atlassian कार्य डेटा कनेक्ट करें।",
   "connectors.catalog.attio.description": "CRM रिकॉर्ड, नोट और फ़ॉलो-अप कार्य ढूँढें और अपडेट करें।",
   "connectors.catalog.base-shop.description": "उत्पाद, ऑर्डर और स्टॉक पढ़ने तथा पुष्टि के बाद आइटम या वेरिएंट स्टॉक अपडेट करने के लिए जापानी BASE दुकान कनेक्ट करें। स्वीकृत BASE डेवलपर ऐप आवश्यक है।",

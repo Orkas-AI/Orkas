@@ -1109,6 +1109,7 @@
   "connectors.catalog.apaleo.description": "View properties and room types; manage hotel units.",
   "connectors.catalog.asana.description": "Manage projects, tasks, subtasks, and comments.",
   "connectors.catalog.asin-data-api.description": "Manage Amazon product-data collection requests and inspect collection destinations.",
+  "connectors.catalog.atomicmail.description": "Search your inbox and read email. With send access, send messages and reply in the same thread.",
   "connectors.catalog.atlassian.description": "Connect Jira, Confluence, and other Atlassian work data to search, read, and update issues, pages, and project context.",
   "connectors.catalog.attio.description": "Find and update CRM records, notes, and follow-up tasks.",
   "connectors.catalog.base-shop.description": "Connect a Japanese BASE shop to read products, orders and stock, and update item or variation stock with confirmation. Requires an approved BASE developer app.",

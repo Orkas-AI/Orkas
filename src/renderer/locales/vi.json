@@ -1109,6 +1109,7 @@
   "connectors.catalog.apaleo.description": "Xem cơ sở lưu trú và loại phòng; quản lý các đơn vị phòng khách sạn.",
   "connectors.catalog.asana.description": "Quản lý dự án, tác vụ, tác vụ con và bình luận.",
   "connectors.catalog.asin-data-api.description": "Quản lý yêu cầu thu thập dữ liệu sản phẩm Amazon và kiểm tra đích thu thập.",
+  "connectors.catalog.atomicmail.description": "Tìm và đọc email trong hộp thư đến. Khi được cấp quyền gửi, bạn có thể gửi thư mới và trả lời trong cùng chuỗi thư.",
   "connectors.catalog.atlassian.description": "Kết nối Jira, Confluence và dữ liệu công việc Atlassian khác để tìm kiếm, đọc và cập nhật vấn đề, trang và ngữ cảnh dự án.",
   "connectors.catalog.attio.description": "Tìm và cập nhật bản ghi CRM, ghi chú và tác vụ theo dõi.",
   "connectors.catalog.base-shop.description": "Kết nối cửa hàng BASE tại Nhật Bản để đọc sản phẩm, đơn hàng và tồn kho, cập nhật tồn kho mặt hàng hoặc biến thể sau khi xác nhận. Yêu cầu ứng dụng nhà phát triển BASE đã được phê duyệt.",

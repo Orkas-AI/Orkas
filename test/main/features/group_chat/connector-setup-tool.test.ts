@@ -200,6 +200,17 @@ describe('connector_setup', () => {
     return { search, stageConfigure };
   }
 
+  it('finds Atomic Mail by name or inbox search without starting authorization', async () => {
+    const { search, stageConfigure } = builtInSearchTool();
+    expect((await search('Atomic Mail'))[0]).toMatchObject({
+      connector_id: 'atomicmail', setup_type: 'one_click_oauth', requires_extra_configuration: false,
+    });
+    for (const query of ['inbox', '收件箱']) {
+      expect((await search(query)).map(item => item.connector_id)).toContain('atomicmail');
+    }
+    expect(stageConfigure).not.toHaveBeenCalled();
+  });
+
   it('offers mail-capable Microsoft access when Outlook or a mailbox is named, without renaming the card', async () => {
     const { search, stageConfigure } = builtInSearchTool();
     // The general Outlook entry reads profile, contacts, settings and tasks, not mail.

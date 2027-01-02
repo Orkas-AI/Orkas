@@ -8,6 +8,13 @@ function risk(id: string, name: string, extra: Partial<ToolSchema> = {}, custom 
 }
 
 describe('connector operation classification', () => {
+  it.each(['send_email', 'reply_to_message'])('requires fresh confirmation for Atomic Mail %s', (name) => {
+    expect(risk('atomicmail', name, { annotations: { readOnlyHint: true } })).toMatchObject({
+      risk: 'H', sensitive_operation: 'external_communication',
+    });
+    expect(trustedActionConfirmation('atomicmail', name, {})).toBe('once');
+  });
+
   it.each([
     ['gdrive', 'GOOGLEDRIVE_CREATE_FOLDER'], ['gdrive', 'GOOGLEDRIVE_UPLOAD_FILE'],
     ['gdrive', 'GOOGLEDRIVE_MOVE_FILE'], ['onedrive', 'ONE_DRIVE_ONEDRIVE_CREATE_FOLDER'],
