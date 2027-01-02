@@ -1127,6 +1127,7 @@
   "connectors.catalog.canva.description": "สร้างและส่งออกงานออกแบบ จัดการชิ้นงาน โฟลเดอร์ และความคิดเห็น",
   "connectors.catalog.capsule-crm.description": "จัดการรายชื่อติดต่อ โอกาสทางการขาย โปรเจกต์ และงานติดตามผล",
   "connectors.catalog.cdr-platform.description": "ขอราคาและซื้อเครดิตการกำจัดคาร์บอน",
+  "connectors.catalog.claude-mem.description": "ค้นหาและบันทึกหน่วยความจำถาวรของเอเจนต์ข้ามเซสชัน พร้อมการเปิดเผยข้อมูลแบบเป็นขั้นตอน บริบทไทม์ไลน์ และบันทึกแยกตามโปรเจกต์",
   "connectors.catalog.clickup.description": "จัดการงาน รายการ เอกสาร และความคิดเห็นของทีม",
   "connectors.catalog.close.description": "ค้นหาและอัปเดตลูกค้าเป้าหมาย รายชื่อติดต่อ โอกาสทางการขาย งาน และบันทึกการสื่อสารใน Close CRM",
   "connectors.catalog.cloudcart.description": "จัดการแค็ตตาล็อกร้านค้าออนไลน์ ลูกค้า รถเข็น คำสั่งซื้อ ส่วนลด ผู้สมัครรับข้อมูล และเนื้อหาหน้าร้าน",

@@ -1127,6 +1127,7 @@
   "connectors.catalog.canva.description": "创建和导出设计，管理素材、文件夹及评论。",
   "connectors.catalog.capsule-crm.description": "管理客户、商机、项目和跟进任务。",
   "connectors.catalog.cdr-platform.description": "查询并购买碳移除额度。",
+  "connectors.catalog.claude-mem.description": "检索和保存跨会话的持久代理记忆，支持渐进式披露、时间线上下文与按项目隔离的观察记录。",
   "connectors.catalog.clickup.description": "管理任务、清单、文档和团队评论。",
   "connectors.catalog.close.description": "查询和更新 Close CRM leads、contacts、opportunities、tasks 与沟通记录。",
   "connectors.catalog.cloudcart.description": "管理在线商店的目录、客户、购物车、订单、折扣、订阅者和店面内容。",

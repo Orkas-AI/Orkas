@@ -1127,6 +1127,7 @@
   "connectors.catalog.canva.description": "Membuat dan mengekspor desain; mengelola aset, folder, dan komentar.",
   "connectors.catalog.capsule-crm.description": "Mengelola kontak, peluang, proyek, dan tugas tindak lanjut.",
   "connectors.catalog.cdr-platform.description": "Kutipan dan beli kredit penghapus karbon.",
+  "connectors.catalog.claude-mem.description": "Cari dan simpan memori agen persisten lintas sesi dengan pengungkapan bertahap, konteks linimasa, dan observasi per proyek.",
   "connectors.catalog.clickup.description": "Mengelola tugas, daftar, dokumen, dan komentar tim.",
   "connectors.catalog.close.description": "Cari dan perbarui prospek, kontak, peluang, tugas, dan catatan komunikasi di Close CRM.",
   "connectors.catalog.cloudcart.description": "Mengelola katalog toko online, pelanggan, keranjang, pesanan, diskon, pelanggan, dan konten etalase.",

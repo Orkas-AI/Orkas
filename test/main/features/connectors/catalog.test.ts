@@ -144,6 +144,7 @@ describe('connector catalog', () => {
       ['cloudflare', 'Cloudflare', 'developer', 'https://mcp.cloudflare.com/mcp'],
       ['stripe', 'Stripe', 'developer', 'https://mcp.stripe.com'],
       ['supabase', 'Supabase', 'developer', 'https://mcp.supabase.com/mcp'],
+      ['claude-mem', 'Claude-Mem', 'developer', 'https://cmem.ai/api/mcp'],
       ['close', 'Close', 'productivity', 'https://mcp.close.com/mcp'],
       ['webflow', 'Webflow', 'productivity', 'https://mcp.webflow.com/mcp'],
     ];
@@ -161,6 +162,15 @@ describe('connector catalog', () => {
         },
       });
     }
+
+    const claudeMem = catalog.findCatalogEntry('claude-mem');
+    expect(claudeMem).toMatchObject({
+      oauth_client_metadata: true,
+      icon_source_url: 'https://cmem.ai/assets/cmem/cmem-mark.svg',
+      icon_source_sha256: '398888aadeb7507a2b9afe1f1ab85e9b158b301dd4a59c0394375fce07293544',
+    });
+    expect(claudeMem?.usage_metering).toBeUndefined();
+    expect(claudeMem?.requires_credits).toBeUndefined();
   });
 
   it('includes the official-CLI domestic collaboration batch with governed tools and real artwork provenance', async () => {
